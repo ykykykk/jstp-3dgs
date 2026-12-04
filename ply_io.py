@@ -1,4 +1,4 @@
-"""Standard 3DGS binary PLY export/import, transforms.json export, and preview comparison grids."""
+"""Standard 3DGS binary PLY export/import, PlayCanvas compressed PLY, transforms.json, and comparison grids."""
 import json
 from pathlib import Path
 
@@ -8,8 +8,8 @@ import torch
 from torch import Tensor
 
 
-def save_standard_ply(path: str | Path, baked: dict[str, Tensor]) -> Path:
-    """Save standard binary little-endian 3DGS .ply compatible with SuperSplat / SIBR / Blender."""
+def save_standard_ply(path: str | Path, baked: dict[str, Tensor], *, chunk_size: int = 250_000) -> Path:
+    """Save standard binary little-endian 3DGS .ply compatible with SuperSplat / SIBR / Blender (streamed chunks)."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -19,15 +19,8 @@ def save_standard_ply(path: str | Path, baked: dict[str, Tensor]) -> Path:
     opacity = baked["opacity_logits"].detach().cpu().float().numpy().reshape(-1, 1)
     sh_dc = baked["sh_dc"].detach().cpu().float().numpy().reshape(-1, 3)
     sh_rest = baked["sh_rest"].detach().cpu().float().numpy()
-    n = means.shape[0]
-    normals = np.zeros((n, 3), dtype=np.float32)
-
-    # Standard 3DGS stores f_rest transposed across channels first: [N, 3, K] -> [N, 3*K]
-    if sh_rest.size > 0:
-        f_rest = sh_rest.transpose(0, 2, 1).reshape(n, -1)
-    else:
-        f_rest = np.zeros((n, 0), dtype=np.float32)
-    n_rest = f_rest.shape[1]
+    n = int(means.shape[0])
+    n_rest = int(sh_rest.shape[1] * sh_rest.shape[2]) if (sh_rest.ndim >= 2 and sh_rest.size > 0) else 0
 
     props = [
         "x", "y", "z",
@@ -38,12 +31,6 @@ def save_standard_ply(path: str | Path, baked: dict[str, Tensor]) -> Path:
         "scale_0", "scale_1", "scale_2",
         "rot_0", "rot_1", "rot_2", "rot_3",
     ]
-    dtype = [(p, "<f4") for p in props]
-    verts = np.empty(n, dtype=dtype)
-    mat = np.concatenate((means, normals, sh_dc, f_rest, opacity, scales, quats), axis=1).astype("<f4")
-    for idx, p in enumerate(props):
-        verts[p] = mat[:, idx]
-
     header_lines = [
         "ply",
         "format binary_little_endian 1.0",
@@ -52,9 +39,23 @@ def save_standard_ply(path: str | Path, baked: dict[str, Tensor]) -> Path:
         "end_header\n",
     ]
     header_bytes = "\n".join(header_lines).encode("ascii")
+    step_c = max(1, int(chunk_size))
     with open(out_path, "wb") as f:
         f.write(header_bytes)
-        f.write(verts.tobytes())
+        for s0 in range(0, n, step_c):
+            s1 = min(n, s0 + step_c)
+            m = s1 - s0
+            normals_c = np.zeros((m, 3), dtype=np.float32)
+            # Standard 3DGS stores f_rest transposed across channels first: [M, 3, K] -> [M, 3*K]
+            if n_rest > 0:
+                f_rest_c = sh_rest[s0:s1].transpose(0, 2, 1).reshape(m, n_rest)
+            else:
+                f_rest_c = np.zeros((m, 0), dtype=np.float32)
+            mat_c = np.concatenate(
+                (means[s0:s1], normals_c, sh_dc[s0:s1], f_rest_c, opacity[s0:s1], scales[s0:s1], quats[s0:s1]),
+                axis=1,
+            ).astype("<f4", copy=False)
+            f.write(np.ascontiguousarray(mat_c, dtype="<f4").tobytes())
     return out_path
 
 
@@ -404,3 +405,411 @@ def save_comparison_grid(
     u8 = (grid.numpy() * 255.0).round().astype(np.uint8)
     Image.fromarray(u8).save(out_path)
     return out_path
+
+
+_SH_C0 = 0.28209479177387814
+_SQRT2 = float(np.sqrt(2.0))
+
+
+def _part1by2_u32(v: np.ndarray) -> np.ndarray:
+    """Dilate lowest 10 bits of each uint32 element into 30-bit Morton offsets (bit 3k)."""
+    x = v.astype(np.uint32) & np.uint32(0x3FF)
+    x = (x | (x << 16)) & np.uint32(0x030000FF)
+    x = (x | (x << 8)) & np.uint32(0x0300F00F)
+    x = (x | (x << 4)) & np.uint32(0x030C30C3)
+    x = (x | (x << 2)) & np.uint32(0x09249249)
+    return x
+
+
+def _pack111011(nx: np.ndarray, ny: np.ndarray, nz: np.ndarray) -> np.ndarray:
+    ix = np.rint(np.clip(nx, 0.0, 1.0) * 2047.0).astype(np.uint32)
+    iy = np.rint(np.clip(ny, 0.0, 1.0) * 1023.0).astype(np.uint32)
+    iz = np.rint(np.clip(nz, 0.0, 1.0) * 2047.0).astype(np.uint32)
+    return (ix << np.uint32(21)) | (iy << np.uint32(11)) | iz
+
+
+def _pack8888(c0: np.ndarray, c1: np.ndarray, c2: np.ndarray, c3: np.ndarray) -> np.ndarray:
+    b0 = np.rint(np.clip(c0, 0.0, 1.0) * 255.0).astype(np.uint32)
+    b1 = np.rint(np.clip(c1, 0.0, 1.0) * 255.0).astype(np.uint32)
+    b2 = np.rint(np.clip(c2, 0.0, 1.0) * 255.0).astype(np.uint32)
+    b3 = np.rint(np.clip(c3, 0.0, 1.0) * 255.0).astype(np.uint32)
+    return (b0 << np.uint32(24)) | (b1 << np.uint32(16)) | (b2 << np.uint32(8)) | b3
+
+
+def _pack_rotations_u32(quats_wxyz: np.ndarray) -> np.ndarray:
+    """Pack unit quaternions [N, 4] (w,x,y,z) via PlayCanvas smallest-three 2+10+10+10 encoding."""
+    n = int(quats_wxyz.shape[0])
+    if n == 0:
+        return np.zeros((0,), dtype=np.uint32)
+    norms = np.linalg.norm(quats_wxyz, axis=1, keepdims=True)
+    q = np.where(
+        norms > 1e-12,
+        quats_wxyz / np.maximum(norms, 1e-12),
+        np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+    )
+    largest = np.argmax(np.abs(q), axis=1)
+    idx_n = np.arange(n)
+    neg = q[idx_n, largest] < 0.0
+    if np.any(neg):
+        q = q.copy()
+        q[neg] = -q[neg]
+
+    out = np.zeros((n,), dtype=np.uint32)
+    scale_u = 1.0 / _SQRT2
+    for k in range(4):
+        mask = largest == k
+        if not np.any(mask):
+            continue
+        cols = [j for j in range(4) if j != k]
+        sub = q[mask][:, cols]
+        u = np.clip(sub * scale_u + 0.5, 0.0, 1.0)
+        q10 = np.rint(u * 1023.0).astype(np.uint32)
+        out[mask] = (
+            (np.uint32(k) << np.uint32(30))
+            | (q10[:, 0] << np.uint32(20))
+            | (q10[:, 1] << np.uint32(10))
+            | q10[:, 2]
+        )
+    return out
+
+
+def _unpack_rotations_u32(packed: np.ndarray) -> np.ndarray:
+    """Unpack PlayCanvas smallest-three 2+10+10+10 uint32 into [N, 4] float32 quaternions (w,x,y,z)."""
+    n = int(packed.shape[0])
+    if n == 0:
+        return np.zeros((0, 4), dtype=np.float32)
+    largest = (packed >> np.uint32(30)) & np.uint32(0x3)
+    c0 = (((packed >> np.uint32(20)) & np.uint32(0x3FF)).astype(np.float32) / 1023.0 - 0.5) * _SQRT2
+    c1 = (((packed >> np.uint32(10)) & np.uint32(0x3FF)).astype(np.float32) / 1023.0 - 0.5) * _SQRT2
+    c2 = ((packed & np.uint32(0x3FF)).astype(np.float32) / 1023.0 - 0.5) * _SQRT2
+    rem_sq = np.maximum(0.0, 1.0 - (c0 * c0 + c1 * c1 + c2 * c2))
+    c_max = np.sqrt(rem_sq).astype(np.float32)
+
+    q = np.zeros((n, 4), dtype=np.float32)
+    for k in range(4):
+        mask = largest == k
+        if not np.any(mask):
+            continue
+        cols = [j for j in range(4) if j != k]
+        q[mask, k] = c_max[mask]
+        q[mask, cols[0]] = c0[mask]
+        q[mask, cols[1]] = c1[mask]
+        q[mask, cols[2]] = c2[mask]
+    return q
+
+
+def inspect_compressed_ply_header(path: str | Path) -> dict:
+    """Parse ASCII PLY header and detect whether file uses PlayCanvas chunk-compressed layout."""
+    in_path = Path(path)
+    header_lines: list[str] = []
+    with open(in_path, "rb") as f:
+        while True:
+            raw = f.readline()
+            if not raw:
+                raise ValueError(f"Truncated PLY header in {in_path}")
+            line = raw.decode("ascii").strip()
+            header_lines.append(line)
+            if line == "end_header":
+                break
+        payload_off = f.tell()
+
+    elements: dict[str, tuple[int, list[tuple[str, str]]]] = {}
+    cur_elem: str | None = None
+    chunk_size_hint: int | None = None
+    for line in header_lines:
+        if line.startswith("comment jstp_chunk_size "):
+            try:
+                chunk_size_hint = int(line.split()[-1])
+            except ValueError:
+                pass
+        elif line.startswith("element "):
+            parts = line.split()
+            cur_elem = parts[1]
+            elements[cur_elem] = (int(parts[2]), [])
+        elif line.startswith("property ") and cur_elem is not None:
+            parts = line.split()
+            elements[cur_elem][1].append((parts[1], parts[2]))
+
+    num_chunks, chunk_props = elements.get("chunk", (0, []))
+    num_vertices, vertex_props = elements.get("vertex", (0, []))
+    num_sh, sh_props = elements.get("sh", (0, []))
+    v_names = [name for _, name in vertex_props]
+    is_compressed = ("chunk" in elements) and ("packed_position" in v_names)
+    return {
+        "is_compressed": bool(is_compressed),
+        "num_chunks": int(num_chunks),
+        "num_vertices": int(num_vertices),
+        "num_sh": int(num_sh),
+        "chunk_size_hint": chunk_size_hint,
+        "chunk_props": [name for _, name in chunk_props],
+        "vertex_props": v_names,
+        "sh_props": [name for _, name in sh_props],
+        "chunk_prop_types": chunk_props,
+        "vertex_prop_types": vertex_props,
+        "sh_prop_types": sh_props,
+        "payload_offset": int(payload_off),
+    }
+
+
+def load_compressed_ply(path: str | Path, *, device: torch.device | None = None) -> dict:
+    """Decode PlayCanvas SuperSplat chunk-quantized .compressed.ply into standard 3DGS tensors."""
+    in_path = Path(path)
+    meta = inspect_compressed_ply_header(in_path)
+    if not meta["is_compressed"]:
+        raise ValueError(f"{in_path} is not a chunk-compressed PlayCanvas PLY file")
+
+    num_chunks = meta["num_chunks"]
+    n = meta["num_vertices"]
+    num_sh = meta["num_sh"]
+    if n == 0:
+        return _decode_ply_struct_array(np.empty(0, dtype=np.dtype([("x", "<f4")])), [], [], device=device)
+
+    type_map = {"float": "<f4", "float32": "<f4", "uint": "<u4", "uint32": "<u4", "uchar": "<u1", "uint8": "<u1"}
+    chunk_dtype = np.dtype([(name, type_map[t]) for t, name in meta["chunk_prop_types"]])
+    vert_dtype = np.dtype([(name, type_map[t]) for t, name in meta["vertex_prop_types"]])
+    sh_dtype = np.dtype([(name, type_map[t]) for t, name in meta["sh_prop_types"]]) if meta["sh_prop_types"] else None
+
+    with open(in_path, "rb") as f:
+        f.seek(meta["payload_offset"])
+        chunks = np.fromfile(f, dtype=chunk_dtype, count=num_chunks)
+        verts = np.fromfile(f, dtype=vert_dtype, count=n)
+        sh_arr = np.fromfile(f, dtype=sh_dtype, count=num_sh) if (sh_dtype is not None and num_sh > 0) else None
+
+    if meta.get("chunk_size_hint"):
+        chunk_size = int(meta["chunk_size_hint"])
+    elif (num_chunks - 1) * 256 < n <= num_chunks * 256:
+        chunk_size = 256
+    else:
+        chunk_size = int(np.ceil(n / float(max(1, num_chunks))))
+    chunk_ids = np.minimum(np.arange(n, dtype=np.int64) // max(1, chunk_size), max(0, num_chunks - 1))
+
+    ppos = verts["packed_position"]
+    nx = ((ppos >> np.uint32(21)) & np.uint32(0x7FF)).astype(np.float32) / 2047.0
+    ny = ((ppos >> np.uint32(11)) & np.uint32(0x3FF)).astype(np.float32) / 1023.0
+    nz = (ppos & np.uint32(0x7FF)).astype(np.float32) / 2047.0
+    min_x, max_x = chunks["min_x"][chunk_ids], chunks["max_x"][chunk_ids]
+    min_y, max_y = chunks["min_y"][chunk_ids], chunks["max_y"][chunk_ids]
+    min_z, max_z = chunks["min_z"][chunk_ids], chunks["max_z"][chunk_ids]
+    means = np.stack(
+        (
+            min_x + nx * (max_x - min_x),
+            min_y + ny * (max_y - min_y),
+            min_z + nz * (max_z - min_z),
+        ),
+        axis=1,
+    ).astype(np.float32)
+
+    pscl = verts["packed_scale"]
+    sx = ((pscl >> np.uint32(21)) & np.uint32(0x7FF)).astype(np.float32) / 2047.0
+    sy = ((pscl >> np.uint32(11)) & np.uint32(0x3FF)).astype(np.float32) / 1023.0
+    sz = (pscl & np.uint32(0x7FF)).astype(np.float32) / 2047.0
+    log_scales = np.stack(
+        (
+            chunks["min_scale_x"][chunk_ids] + sx * (chunks["max_scale_x"][chunk_ids] - chunks["min_scale_x"][chunk_ids]),
+            chunks["min_scale_y"][chunk_ids] + sy * (chunks["max_scale_y"][chunk_ids] - chunks["min_scale_y"][chunk_ids]),
+            chunks["min_scale_z"][chunk_ids] + sz * (chunks["max_scale_z"][chunk_ids] - chunks["min_scale_z"][chunk_ids]),
+        ),
+        axis=1,
+    ).astype(np.float32)
+
+    quats = _unpack_rotations_u32(verts["packed_rotation"])
+
+    pcol = verts["packed_color"]
+    nr = ((pcol >> np.uint32(24)) & np.uint32(0xFF)).astype(np.float32) / 255.0
+    ng = ((pcol >> np.uint32(16)) & np.uint32(0xFF)).astype(np.float32) / 255.0
+    nb = ((pcol >> np.uint32(8)) & np.uint32(0xFF)).astype(np.float32) / 255.0
+    alpha = (pcol & np.uint32(0xFF)).astype(np.float32) / 255.0
+    if "min_r" in chunks.dtype.names and "max_r" in chunks.dtype.names:
+        r = chunks["min_r"][chunk_ids] + nr * (chunks["max_r"][chunk_ids] - chunks["min_r"][chunk_ids])
+        g = chunks["min_g"][chunk_ids] + ng * (chunks["max_g"][chunk_ids] - chunks["min_g"][chunk_ids])
+        b = chunks["min_b"][chunk_ids] + nb * (chunks["max_b"][chunk_ids] - chunks["min_b"][chunk_ids])
+    else:
+        r, g, b = nr, ng, nb
+    rgb = np.stack((r, g, b), axis=1).astype(np.float32)
+    sh_dc = ((rgb - 0.5) / _SH_C0)[:, None, :].astype(np.float32)
+
+    alpha_safe = np.clip(alpha.astype(np.float64), 1e-5, 1.0 - 1e-5)
+    opacity_logits = np.log(alpha_safe / (1.0 - alpha_safe)).astype(np.float32).reshape(n, 1)
+
+    if sh_arr is not None and len(meta["sh_props"]) > 0:
+        u8_mat = sh_arr.view(np.uint8).reshape(num_sh, len(meta["sh_props"]))
+        vals = (u8_mat.astype(np.float32) / 255.0 - 0.5) * 8.0
+        k_bands = len(meta["sh_props"]) // 3
+        sh_rest = vals.reshape(n, 3, k_bands).transpose(0, 2, 1).astype(np.float32)
+    else:
+        sh_rest = np.zeros((n, 0, 3), dtype=np.float32)
+
+    out = {
+        "means": torch.from_numpy(np.ascontiguousarray(means)),
+        "quats": torch.from_numpy(np.ascontiguousarray(quats)),
+        "log_scales": torch.from_numpy(np.ascontiguousarray(log_scales)),
+        "opacity_logits": torch.from_numpy(np.ascontiguousarray(opacity_logits)),
+        "sh_dc": torch.from_numpy(np.ascontiguousarray(sh_dc)),
+        "sh_rest": torch.from_numpy(np.ascontiguousarray(sh_rest)),
+    }
+    if device is not None:
+        out = {k: v.to(device) for k, v in out.items()}
+    out["props"] = meta["vertex_props"] + meta["sh_props"]
+    return out
+
+
+def load_any_ply(path: str | Path, *, device: torch.device | None = None) -> dict:
+    """Load either standard binary 3DGS .ply or PlayCanvas chunk-compressed .compressed.ply."""
+    meta = inspect_compressed_ply_header(path)
+    if meta["is_compressed"]:
+        return load_compressed_ply(path, device=device)
+    return load_standard_ply(path, device=device)
+
+
+def export_compressed_ply(
+    src_ply: str | Path,
+    dst_ply: str | Path,
+    *,
+    chunk_size: int = 256,
+    sh_degree: int = 1,
+) -> dict:
+    """Export standard 3DGS .ply to PlayCanvas SuperSplat chunk-quantized .compressed.ply (~8-15x smaller)."""
+    src_path = Path(src_ply)
+    dst_path = Path(dst_ply)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+
+    data = load_any_ply(src_path, device=None)
+    means = data["means"].detach().cpu().float().numpy()
+    n = int(means.shape[0])
+    if n <= 0:
+        raise ValueError(f"Cannot export compressed PLY with 0 Gaussians from {src_path}")
+
+    quats = data["quats"].detach().cpu().float().numpy()
+    log_scales = np.clip(data["log_scales"].detach().cpu().float().numpy(), -20.0, 20.0)
+    op_logits = np.clip(data["opacity_logits"].detach().cpu().float().numpy().reshape(-1), -30.0, 30.0)
+    alpha = (1.0 / (1.0 + np.exp(-op_logits.astype(np.float64)))).astype(np.float32)
+    sh_dc = data["sh_dc"].detach().cpu().float().numpy().reshape(n, 3)
+    rgb = (0.5 + _SH_C0 * sh_dc).astype(np.float32)
+    sh_rest = data["sh_rest"].detach().cpu().float().numpy()
+
+    avail_bands = int(sh_rest.shape[1]) if (sh_rest.ndim == 3 and sh_rest.size > 0) else 0
+    if avail_bands >= 15:
+        max_avail_deg = 3
+    elif avail_bands >= 8:
+        max_avail_deg = 2
+    elif avail_bands >= 3:
+        max_avail_deg = 1
+    else:
+        max_avail_deg = 0
+    eff_sh_deg = min(max(0, int(sh_degree)), max_avail_deg)
+    bands_for_deg = {0: 0, 1: 3, 2: 8, 3: 15}
+    k_bands = bands_for_deg[eff_sh_deg]
+    n_sh_coeffs = 3 * k_bands
+
+    # 30-bit 3D Morton spatial sort so each chunk_size group has tight bounds
+    bmin = means.min(axis=0)
+    bmax = means.max(axis=0)
+    span_global = np.maximum(bmax - bmin, 1e-6)
+    coords = np.clip(np.rint(((means - bmin) / span_global) * 1023.0), 0.0, 1023.0).astype(np.uint32)
+    morton = (
+        (_part1by2_u32(coords[:, 2]) << np.uint32(2))
+        | (_part1by2_u32(coords[:, 1]) << np.uint32(1))
+        | _part1by2_u32(coords[:, 0])
+    )
+    order = np.argsort(morton, kind="stable")
+
+    means = means[order]
+    quats = quats[order]
+    log_scales = log_scales[order]
+    alpha = alpha[order]
+    rgb = rgb[order]
+    if k_bands > 0:
+        sh_sel = sh_rest[order, :k_bands, :]
+        # Channel-major f_rest order [N, 3, K] -> [N, 3*K]
+        sh_flat = sh_sel.transpose(0, 2, 1).reshape(n, n_sh_coeffs)
+        sh_u8 = np.clip(np.rint((sh_flat / 8.0 + 0.5) * 255.0), 0.0, 255.0).astype(np.uint8)
+    else:
+        sh_u8 = None
+
+    csize = max(1, int(chunk_size))
+    num_chunks = (n + csize - 1) // csize
+    chunk_table = np.zeros((num_chunks, 18), dtype="<f4")
+    vert_table = np.zeros((n, 4), dtype="<u4")
+    vert_table[:, 1] = _pack_rotations_u32(quats)
+
+    for ci in range(num_chunks):
+        s0 = ci * csize
+        s1 = min(n, s0 + csize)
+
+        p_sub = means[s0:s1]
+        p_min = p_sub.min(axis=0)
+        p_max = p_sub.max(axis=0)
+        p_den = np.where((p_max - p_min) > 1e-12, p_max - p_min, 1.0)
+        p_norm = np.clip((p_sub - p_min) / p_den, 0.0, 1.0)
+
+        sc_sub = log_scales[s0:s1]
+        sc_min = sc_sub.min(axis=0)
+        sc_max = sc_sub.max(axis=0)
+        sc_den = np.where((sc_max - sc_min) > 1e-12, sc_max - sc_min, 1.0)
+        sc_norm = np.clip((sc_sub - sc_min) / sc_den, 0.0, 1.0)
+
+        c_sub = rgb[s0:s1]
+        c_min = c_sub.min(axis=0)
+        c_max = c_sub.max(axis=0)
+        c_den = np.where((c_max - c_min) > 1e-12, c_max - c_min, 1.0)
+        c_norm = np.clip((c_sub - c_min) / c_den, 0.0, 1.0)
+
+        chunk_table[ci, 0:3] = p_min
+        chunk_table[ci, 3:6] = p_max
+        chunk_table[ci, 6:9] = sc_min
+        chunk_table[ci, 9:12] = sc_max
+        chunk_table[ci, 12:15] = c_min
+        chunk_table[ci, 15:18] = c_max
+
+        vert_table[s0:s1, 0] = _pack111011(p_norm[:, 0], p_norm[:, 1], p_norm[:, 2])
+        vert_table[s0:s1, 2] = _pack111011(sc_norm[:, 0], sc_norm[:, 1], sc_norm[:, 2])
+        vert_table[s0:s1, 3] = _pack8888(c_norm[:, 0], c_norm[:, 1], c_norm[:, 2], alpha[s0:s1])
+
+    chunk_prop_names = [
+        "min_x", "min_y", "min_z", "max_x", "max_y", "max_z",
+        "min_scale_x", "min_scale_y", "min_scale_z",
+        "max_scale_x", "max_scale_y", "max_scale_z",
+        "min_r", "min_g", "min_b", "max_r", "max_g", "max_b",
+    ]
+    header_lines = [
+        "ply",
+        "format binary_little_endian 1.0",
+        "comment generated by jstp_3dgs",
+    ]
+    if csize != 256:
+        header_lines.append(f"comment jstp_chunk_size {csize}")
+    header_lines.extend([
+        f"element chunk {num_chunks}",
+        *[f"property float {nm}" for nm in chunk_prop_names],
+        f"element vertex {n}",
+        "property uint packed_position",
+        "property uint packed_rotation",
+        "property uint packed_scale",
+        "property uint packed_color",
+    ])
+    if n_sh_coeffs > 0:
+        header_lines.append(f"element sh {n}")
+        header_lines.extend(f"property uchar f_rest_{i}" for i in range(n_sh_coeffs))
+    header_lines.append("end_header\n")
+    header_bytes = "\n".join(header_lines).encode("ascii")
+
+    with open(dst_path, "wb") as f:
+        f.write(header_bytes)
+        f.write(np.ascontiguousarray(chunk_table, dtype="<f4").tobytes())
+        f.write(np.ascontiguousarray(vert_table, dtype="<u4").tobytes())
+        if sh_u8 is not None:
+            f.write(np.ascontiguousarray(sh_u8, dtype="<u1").tobytes())
+
+    src_mb = round(src_path.stat().st_size / (1024.0 * 1024.0), 3)
+    dst_mb = round(dst_path.stat().st_size / (1024.0 * 1024.0), 3)
+    ratio = round(src_path.stat().st_size / float(max(1, dst_path.stat().st_size)), 2)
+    return {
+        "src_ply": str(src_path.resolve()),
+        "dst_ply": str(dst_path.resolve()),
+        "num_gaussians": int(n),
+        "num_chunks": int(num_chunks),
+        "sh_degree": int(eff_sh_deg),
+        "src_mb": src_mb,
+        "dst_mb": dst_mb,
+        "compression_ratio": ratio,
+    }

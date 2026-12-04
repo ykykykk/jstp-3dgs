@@ -616,7 +616,11 @@ def _render_gsplat_batch(
         radii = radii_raw.max(dim=-1).values.reshape(c, n)
     else:
         radii = radii_raw.reshape(c, n)
-    depths_cam = meta.get("depths", torch.ones((c, n), device=dev)).reshape(c, n)
+    vis_mask = radii > 0
+    depths_raw = meta.get("depths", torch.ones((c, n), device=dev)).reshape(c, n)
+    z_det = torch.einsum("cj,nj->cn", T_b[:, 2, :3].detach().float(), means.detach().float()) + T_b[:, 2, 3:4].detach().float()
+    z_det = torch.where(torch.isfinite(z_det), z_det, torch.full_like(z_det, 1e4))
+    depths_cam = torch.where(vis_mask & torch.isfinite(depths_raw), depths_raw, z_det)
     return BatchRenderOutput(
         rgb=rgb,
         depth=depth,
@@ -624,7 +628,7 @@ def _render_gsplat_batch(
         means2d=m2d,
         radii=radii,
         depths_cam=depths_cam,
-        visible_mask=radii > 0,
+        visible_mask=vis_mask,
         backend_used="gsplat",
     )
 

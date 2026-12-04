@@ -63,21 +63,21 @@ class ModalityAgnosticMoE(nn.Module):
         squeeze_b = x.ndim == 2
         if squeeze_b:
             x = x.unsqueeze(0)
-        if valid is None:
-            valid = torch.ones(x.shape[:-1], device=x.device, dtype=torch.bool)
-        elif squeeze_b and valid.ndim == 1:
+        has_mask = valid is not None
+        if has_mask and squeeze_b and valid.ndim == 1:
             valid = valid.unsqueeze(0)
 
         zero_aux = x.new_zeros((), dtype=torch.float32)
         if self.num_experts <= 1:
-            out = self.ffn(x).masked_fill(~valid.unsqueeze(-1), 0.0)
+            out = self.ffn(x)
+            if has_mask:
+                out = out.masked_fill(~valid.unsqueeze(-1), 0.0)
             return (out.squeeze(0) if squeeze_b else out), zero_aux
 
         bsz, slen, d_model = x.shape
-        x_clean = x.masked_fill(~valid.unsqueeze(-1), 0.0)
+        x_clean = x.masked_fill(~valid.unsqueeze(-1), 0.0) if has_mask else x
         x_flat = x_clean.reshape(-1, d_model)
         n_tok = x_flat.size(0)
-        v_f = valid.reshape(-1, 1).float()
 
         logits = self.router(x_flat)
         probs = F.softmax(logits.float(), dim=-1)
@@ -106,14 +106,21 @@ class ModalityAgnosticMoE(nn.Module):
             routed = routed.index_add(0, tok_ids[off : off + cnt], ys)
             off += cnt
 
-        v_count = v_f.sum().clamp_min(1.0)
-        mean_p = (probs * v_f).sum(dim=0) / v_count
-        one_hot = F.one_hot(top_idx[:, 0], self.num_experts).float() * v_f
-        frac = one_hot.sum(dim=0) / v_count
+        if has_mask:
+            v_f = valid.reshape(-1, 1).float()
+            v_count = v_f.sum().clamp_min(1.0)
+            mean_p = (probs * v_f).sum(dim=0) / v_count
+            one_hot = F.one_hot(top_idx[:, 0], self.num_experts).float() * v_f
+            frac = one_hot.sum(dim=0) / v_count
+        else:
+            mean_p = probs.mean(dim=0)
+            frac = torch.bincount(top_idx[:, 0], minlength=self.num_experts).float() / float(max(1, n_tok))
         aux = float(self.num_experts) * (frac * mean_p).sum()
 
         shared_out = self.shared(x_clean)
-        out = (shared_out + routed.view(bsz, slen, d_model)).masked_fill(~valid.unsqueeze(-1), 0.0)
+        out = shared_out + routed.view(bsz, slen, d_model)
+        if has_mask:
+            out = out.masked_fill(~valid.unsqueeze(-1), 0.0)
         return (out.squeeze(0) if squeeze_b else out), aux
 
 

@@ -1,4 +1,4 @@
-"""Command-line interface for jstp_3dgs (verify, reconstruct, inspect-ply)."""
+"""Command-line interface for jstp_3dgs (verify, reconstruct, diagnose, view, render-orbit, compress-ply)."""
 import argparse
 from dataclasses import asdict
 import json
@@ -15,6 +15,7 @@ from .data import StreamingImageStore, load_image_set
 from .diagnostics import run_diagnostics
 from .hardware import compute_auto_profile, configure_torch_backends, format_profile_summary, profile_to_dict
 from .ply_io import (
+    export_compressed_ply,
     inspect_ply_header_stats,
     load_ply_frustum_subset,
     load_standard_ply,
@@ -22,6 +23,7 @@ from .ply_io import (
     save_transforms_json,
 )
 from .renderer import _gsplat_available, check_gsplat_parity, get_backend_diagnostics, psnr_from_rgb, render_gaussians
+from .viewer import launch_cloud_viewer, render_orbit_video
 
 
 def _resolve_device(choice: str) -> torch.device:
@@ -367,6 +369,14 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
     diag_json_path: str | None = None
     (out_dir / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
+    n_imgs = len(images)
+    img_w = images.width
+    img_h = images.height
+    store_name = type(images).__name__
+    del field, images
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+
     if not getattr(args, "no_diagnose", False):
         try:
             run_diagnostics(
@@ -382,16 +392,39 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         except Exception as exc:
             print(f"[Diagnose] warning: post-run diagnostics skipped ({exc!r})", flush=True)
 
+    orbit_flag = getattr(args, "render_orbit", None)
+    do_orbit = (dev.type == "cuda") if orbit_flag is None else bool(orbit_flag)
+    orbit_path: Path | None = None
+    if do_orbit and ply_path.is_file() and tf_path.is_file():
+        try:
+            orbit_res = render_orbit_video(
+                ply_path,
+                tf_path,
+                out_dir / "orbit.mp4",
+                width=min(1200, img_w),
+                height=min(800, img_h),
+                fps=30,
+                frames=240,
+                path_mode="orbit",
+                device=str(dev),
+                backend=cfg.backend,
+            )
+            orbit_path = Path(orbit_res["out_mp4"])
+            report["outputs"]["orbit_mp4"] = str(orbit_path)
+            (out_dir / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception as exc:
+            print(f"[Orbit] warning: post-run orbit video skipped ({exc!r})", flush=True)
+
     md_lines = [
         "# JSTP-3DGS Reconstruction Report",
         "",
-        f"- **Device / Preset / Store**: `{dev}` / `{args.preset}` / `{type(images).__name__}`",
+        f"- **Device / Preset / Store**: `{dev}` / `{args.preset}` / `{store_name}`",
         f"- **Backend (config / active / used)**: `{cfg.backend}` / `{diag['active_default_backend']}` / `{cons_rep.backend_used}`",
         f"- **Auto Profile / Batch Views / GPU Cache**: `{format_profile_summary(profile)}` | `B={cons_rep.batch_views}` | `gpu_cache={gpu_cache_info}`",
         f"- **GPU Utilization**: `{cons_rep.gpu_util_summary}`",
         f"- **Elapsed**: `{elapsed} s`",
         f"- **Peak CUDA VRAM**: `{cons_rep.peak_vram_mb} MB`",
-        f"- **Images**: `{len(images)}` (`{images.width}x{images.height}`, focal `{report['focal_px_initial']} -> {report['focal_px_final']} px`, source `{report['focal_source']}`)",
+        f"- **Images**: `{n_imgs}` (`{img_w}x{img_h}`, focal `{report['focal_px_initial']} -> {report['focal_px_final']} px`, source `{report['focal_source']}`)",
         f"- **Local Worlds / Aligned / Rejected (BA median reproj)**: `{align_rep.num_local_worlds}` / `{len(align_rep.admitted_views)}` / `{len(align_rep.rejected_views)}` (`{align_rep.ba_median_reproj_norm}` norm)",
         f"- **Reserve Beam Events / BeatTape Loops**: `{align_rep.reserve_events}` / `{align_rep.loop_closures}`",
         f"- **Spatial Blocks Merged / Final Gaussians / Effective Bundles (N_eff) / Mean Alpha**: `{cons_rep.num_blocks_merged}` / `{cons_rep.final_gaussians}` / `{cons_rep.effective_bundle_count}` / `{cons_rep.mean_alpha}`",
@@ -399,7 +432,9 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         f"- **Rigid Locks / ADC Events / Splits / Clones / Pruned / App Boosts**: `{cons_rep.rigid_lock_events}` / `{cons_rep.adc_events}` / `{cons_rep.geom_splits}` / `{cons_rep.geom_clones}` / `{cons_rep.pruned}` / `{cons_rep.app_conflict_boosts}`",
         f"- **Reciprocal Trials (Pulls/Pushes) / A-GEM Projections**: `{cons_rep.reciprocal_trials}` (`{cons_rep.reciprocal_mutual_pulls}` / `{cons_rep.reciprocal_mutual_pushes}`) / `{cons_rep.agem_projections}`",
         "",
-        f"Outputs: `{ply_path.name}`, `{tf_path.name}`" + (f", `{preview_path.name}`" if preview_path else ""),
+        f"Outputs: `{ply_path.name}`, `{tf_path.name}`"
+        + (f", `{preview_path.name}`" if preview_path else "")
+        + (f", `{orbit_path.name}`" if orbit_path else ""),
     ]
     (out_dir / "report.md").write_text("\n".join(md_lines), encoding="utf-8")
     print(json.dumps(
@@ -468,6 +503,46 @@ def cmd_eval_poses(args: argparse.Namespace) -> None:
     print(json.dumps(concise, indent=2, ensure_ascii=False))
 
 
+def cmd_view(args: argparse.Namespace) -> None:
+    launch_cloud_viewer(
+        args.ply,
+        transforms_path=getattr(args, "transforms", None),
+        port=int(getattr(args, "port", 8080)),
+        share=str(getattr(args, "share", "auto")),
+        device=str(getattr(args, "device", "cuda")),
+        max_splats=int(getattr(args, "max_splats", 0)),
+        idle_timeout=int(getattr(args, "idle_timeout", 1800)),
+    )
+
+
+def cmd_render_orbit(args: argparse.Namespace) -> None:
+    res = render_orbit_video(
+        args.ply,
+        getattr(args, "transforms", None),
+        args.out,
+        width=int(getattr(args, "width", 1200)),
+        height=int(getattr(args, "height", 800)),
+        fps=int(getattr(args, "fps", 30)),
+        frames=int(getattr(args, "frames", 240)),
+        path_mode=str(getattr(args, "path", "orbit")),
+        device=str(getattr(args, "device", "auto")),
+        backend=str(getattr(args, "backend", "auto")),
+        sh_degree=int(getattr(args, "sh_degree", -1)),
+        bg=str(getattr(args, "bg", "black")),
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
+def cmd_compress_ply(args: argparse.Namespace) -> None:
+    res = export_compressed_ply(
+        args.in_ply,
+        args.out_ply,
+        chunk_size=int(getattr(args, "chunk_size", 256)),
+        sh_degree=int(getattr(args, "sh_degree", 1)),
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(prog="jstp_3dgs", description="JSTP-native zero-COLMAP 3DGS")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -496,7 +571,7 @@ def main(argv=None) -> None:
     pr.add_argument(
         "--preset",
         default="low_gpu",
-        choices=("cpu_smoke", "low_gpu", "full", "large_scene", "massive_scene"),
+        choices=("cpu_smoke", "low_gpu", "full", "ultra", "large_scene", "massive_scene"),
     )
     pr.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     pr.add_argument("--backend", default=None, choices=("auto", "torch_tile", "gsplat"))
@@ -521,6 +596,12 @@ def main(argv=None) -> None:
     pr.add_argument("--resume", action="store_true", help="Resume from saved stage/block checkpoints in --out")
     pr.add_argument("--no-diagnose", action="store_true", help="Skip automatic post-run diagnostics.json generation")
     pr.add_argument("--stop-after-stage2", action="store_true", help="Stop after Stage 1+2 camera alignment and save transforms.json")
+    pr.add_argument(
+        "--render-orbit",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Render inspection orbit.mp4 after reconstruction (default: auto-ON on CUDA, OFF on CPU)",
+    )
     pr.set_defaults(func=cmd_reconstruct)
 
     pi = sub.add_parser("inspect-ply", help="Inspect and validate a standard 3DGS .ply file")
@@ -534,6 +615,38 @@ def main(argv=None) -> None:
     pe.add_argument("--out-plot", default=None, help="Output PNG path (default: <pred.parent>/pose_comparison.png)")
     pe.add_argument("--segment-size", type=int, default=48, help="View window size for segment breakdown")
     pe.set_defaults(func=cmd_eval_poses)
+
+    pview = sub.add_parser("view", help="Launch live GPU interactive 3DGS viewer (viser + nerfview) in the cloud")
+    pview.add_argument("--ply", required=True, help="Path to scene.ply or scene.compressed.ply")
+    pview.add_argument("--transforms", default=None, help="Optional transforms.json for upright orientation and train views")
+    pview.add_argument("--port", type=int, default=8080)
+    pview.add_argument("--share", default="auto", choices=("auto", "cloudflared", "colab", "none"))
+    pview.add_argument("--device", default="cuda", choices=("auto", "cuda", "cpu"))
+    pview.add_argument("--max-splats", type=int, default=0, help="Optional max opacity-filtered splats to fit tighter VRAM")
+    pview.add_argument("--idle-timeout", type=int, default=1800, help="Seconds of inactivity before auto-shutdown (0=disable)")
+    pview.set_defaults(func=cmd_view)
+
+    porb = sub.add_parser("render-orbit", help="Render smooth 360-degree inspection orbit.mp4 without downloading PLY")
+    porb.add_argument("--ply", required=True, help="Path to scene.ply or scene.compressed.ply")
+    porb.add_argument("--transforms", default=None, help="Optional transforms.json for camera ring / loop trajectory")
+    porb.add_argument("--out", required=True, help="Output MP4 file path")
+    porb.add_argument("--width", type=int, default=1200)
+    porb.add_argument("--height", type=int, default=800)
+    porb.add_argument("--fps", type=int, default=30)
+    porb.add_argument("--frames", type=int, default=240)
+    porb.add_argument("--path", default="orbit", choices=("orbit", "camera_loop"))
+    porb.add_argument("--device", default="auto", choices=("auto", "cuda", "cpu"))
+    porb.add_argument("--backend", default="auto", choices=("auto", "torch_tile", "gsplat"))
+    porb.add_argument("--sh-degree", type=int, default=-1, help="Override SH degree (-1 = scene max)")
+    porb.add_argument("--bg", default="black", choices=("black", "white", "gray"))
+    porb.set_defaults(func=cmd_render_orbit)
+
+    pcmp = sub.add_parser("compress-ply", help="Compress standard 3DGS .ply into PlayCanvas SuperSplat .compressed.ply")
+    pcmp.add_argument("--in", dest="in_ply", required=True, help="Input binary 3DGS .ply")
+    pcmp.add_argument("--out", dest="out_ply", required=True, help="Output .compressed.ply")
+    pcmp.add_argument("--chunk-size", type=int, default=256)
+    pcmp.add_argument("--sh-degree", type=int, default=1, choices=(0, 1, 2, 3))
+    pcmp.set_defaults(func=cmd_compress_ply)
 
     args = p.parse_args(argv)
     args.func(args)

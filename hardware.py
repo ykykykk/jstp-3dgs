@@ -4,6 +4,7 @@ import inspect
 import os
 import shutil
 import subprocess
+import threading
 
 import torch
 
@@ -151,8 +152,13 @@ def compute_auto_profile(
     if cfg.consolidate_batch_views > 0:
         consolidate_cam_batch = int(cfg.consolidate_batch_views)
     elif has_gsplat:
+        max_g = int(getattr(cfg, "max_gaussians", 250_000))
+        n_blk = int(getattr(cfg, "num_spatial_blocks", 1))
+        blk_g = int(getattr(cfg, "block_max_gaussians", 500_000))
+        eff_g = blk_g if (n_blk == 0 or n_blk > 1) else max_g
+        g_gb = max(0.0, float(eff_g) / 1_000_000.0)
         sm_cap = max(2, min(16, sm_count // 10))
-        vram_cap = max(2, int((vram_gb * 0.28) / max(0.25, px_mp * 0.9)))
+        vram_cap = max(2, int((vram_gb * 0.36) / max(0.25, px_mp * 0.9 + 0.45 * g_gb)))
         consolidate_cam_batch = max(2, min(sm_cap, vram_cap))
     else:
         consolidate_cam_batch = 1
@@ -289,3 +295,72 @@ def sample_gpu_utilization() -> dict[str, float]:
         except Exception:
             pass
     return out
+
+
+class GpuUtilMonitor:
+    """Background GPU telemetry sampler collecting SM/VRAM/power stats without stalling the training loop."""
+
+    def __init__(self, device: torch.device, *, interval_s: float = 0.5) -> None:
+        self.device = device
+        self.enabled = (device.type == "cuda")
+        self.interval_s = max(0.1, float(interval_s))
+        self.samples: list[dict[str, float]] = []
+        self._lock = threading.Lock()
+        self._stop_ev = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> "GpuUtilMonitor":
+        if not self.enabled or self._thread is not None:
+            return self
+        self._stop_ev.clear()
+
+        def _poll() -> None:
+            while not self._stop_ev.is_set():
+                s = sample_gpu_utilization()
+                if s:
+                    with self._lock:
+                        self.samples.append(s)
+                self._stop_ev.wait(self.interval_s)
+
+        self._thread = threading.Thread(target=_poll, daemon=True, name="jstp-gpu-monitor")
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        if self._thread is not None:
+            self._stop_ev.set()
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+    def latest(self) -> dict[str, float]:
+        with self._lock:
+            return dict(self.samples[-1]) if self.samples else {}
+
+    def summary(self) -> dict[str, float]:
+        with self._lock:
+            snap = list(self.samples)
+        if not snap and self.enabled:
+            s = sample_gpu_utilization()
+            if s:
+                snap = [s]
+        if not snap:
+            return {}
+        gpu_vals = [s["gpu_util_pct"] for s in snap if "gpu_util_pct" in s]
+        mem_vals = [s["mem_util_pct"] for s in snap if "mem_util_pct" in s]
+        pwr_vals = [s["power_w"] for s in snap if "power_w" in s]
+        summary_out: dict[str, float] = {}
+        if gpu_vals:
+            summary_out["gpu_util_mean_pct"] = round(sum(gpu_vals) / len(gpu_vals), 1)
+            summary_out["gpu_util_max_pct"] = round(max(gpu_vals), 1)
+            summary_out["util_samples"] = len(gpu_vals)
+        if mem_vals:
+            summary_out["mem_util_mean_pct"] = round(sum(mem_vals) / len(mem_vals), 1)
+        if pwr_vals:
+            summary_out["power_mean_w"] = round(sum(pwr_vals) / len(pwr_vals), 1)
+        return summary_out
+
+    def __enter__(self) -> "GpuUtilMonitor":
+        return self.start()
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.stop()

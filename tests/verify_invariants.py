@@ -1498,7 +1498,7 @@ def _check_colab_gsplat_compat_and_portable_resume() -> None:
     assert nb_path.is_file() and sh_path.is_file() and ps_path.is_file() and rj_path.is_file()
 
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
-    assert nb["nbformat"] == 4 and len(nb["cells"]) == 9
+    assert nb["nbformat"] == 4 and len(nb["cells"]) >= 11
     for cell in nb["cells"]:
         if cell.get("cell_type") == "code":
             lines = [ln for ln in cell["source"] if not ln.lstrip().startswith(("!", "%"))]
@@ -3086,6 +3086,512 @@ def _check_rootsift_subpixel_and_lm_schur_ba() -> None:
     assert rot_rt_err < 0.01, f"SE(3) log/exp roundtrip error at 170 deg too high: {rot_rt_err:.4f} deg"
 
 
+def _check_mcmc_relocation_and_ultra_preset() -> None:
+    import tempfile
+    from pathlib import Path
+    from ..consolidator import (
+        JointConsolidator,
+        apply_mcmc_step,
+        compute_binomial_relocation_state,
+    )
+    from ..hardware import compute_auto_profile, make_adam
+    from ..ply_io import inspect_ply_header_stats, load_standard_ply, save_standard_ply
+
+    dev = _verify_device()
+    torch.manual_seed(43)
+
+    # 1. Binomial relocation conservation theorem in float64 across ratios 1..4
+    op_old = torch.tensor([0.2, 0.5, 0.75, 0.9], device=dev, dtype=torch.float32)
+    sc_old = torch.tensor([[0.1, 0.2, 0.3], [0.4, 0.4, 0.4], [0.05, 0.15, 0.2], [0.3, 0.2, 0.1]], device=dev)
+    ratios = torch.tensor([1, 2, 3, 4], device=dev, dtype=torch.long)
+    op_new, sc_new = compute_binomial_relocation_state(op_old, sc_old, ratios)
+    assert float((op_new[0] - op_old[0]).abs().item()) < 1e-6
+    assert float((sc_new[0] - sc_old[0]).abs().max().item()) < 1e-6
+    composed = 1.0 - torch.pow(1.0 - op_new.double(), ratios.double())
+    assert float((composed - op_old.double()).abs().max().item()) < 1e-5
+    assert bool(torch.isfinite(sc_new).all().item()) and float(sc_new.min().item()) > 0.0
+
+    # 2. Live MCMC step: dead relocation + Adam row reset + 20:1 needle split + quota growth
+    n_g = 80
+    means = torch.randn(n_g, 3, device=dev) * 0.4 + torch.tensor([0.0, 0.0, 3.0], device=dev)
+    quats = F.normalize(torch.randn(n_g, 4, device=dev), dim=-1)
+    ls = torch.full((n_g, 3), math.log(0.08), device=dev)
+    op_l = torch.full((n_g, 1), 1.5, device=dev)
+    sh_dc = torch.randn(n_g, 1, 3, device=dev) * 0.2
+    fld = JSTPLatentGaussianField(
+        means=means,
+        quats=quats,
+        log_scales=ls,
+        opacity_logits=op_l,
+        sh_dc=sh_dc,
+        num_views=4,
+        init_focal=60.0,
+        sh_degree=1,
+        addr_dim=16,
+        spec_dim=24,
+        num_experts=2,
+        top_k_experts=1,
+        use_sparse_delta=False,
+    ).to(dev)
+    opt = make_adam(
+        [{"name": "pg", "params": fld.per_gaussian_parameters(), "lr": 0.01}],
+        use_fused=False,
+    )
+    for _ in range(3):
+        opt.zero_grad(set_to_none=True)
+        m, q, l_s, o_l, sh, aux, _ = fld.effective_attributes()
+        (m.square().mean() + l_s.square().mean() + o_l.square().mean() + sh.square().mean() + aux).backward()
+        opt.step()
+
+    with torch.no_grad():
+        fld.base_opacity_logits.data[:3].fill_(-7.0)  # dead (< 0.001)
+        fld.base_log_scales.data[5] = torch.tensor([math.log(0.40), math.log(0.02), math.log(0.02)], device=dev)
+        fld.base_log_scales.data[6] = torch.tensor([math.log(0.02), math.log(0.40), math.log(0.02)], device=dev)
+        _, _, log_s_eff, op_eff, _, _, _ = fld.effective_attributes(include_shared=False)
+
+    surv_row_exp_before = opt.state[fld.means]["exp_avg"][15].clone()
+    assert float(surv_row_exp_before.abs().max().item()) > 0.0
+
+    res_mcmc = apply_mcmc_step(
+        fld,
+        opt,
+        avg_pos_abs=torch.ones(n_g, device=dev) * 0.01,
+        log_s=log_s_eff,
+        op_log=op_eff,
+        max_scale_allowed=torch.full((n_g,), 5.0, device=dev),
+        max_gaussians=96,
+        mcmc_dead_opacity=0.012,
+        mcmc_growth_ratio=0.10,
+        needle_split_ratio=10.5,
+        ext=2.0,
+        step=100,
+        adc_interval=100,
+        adc_until_step=500,
+    )
+    assert res_mcmc["relocated"] == 3, f"Expected 3 dead relocated, got {res_mcmc}"
+    assert res_mcmc["split"] == 2, f"Expected 2 needles split, got {res_mcmc}"
+    assert res_mcmc["cloned"] > 0 and fld.num_gaussians <= 96
+    dead_reset_exp = opt.state[fld.means]["exp_avg"][:3]
+    assert float(dead_reset_exp.abs().max().item()) == 0.0, "Relocated dead Adam rows must be reset"
+    assert float((opt.state[fld.means]["exp_avg"][15] - surv_row_exp_before).abs().max().item()) < 1e-7
+    sc_after = torch.exp(fld.base_log_scales.data)
+    ar_after = sc_after.max(dim=-1).values / sc_after.min(dim=-1).values.clamp_min(1e-8)
+    assert float(ar_after[[5, 6]].max().item()) < 12.0, f"20:1 needles not split: {ar_after[[5, 6]].tolist()}"
+
+    # 2b. Verify isotropic large high-gradient blob splits uniformly by 0.625x while keeping aspect ~1.0
+    n_cur_b = fld.num_gaussians
+    with torch.no_grad():
+        fld.base_log_scales.data[10] = math.log(0.25)
+        fld.base_opacity_logits.data[10] = 1.5
+        _, _, ls_b, op_b, _, _, _ = fld.effective_attributes(include_shared=False)
+    avg_pos_b = torch.zeros(n_cur_b, device=dev)
+    avg_pos_b[10] = 0.01
+    res_blob = apply_mcmc_step(
+        fld,
+        opt,
+        avg_pos_abs=avg_pos_b,
+        log_s=ls_b,
+        op_log=op_b,
+        max_scale_allowed=torch.full((n_cur_b,), 5.0, device=dev),
+        max_gaussians=n_cur_b + 8,
+        mcmc_dead_opacity=0.012,
+        mcmc_growth_ratio=0.05,
+        needle_split_ratio=0.0,
+        ext=2.0,
+        step=100,
+        adc_interval=100,
+        adc_until_step=500,
+        pos_grad_thresh=0.0002,
+    )
+    assert res_blob["split"] == 1 and res_blob["cloned"] > 0
+    sc_b10 = torch.exp(fld.base_log_scales.data[10])
+    sc_child = torch.exp(fld.base_log_scales.data[n_cur_b])
+    assert float((sc_child - 0.25 * 0.625).abs().max().item()) < 1e-4
+    assert abs(float((sc_b10.max() / sc_b10.min()).item()) - 1.0) < 1e-4
+    assert abs(float((sc_child.max() / sc_child.min()).item()) - 1.0) < 1e-4
+
+    # 3. End-to-end JointConsolidator MCMC + ultra preset + streamed SH3 PLY parity
+    rgbs, poses, K_s, scene = _make_textured_orbit_scene(num_valid=4, width=32, height=24, seed=43)
+    items = [
+        ImageItem(
+            index=i,
+            name=f"mc_{i:02d}.png",
+            path="",
+            rgb=rgbs[i],
+            rgb_half=F.interpolate(rgbs[i].permute(2, 0, 1).unsqueeze(0), scale_factor=0.5, mode="area")[0].permute(1, 2, 0),
+            rgb_quarter=F.interpolate(rgbs[i].permute(2, 0, 1).unsqueeze(0), scale_factor=0.25, mode="area")[0].permute(1, 2, 0),
+            fx_init=float(K_s[0, 0].item()),
+            fy_init=float(K_s[0, 0].item()),
+            cx=16.0,
+            cy=12.0,
+            focal_source="test",
+        )
+        for i in range(4)
+    ]
+    img_set = _to_device_image_set(items, 32, 24, dev)
+    fld_mc = JSTPLatentGaussianField(
+        means=scene["means"],
+        quats=scene["quats"],
+        log_scales=torch.full((scene["means"].size(0), 3), math.log(0.11)),
+        opacity_logits=torch.full((scene["means"].size(0), 1), 1.4),
+        sh_dc=scene["sh"][:, 0:1, :],
+        num_views=4,
+        init_focal=float(K_s[0, 0].item()),
+        sh_degree=1,
+        addr_dim=16,
+        spec_dim=24,
+        num_experts=2,
+        top_k_experts=1,
+        use_sparse_delta=False,
+    ).to(dev)
+    with torch.no_grad():
+        for vid, T_p in enumerate(poses):
+            fld_mc.set_view_pose_w2c(vid, T_p, admitted=True)
+    cal = SceneScaleCalibration().to(dev)
+    cal.fit_from_seed(torch.zeros(4, 3, device=dev), scene["means"].to(dev))
+    cfg_mc = get_preset_config("cpu_smoke").with_overrides(
+        image_width=32,
+        image_height=24,
+        consolidation_steps=6,
+        adc_interval=3,
+        adc_until_step=4,
+        max_gaussians=120,
+        consolidate_batch_views=2,
+        mcmc_relocate=True,
+        mcmc_growth_ratio=0.10,
+        needle_split_ratio=10.5,
+        needle_reg_weight=0.008,
+        needle_aspect_thresh=10.0,
+        opacity_reg_weight=0.001,
+        scale_reg_weight=0.0005,
+        use_sparse_delta=False,
+    )
+    rep_mc = JointConsolidator(cfg_mc).consolidate(fld_mc, img_set, cal, admitted_views=[0, 1, 2, 3], anchor_view=0)
+    assert rep_mc.adc_events >= 1 and rep_mc.train_psnr > 5.0 and torch.isfinite(fld_mc.means).all()
+
+    ultra = get_preset_config("ultra")
+    assert ultra.image_width == 1200 and ultra.image_height == 800
+    assert ultra.sh_degree == 3 and ultra.max_gaussians == 2_250_000 and ultra.mcmc_relocate is True
+    prof_u = compute_auto_profile(
+        torch.device("cpu"),
+        cfg=ultra,
+        num_views=185,
+        width=ultra.image_width,
+        height=ultra.image_height,
+        has_gsplat=True,
+        _override_hw={"gpu_name": "Sim-A100", "vram_gb": 40.0, "sm_count": 108, "cc_major": 8, "cc_minor": 0},
+    )
+    assert 2 <= prof_u.consolidate_cam_batch <= 8
+
+    # Streamed SH3 PLY parity across multiple chunks
+    n_p = 45
+    baked_p = {
+        "means": torch.randn(n_p, 3),
+        "quats": F.normalize(torch.randn(n_p, 4), dim=-1),
+        "log_scales": torch.full((n_p, 3), -2.0),
+        "opacity_logits": torch.randn(n_p, 1),
+        "sh_dc": torch.randn(n_p, 1, 3),
+        "sh_rest": torch.randn(n_p, 15, 3),
+    }
+    with tempfile.TemporaryDirectory() as td:
+        ply_p = Path(td) / "ultra_stream.ply"
+        save_standard_ply(ply_p, baked_p, chunk_size=17)
+        st = inspect_ply_header_stats(ply_p)
+        assert st["num_gaussians"] == n_p and st["sh_rest_bands"] == 15 and st["all_finite"] is True
+        loaded_p = load_standard_ply(ply_p, device=torch.device("cpu"))
+        for key in ("means", "quats", "log_scales", "opacity_logits", "sh_dc", "sh_rest"):
+            assert float((loaded_p[key] - baked_p[key]).abs().max().item()) < 1e-6, f"PLY chunk mismatch on {key}"
+
+    # 4. Sanitize uninitialized NaN in culled gsplat meta["depths"] / meta["means2d"] slots
+    import sys
+    import types
+    from .. import renderer as renderer_mod
+    from ..consolidator.losses import compute_batch_loss
+
+    orig_mod = sys.modules.get("gsplat")
+    orig_cached = renderer_mod._GSPLAT_IMPORT_OK
+    try:
+        fake_gsplat = types.ModuleType("gsplat")
+
+        def _nan_culled_rasterization(*, means, quats, scales, opacities, colors, viewmats, Ks, width, height, **kw):
+            c_b, n_pts = viewmats.size(0), means.size(0)
+            coupling = (means.sum() + opacities.sum() + colors.sum()) * 1e-5
+            renders = torch.full((c_b, height, width, 4), 0.3, device=means.device, dtype=torch.float32) + coupling
+            alphas = torch.full((c_b, height, width, 1), 0.7, device=means.device, dtype=torch.float32)
+            m2d = torch.zeros((c_b, n_pts, 2), device=means.device, dtype=torch.float32, requires_grad=True)
+            radii = torch.full((c_b, n_pts), 4.0, device=means.device, dtype=torch.float32)
+            depths = torch.full((c_b, n_pts), 2.5, device=means.device, dtype=torch.float32)
+            # Simulate gsplat cudaEmpty garbage (NaN) on culled index 0
+            radii[:, 0] = 0.0
+            depths[:, 0] = float("nan")
+            return renders, alphas, {"means2d": m2d, "radii": radii, "depths": depths}
+
+        fake_gsplat.rasterization = _nan_culled_rasterization
+        sys.modules["gsplat"] = fake_gsplat
+        renderer_mod._GSPLAT_IMPORT_OK = True
+
+        fld_nan = JSTPLatentGaussianField(
+            means=scene["means"],
+            quats=scene["quats"],
+            log_scales=torch.full((scene["means"].size(0), 3), math.log(0.11)),
+            opacity_logits=torch.full((scene["means"].size(0), 1), 1.2),
+            sh_dc=scene["sh"][:, 0:1, :],
+            num_views=4,
+            init_focal=float(K_s[0, 0].item()),
+            sh_degree=1,
+            addr_dim=16,
+            spec_dim=24,
+            num_experts=2,
+            top_k_experts=1,
+            use_sparse_delta=False,
+        ).to(dev)
+        with torch.no_grad():
+            for vid, T_p in enumerate(poses):
+                fld_nan.set_view_pose_w2c(vid, T_p, admitted=True)
+        cfg_nan = cfg_mc.with_overrides(backend="gsplat", frustum_cull_latent=False, floater_neg_weight=0.1)
+        loss_nan, out_nan, *_ = compute_batch_loss(
+            cfg_nan, fld_nan, img_set, [0, 1], cal, full_res=True, track_2d_grad=True, include_floater_neg=True
+        )
+        assert bool(torch.isfinite(out_nan.depths_cam).all().item())
+        assert bool(torch.isfinite(loss_nan).all().item())
+        loss_nan.backward()
+        assert fld_nan.base_opacity_logits.grad is not None and bool(torch.isfinite(fld_nan.base_opacity_logits.grad).all().item())
+        assert fld_nan.means.grad is not None and bool(torch.isfinite(fld_nan.means.grad).all().item())
+    finally:
+        if orig_mod is None:
+            sys.modules.pop("gsplat", None)
+        else:
+            sys.modules["gsplat"] = orig_mod
+        renderer_mod._GSPLAT_IMPORT_OK = orig_cached
+
+    # 5. Unmasked MoE equivalence & multi-chunk BF16 checkpointed shared_delta on CUDA
+    from ..v9_primitives import ModalityAgnosticMoE
+
+    moe_eq = ModalityAgnosticMoE(24, 48, num_experts=4, top_k=2).to(dev)
+    x_eq = torch.randn(32, 24, device=dev)
+    out_none, aux_none = moe_eq(x_eq, valid=None)
+    out_ones, aux_ones = moe_eq(x_eq, valid=torch.ones(32, dtype=torch.bool, device=dev))
+    assert float((out_none - out_ones).abs().max().item()) < 1e-6
+    assert float((aux_none - aux_ones).abs().item()) < 1e-6
+
+    if dev.type == "cuda":
+        n_ck = 140_000
+        fld_ck = JSTPLatentGaussianField(
+            means=torch.randn(n_ck, 3, device=dev),
+            quats=F.normalize(torch.randn(n_ck, 4, device=dev), dim=-1),
+            log_scales=torch.full((n_ck, 3), -2.0, device=dev),
+            opacity_logits=torch.zeros(n_ck, 1, device=dev),
+            sh_dc=torch.zeros(n_ck, 1, 3, device=dev),
+            num_views=2,
+            init_focal=500.0,
+            sh_degree=3,
+            addr_dim=24,
+            spec_dim=48,
+            omega_rank=8,
+            num_experts=4,
+            top_k_experts=2,
+            use_sparse_delta=False,
+        ).to(dev)
+        with torch.no_grad():
+            fld_ck.omega_P.normal_(0.0, 0.2)
+            fld_ck.write_V.normal_(0.0, 0.2)
+        g_params_ck = [fld_ck.z_raw, fld_ck.omega_P, fld_ck.omega_Q, fld_ck.bundle_tau, fld_ck.write_U, fld_ck.write_V]
+
+        # Test torch.autograd.grad (AGEM path) across multiple chunks (chunk_size=65536)
+        sh_ck, aux_ck, gmean_ck = fld_ck.shared_delta(chunk_size=65536)
+        assert sh_ck.shape == (n_ck, fld_ck.attr_dim) and gmean_ck.shape == (1, fld_ck.bundle_dim)
+        loss_ag = sh_ck.square().mean() + 0.01 * aux_ck + 0.002 * fld_ck.effective_bundle_count(gmean_ck)
+        grads_ag = torch.autograd.grad(loss_ag, g_params_ck, allow_unused=True)
+        for p_n, g_a in zip(["z_raw", "omega_P", "omega_Q", "bundle_tau", "write_U", "write_V"], grads_ag):
+            assert g_a is not None and torch.isfinite(g_a).all() and float(g_a.abs().max().item()) > 0.0, f"Bad autograd.grad on {p_n}"
+
+        # Test standard loss.backward() + neff parity vs unchunked fp32 reference
+        sh_ck2, aux_ck2, gmean_ck2 = fld_ck.shared_delta(chunk_size=65536)
+        neff_ck = float(fld_ck.effective_bundle_count(gmean_ck2).item())
+        loss_bw = sh_ck2.square().mean() + 0.01 * aux_ck2 + 0.002 * fld_ck.effective_bundle_count(gmean_ck2)
+        loss_bw.backward()
+        for p_n, p_t in zip(["z_raw", "omega_P", "omega_Q", "bundle_tau", "write_U", "write_V"], g_params_ck):
+            assert p_t.grad is not None and torch.isfinite(p_t.grad).all() and float(p_t.grad.abs().max().item()) > 0.0, f"Bad backward grad on {p_n}"
+        with torch.no_grad():
+            phi_ref = fld_ck.spectral_keys()
+            gated_ref = phi_ref * torch.sigmoid((phi_ref.abs() - fld_ck.bundle_tau.unsqueeze(0)) / 0.06)
+            neff_ref = float(fld_ck.effective_bundle_count(gated_ref).item())
+            assert abs(neff_ck - neff_ref) < 5e-2, f"neff mismatch: {neff_ck} vs {neff_ref}"
+
+
+def _check_cloud_viewer_orbit_and_compressed_ply() -> None:
+    import math
+    import tempfile
+    from pathlib import Path
+    import numpy as np
+    from ..ply_io import (
+        export_compressed_ply,
+        inspect_compressed_ply_header,
+        load_compressed_ply,
+        save_standard_ply,
+        save_transforms_json,
+    )
+    from ..viewer import (
+        _find_ffmpeg_exe,
+        _prepare_resident_splats,
+        _render_single_frame,
+        check_viewer_vram_guard,
+        compute_scene_frame,
+        fit_orbit_trajectory,
+        interpolate_camera_loop,
+        load_transforms_json,
+        make_opencv_lookat_c2w,
+        render_orbit_video,
+    )
+
+    dev = _verify_device()
+    rng = np.random.default_rng(44)
+    # 600 well-separated Gaussians on a jittered 10x10x6 grid -> 3 PlayCanvas chunks of 256
+    gx, gy, gz = np.meshgrid(np.linspace(-2.5, 2.5, 10), np.linspace(-2.5, 2.5, 10), np.linspace(-1.5, 1.5, 6), indexing="ij")
+    grid_pts = np.stack((gx.reshape(-1), gy.reshape(-1), gz.reshape(-1)), axis=1).astype(np.float32)
+    means_np = grid_pts + rng.uniform(-0.08, 0.08, size=grid_pts.shape).astype(np.float32)
+    quats_np = rng.normal(size=(600, 4)).astype(np.float32)
+    quats_np /= np.linalg.norm(quats_np, axis=1, keepdims=True)
+    scales_np = rng.uniform(-3.8, -1.2, size=(600, 3)).astype(np.float32)
+    op_np = rng.uniform(-1.2, 2.0, size=(600, 1)).astype(np.float32)
+    sh_dc_np = rng.uniform(-1.5, 1.5, size=(600, 1, 3)).astype(np.float32)
+    sh_rest_np = rng.uniform(-2.0, 2.0, size=(600, 15, 3)).astype(np.float32)
+
+    baked = {
+        "means": torch.from_numpy(means_np),
+        "quats": torch.from_numpy(quats_np),
+        "log_scales": torch.from_numpy(scales_np),
+        "opacity_logits": torch.from_numpy(op_np),
+        "sh_dc": torch.from_numpy(sh_dc_np),
+        "sh_rest": torch.from_numpy(sh_rest_np),
+    }
+
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        raw_ply = td / "scene.ply"
+        cmp_ply = td / "scene.compressed.ply"
+        cmp3_ply = td / "scene_sh3.compressed.ply"
+        save_standard_ply(raw_ply, baked, chunk_size=256)
+
+        stats1 = export_compressed_ply(raw_ply, cmp_ply, chunk_size=256, sh_degree=1)
+        assert stats1["num_gaussians"] == 600 and stats1["num_chunks"] == 3 and stats1["sh_degree"] == 1
+        assert cmp_ply.stat().st_size < 0.25 * raw_ply.stat().st_size, "Compressed PLY must be <0.25x raw size"
+
+        hdr = inspect_compressed_ply_header(cmp_ply)
+        assert hdr["is_compressed"] is True and hdr["num_chunks"] == 3 and hdr["num_vertices"] == 600
+        assert len(hdr["sh_props"]) == 9
+
+        stats3 = export_compressed_ply(raw_ply, cmp3_ply, chunk_size=256, sh_degree=3)
+        hdr3 = inspect_compressed_ply_header(cmp3_ply)
+        assert stats3["sh_degree"] == 3 and len(hdr3["sh_props"]) == 45
+
+        dec = load_compressed_ply(cmp_ply, device=torch.device("cpu"))
+        dmat = torch.cdist(dec["means"], baked["means"])
+        nn_idx = dmat.argmin(dim=1)
+        assert len(set(nn_idx.tolist())) == 600, "Morton-reordered points must map 1-to-1 to source Gaussians"
+
+        mean_mae = float((dec["means"] - baked["means"][nn_idx]).abs().mean().item())
+        scale_mae = float((dec["log_scales"] - baked["log_scales"][nn_idx]).abs().mean().item())
+        dc_mae = float((dec["sh_dc"] - baked["sh_dc"][nn_idx]).abs().mean().item())
+        op_mae = float((torch.sigmoid(dec["opacity_logits"]) - torch.sigmoid(baked["opacity_logits"][nn_idx])).abs().mean().item())
+        sh1_mae = float((dec["sh_rest"] - baked["sh_rest"][nn_idx, :3, :]).abs().mean().item())
+
+        q_dec = F.normalize(dec["quats"], dim=-1)
+        q_ref = F.normalize(baked["quats"][nn_idx], dim=-1)
+        dots = (q_dec * q_ref).sum(dim=-1).abs().clamp(max=1.0)
+        q_err_deg = float((2.0 * torch.acos(dots) * (180.0 / math.pi)).mean().item())
+
+        assert mean_mae < 1e-2, f"means MAE too high: {mean_mae}"
+        assert scale_mae < 2e-2, f"log_scales MAE too high: {scale_mae}"
+        assert q_err_deg < 1.0, f"quat geodesic error too high: {q_err_deg}"
+        assert dc_mae < 3e-2, f"sh_dc MAE too high: {dc_mae}"
+        assert op_mae < 2e-2, f"opacity MAE too high: {op_mae}"
+        assert sh1_mae < 3e-2, f"sh_rest MAE too high: {sh1_mae}"
+
+        # 2. Synthetic tilted OpenCV camera ring + orbit & loop generation
+        true_up = np.array([0.1, -1.0, 0.05], dtype=np.float64)
+        true_up /= np.linalg.norm(true_up)
+        true_center = np.array([0.4, -0.2, 0.1], dtype=np.float64)
+        e1_ref = np.cross(true_up, np.array([0.0, 0.0, 1.0], dtype=np.float64))
+        e1_ref /= np.linalg.norm(e1_ref)
+        e2_ref = np.cross(true_up, e1_ref)
+        e2_ref /= np.linalg.norm(e2_ref)
+
+        poses_w2c = []
+        names = []
+        admitted = []
+        K_t = torch.tensor([[80.0, 0.0, 32.0], [0.0, 80.0, 24.0], [0.0, 0.0, 1.0]], dtype=torch.float32)
+        for i in range(24):
+            th = (2.0 * math.pi * float(i)) / 24.0
+            pos_i = true_center + 4.0 * math.cos(th) * e1_ref + 4.0 * math.sin(th) * e2_ref + 0.6 * true_up
+            c2w_i = make_opencv_lookat_c2w(pos_i, true_center, true_up)
+            w2c_t = torch.linalg.inv(torch.from_numpy(c2w_i)).float()
+            poses_w2c.append(w2c_t)
+            names.append(f"frame_{i:03d}.png")
+            admitted.append(True)
+
+        tf_path = save_transforms_json(td / "transforms.json", poses_w2c, K_t, names, admitted, 64, 48)
+        tf_data = load_transforms_json(tf_path)
+        s_frame = compute_scene_frame(means_np, tf_data["c2w_list"])
+        assert float(np.dot(s_frame["up"], true_up)) > 0.99
+        assert float(np.sqrt(np.sum((s_frame["center"] - true_center) ** 2))) < 0.25
+
+        for traj in (
+            fit_orbit_trajectory(tf_data["c2w_list"], means_np, num_frames=36),
+            interpolate_camera_loop(tf_data["c2w_list"], num_frames=36, means_np=means_np),
+        ):
+            assert len(traj) == 36
+            for mat in traj:
+                assert np.all(np.isfinite(mat))
+                R_t = torch.from_numpy(mat[:3, :3])
+                assert float(torch.linalg.norm(R_t.t() @ R_t - torch.eye(3, dtype=torch.float64)).item()) < 1e-5
+                assert abs(float(torch.linalg.det(R_t).item()) - 1.0) < 1e-5
+
+        # 3. VRAM guard unit check (with mocked torch.cuda.mem_get_info)
+        raw_bytes = int(raw_ply.stat().st_size)
+        orig_mem_info = torch.cuda.mem_get_info
+        try:
+            torch.cuda.mem_get_info = lambda *_a, **_kw: (int(1.5 * raw_bytes), 16 * (1024 ** 3))
+            raised = False
+            try:
+                check_viewer_vram_guard(raw_ply, torch.device("cuda"))
+            except RuntimeError as exc:
+                raised = "VRAM safety guard" in str(exc) and "--max-splats" in str(exc)
+            assert raised, "VRAM guard should block when free < 2.5x PLY size"
+
+            torch.cuda.mem_get_info = lambda *_a, **_kw: (int(3.0 * raw_bytes), 16 * (1024 ** 3))
+            ok_guard = check_viewer_vram_guard(raw_ply, torch.device("cuda"))
+            assert ok_guard["checked"] is True
+
+            torch.cuda.mem_get_info = lambda *_a, **_kw: (int(1.0 * raw_bytes), 16 * (1024 ** 3))
+            sub_guard = check_viewer_vram_guard(raw_ply, torch.device("cuda"), max_splats=100)
+            assert sub_guard["checked"] is True
+        finally:
+            torch.cuda.mem_get_info = orig_mem_info
+
+        # 4. Multi-mode frame rendering (RGB / Depth / Alpha) & optional MP4 check
+        scene_res = _prepare_resident_splats(cmp_ply, dev, max_splats=0)
+        K_np = tf_data["K"]
+        c2w_0 = tf_data["c2w_list"][0]
+        for mode in ("RGB", "Depth", "Alpha"):
+            img_u8 = _render_single_frame(scene_res, c2w_0, K_np, 64, 48, render_mode=mode, bg_rgb=(0.0, 0.0, 0.0))
+            assert img_u8.shape == (48, 64, 3) and img_u8.dtype == np.uint8
+            assert int(img_u8.max()) > int(img_u8.min()), f"Rendered {mode} frame should be non-constant"
+
+        has_imageio = False
+        try:
+            import imageio.v2  # noqa: F401
+            has_imageio = True
+        except Exception:
+            pass
+        if _find_ffmpeg_exe() is not None or has_imageio:
+            out_mp4 = td / "tiny_orbit.mp4"
+            orb_res = render_orbit_video(
+                cmp_ply, tf_path, out_mp4, width=64, height=48, fps=6, frames=6, device=dev.type
+            )
+            assert out_mp4.is_file() and out_mp4.stat().st_size > 0 and orb_res["frames"] == 6
+
+
 _FAST_INVARIANTS = {
     "01_se3_exp_log_rodrigues_fd",
     "03_renderer_autograd_gauss_pose_focal_fd",
@@ -3109,6 +3615,8 @@ _FAST_INVARIANTS = {
     "40_builtin_diagnostics_summary",
     "41_colmap_bin_parser_and_eval_poses",
     "42_rootsift_subpixel_and_lm_schur_ba",
+    "43_mcmc_relocation_and_ultra_preset",
+    "44_cloud_viewer_orbit_and_compressed_ply",
 }
 
 
@@ -3166,6 +3674,8 @@ def run_all_invariants(*, fast: bool = False, device: str = "cpu", only: str | N
         ("40_builtin_diagnostics_summary", _check_builtin_diagnostics_summary),
         ("41_colmap_bin_parser_and_eval_poses", _check_colmap_bin_parser_and_eval_poses),
         ("42_rootsift_subpixel_and_lm_schur_ba", _check_rootsift_subpixel_and_lm_schur_ba),
+        ("43_mcmc_relocation_and_ultra_preset", _check_mcmc_relocation_and_ultra_preset),
+        ("44_cloud_viewer_orbit_and_compressed_ply", _check_cloud_viewer_orbit_and_compressed_ply),
     ]
     tokens = [t.strip().lower() for t in only.split(",") if t.strip()] if only else []
     if fast and tokens:

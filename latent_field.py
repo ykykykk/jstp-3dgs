@@ -4,6 +4,7 @@ import math
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
 from .geometry import se3_exp
 from .v9_primitives import ModalityAgnosticMoE
@@ -123,8 +124,65 @@ class JSTPLatentGaussianField(nn.Module):
         phi = torch.cat((torch.sin(proj), torch.cos(proj)), dim=-1) / math.sqrt(float(self.spec_dim))
         return phi
 
-    def shared_delta(self, z_override: Tensor | None = None) -> tuple[Tensor, Tensor, Tensor]:
-        """Compute shared attribute deltas [N, attr_dim], MoE aux loss, and gated bundle activations [N, bundle_dim]."""
+    def _shared_delta_chunk(self, z_chunk: Tensor, omega: Tensor, use_bf16: bool) -> tuple[Tensor, Tensor, Tensor]:
+        z = F.normalize(z_chunk, dim=-1)
+        proj = z @ omega
+        phi = torch.cat((torch.sin(proj), torch.cos(proj)), dim=-1) / math.sqrt(float(self.spec_dim))
+        # Soft threshold from 合弦-局部互益复用.md: a = m * sigmoid((|m| - tau) / 0.06)
+        gated = phi * torch.sigmoid((phi.abs() - self.bundle_tau.unsqueeze(0)) / 0.06)
+        gated_abs_mean = gated.abs().mean(dim=0, keepdim=True)
+        if use_bf16:
+            g_in = gated.to(torch.bfloat16)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                moe_delta, moe_aux = self.moe(g_in)
+                mixed = g_in + 0.5 * moe_delta.to(torch.bfloat16)
+                shared = (mixed @ self.write_U.to(torch.bfloat16)) @ self.write_V.to(torch.bfloat16)
+            return shared.float(), moe_aux.float(), gated_abs_mean.float()
+        moe_delta, moe_aux = self.moe(gated)
+        mixed = gated + 0.5 * moe_delta
+        shared = (mixed @ self.write_U) @ self.write_V
+        return shared, moe_aux, gated_abs_mean
+
+    def shared_delta(self, z_override: Tensor | None = None, *, chunk_size: int = 262144) -> tuple[Tensor, Tensor, Tensor]:
+        """Compute shared attribute deltas [N, attr_dim], MoE aux loss, and gated bundle activations."""
+        z_in = self.z_raw if z_override is None else z_override
+        n = z_in.size(0)
+        if n == 0:
+            dev = z_in.device
+            return (
+                torch.zeros((0, self.attr_dim), device=dev, dtype=torch.float32),
+                torch.zeros((), device=dev, dtype=torch.float32),
+                torch.zeros((0, self.bundle_dim), device=dev, dtype=torch.float32),
+            )
+        if z_in.is_cuda and n >= 65536:
+            omega = self.current_omega()
+            use_bf16 = torch.cuda.is_bf16_supported()
+            grad_on = torch.is_grad_enabled() and (
+                z_in.requires_grad
+                or omega.requires_grad
+                or any(p.requires_grad for p in (self.bundle_tau, self.write_U, self.write_V, *self.moe.parameters()))
+            )
+            shared_parts: list[Tensor] = []
+            aux_acc = z_in.new_zeros((), dtype=torch.float32)
+            gmean_acc = z_in.new_zeros((1, self.bundle_dim), dtype=torch.float32)
+            for s0 in range(0, n, chunk_size):
+                z_c = z_in[s0 : min(n, s0 + chunk_size)]
+                w_c = float(z_c.size(0)) / float(n)
+                if grad_on:
+                    sh_c, aux_c, gm_c = _grad_checkpoint(
+                        self._shared_delta_chunk,
+                        z_c,
+                        omega,
+                        use_bf16,
+                        use_reentrant=False,
+                    )
+                else:
+                    sh_c, aux_c, gm_c = self._shared_delta_chunk(z_c, omega, use_bf16)
+                shared_parts.append(sh_c)
+                aux_acc = aux_acc + w_c * aux_c
+                gmean_acc = gmean_acc + w_c * gm_c
+            return torch.cat(shared_parts, dim=0), aux_acc, gmean_acc
+
         phi = self.spectral_keys(z_override)
         # Soft threshold from 合弦-局部互益复用.md: a = m * sigmoid((|m| - tau) / 0.06)
         gated = phi * torch.sigmoid((phi.abs() - self.bundle_tau.unsqueeze(0)) / 0.06)
