@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jstp_3dgs"
+version = "0.1.0"
+description = "JSTP-native zero-COLMAP, zero-3D-GT latent-coverage 3D Gaussian Splatting"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.1",
+    "numpy>=1.24",
+    "pillow>=10.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["jstp_3dgs*"]

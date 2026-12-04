@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+runs/
+_colab_staging/
+*.ply
+*.pt
+*.pth
+*.ckpt
+*.tar
+*.tar.gz
+*.zip
+.DS_Store
+.env*

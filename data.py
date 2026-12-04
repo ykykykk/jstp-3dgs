@@ -1,0 +1,557 @@
+"""Strict image-only ingestion with EXIF focal extraction, pyramids, and bounded-RAM LRU streaming."""
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+import random
+import threading
+
+import numpy as np
+from PIL import Image, ImageOps
+import torch
+from torch import Tensor
+from torch.nn import functional as F
+
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+
+@dataclass(frozen=True)
+class ImageMeta:
+    index: int
+    name: str
+    path: str
+    fx_init: float
+    fy_init: float
+    cx: float
+    cy: float
+    focal_source: str
+    exif_timestamp: str = ""
+
+    def K(self, scale: float = 1.0, device: torch.device | None = None) -> Tensor:
+        fx = self.fx_init * scale
+        fy = self.fy_init * scale
+        cx = self.cx * scale
+        cy = self.cy * scale
+        return torch.tensor(
+            [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]],
+            dtype=torch.float32,
+            device=device,
+        )
+
+
+@dataclass(frozen=True)
+class ImageItem:
+    index: int
+    name: str
+    path: str
+    rgb: Tensor          # [H, W, 3] float32 in [0, 1]
+    rgb_half: Tensor     # [H//2, W//2, 3]
+    rgb_quarter: Tensor  # [H//4, W//4, 3]
+    fx_init: float
+    fy_init: float
+    cx: float
+    cy: float
+    focal_source: str
+    exif_timestamp: str = ""
+
+    def K(self, scale: float = 1.0, device: torch.device | None = None) -> Tensor:
+        fx = self.fx_init * scale
+        fy = self.fy_init * scale
+        cx = self.cx * scale
+        cy = self.cy * scale
+        return torch.tensor(
+            [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]],
+            dtype=torch.float32,
+            device=device,
+        )
+
+
+def _scale_factor(scale: str) -> tuple[float, float]:
+    raise NotImplementedError  # Unused; handled directly with half/quarter integer dims
+
+
+def _downsample_hwc(rgb: Tensor, target_h: int, target_w: int) -> Tensor:
+    t = rgb.permute(2, 0, 1).unsqueeze(0)
+    out = F.interpolate(t, size=(max(8, target_h), max(8, target_w)), mode="area")
+    return out.squeeze(0).permute(1, 2, 0).contiguous()
+
+
+@dataclass
+class ImageSet:
+    items: list[ImageItem]
+    width: int
+    height: int
+    device: torch.device
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def get_meta(self, idx: int) -> ImageMeta:
+        it = self.items[idx]
+        return ImageMeta(
+            index=it.index,
+            name=it.name,
+            path=it.path,
+            fx_init=it.fx_init,
+            fy_init=it.fy_init,
+            cx=it.cx,
+            cy=it.cy,
+            focal_source=it.focal_source,
+            exif_timestamp=it.exif_timestamp,
+        )
+
+    def get_rgb(self, idx: int, scale: str = "full", device: torch.device | None = None) -> Tensor:
+        it = self.items[idx]
+        if scale == "full":
+            t = it.rgb
+        elif scale == "half":
+            t = it.rgb_half
+        elif scale == "quarter":
+            t = it.rgb_quarter
+        else:
+            raise ValueError(f"Unknown image scale {scale!r}")
+        dev = self.device if device is None else device
+        return t if t.device == dev else t.to(dev)
+
+    def get_K(self, idx: int, scale: str = "full", device: torch.device | None = None) -> Tensor:
+        dev = self.device if device is None else device
+        if scale == "full":
+            return self.items[idx].K(1.0, dev)
+        img = self.get_rgb(idx, scale, dev)
+        h_s, w_s, _ = img.shape
+        K_full = self.items[idx].K(1.0, dev)
+        sx = float(w_s) / float(self.width)
+        sy = float(h_s) / float(self.height)
+        return torch.diag(torch.tensor([sx, sy, 1.0], device=dev, dtype=torch.float32)) @ K_full
+
+    def sample_rgb_batch(
+        self, indices: list[int], scale: str = "full", device: torch.device | None = None
+    ) -> Tensor:
+        return torch.stack([self.get_rgb(i, scale, device) for i in indices], dim=0)
+
+    def stacked_rgb(self) -> Tensor:
+        return torch.stack([it.rgb for it in self.items], dim=0)
+
+    def stacked_quarter(self) -> Tensor:
+        return torch.stack([it.rgb_quarter for it in self.items], dim=0)
+
+    def to(self, device: torch.device) -> "ImageSet":
+        moved = [
+            ImageItem(
+                index=it.index,
+                name=it.name,
+                path=it.path,
+                rgb=it.rgb.to(device),
+                rgb_half=it.rgb_half.to(device),
+                rgb_quarter=it.rgb_quarter.to(device),
+                fx_init=it.fx_init,
+                fy_init=it.fy_init,
+                cx=it.cx,
+                cy=it.cy,
+                focal_source=it.focal_source,
+                exif_timestamp=it.exif_timestamp,
+            )
+            for it in self.items
+        ]
+        return ImageSet(items=moved, width=self.width, height=self.height, device=device)
+
+
+class _LazyImageProxy:
+    """Drop-in lazy item proxy exposing the exact same attributes/methods as ImageItem without pinning VRAM."""
+
+    def __init__(self, store: "StreamingImageStore", meta: ImageMeta):
+        self._store = store
+        self.index = meta.index
+        self.name = meta.name
+        self.path = meta.path
+        self.fx_init = meta.fx_init
+        self.fy_init = meta.fy_init
+        self.cx = meta.cx
+        self.cy = meta.cy
+        self.focal_source = meta.focal_source
+        self.exif_timestamp = meta.exif_timestamp
+
+    @property
+    def rgb(self) -> Tensor:
+        return self._store.get_rgb(self.index, "full", self._store.device)
+
+    @property
+    def rgb_half(self) -> Tensor:
+        return self._store.get_rgb(self.index, "half", self._store.device)
+
+    @property
+    def rgb_quarter(self) -> Tensor:
+        return self._store.get_rgb(self.index, "quarter", self._store.device)
+
+    def K(self, scale: float = 1.0, device: torch.device | None = None) -> Tensor:
+        dev = self._store.device if device is None else device
+        return torch.tensor(
+            [[self.fx_init * scale, 0.0, self.cx * scale], [0.0, self.fy_init * scale, self.cy * scale], [0.0, 0.0, 1.0]],
+            dtype=torch.float32,
+            device=dev,
+        )
+
+
+def _decode_resized_u8(path: str, width: int, height: int) -> Tensor:
+    with Image.open(path) as raw_im:
+        im = ImageOps.exif_transpose(raw_im).convert("RGB")
+        resized = im.resize((width, height), Image.Resampling.LANCZOS)
+        arr_u8 = np.array(resized, dtype=np.uint8, copy=True)
+    return torch.from_numpy(np.ascontiguousarray(arr_u8))
+
+
+class StreamingImageStore:
+    """Lazy, LRU-bounded image pyramid store scaling to 10,000+ high-res photos in O(1) GPU VRAM."""
+
+    def __init__(
+        self,
+        metas: list[ImageMeta],
+        *,
+        width: int,
+        height: int,
+        device: torch.device = torch.device("cpu"),
+        cache_ram_mb: int = 2048,
+    ):
+        self.metas = metas
+        self.width = width
+        self.height = height
+        self.device = device
+        self.half_w = max(16, width // 2)
+        self.half_h = max(16, height // 2)
+        self.q_w = max(16, width // 4)
+        self.q_h = max(16, height // 4)
+        self.max_cache_bytes = max(width * height * 3, int(cache_ram_mb) * 1024 * 1024)
+        self._lru_u8: OrderedDict[int, Tensor] = OrderedDict()
+        self.cache_bytes = 0
+        self.lru_hits = 0
+        self.lru_misses = 0
+        self._io_lock = threading.Lock()
+        self._gpu_full_u8: Tensor | None = None
+        self._gpu_half_f16: Tensor | None = None
+        self._gpu_quarter_f16: Tensor | None = None
+        self.items = [_LazyImageProxy(self, m) for m in metas]
+
+    def __len__(self) -> int:
+        return len(self.metas)
+
+    def get_meta(self, idx: int) -> ImageMeta:
+        return self.metas[idx]
+
+    def _load_u8(self, idx: int) -> Tensor:
+        with self._io_lock:
+            cached = self._lru_u8.get(idx)
+            if cached is not None:
+                self._lru_u8.move_to_end(idx)
+                self.lru_hits += 1
+                return cached
+
+        meta = self.metas[idx]
+        t_u8 = _decode_resized_u8(meta.path, self.width, self.height)
+        entry_bytes = int(t_u8.numel() * t_u8.element_size())
+
+        with self._io_lock:
+            cached_again = self._lru_u8.get(idx)
+            if cached_again is not None:
+                self._lru_u8.move_to_end(idx)
+                self.lru_hits += 1
+                return cached_again
+            self.lru_misses += 1
+            while self._lru_u8 and (self.cache_bytes + entry_bytes > self.max_cache_bytes):
+                _, ev = self._lru_u8.popitem(last=False)
+                self.cache_bytes -= int(ev.numel() * ev.element_size())
+            self._lru_u8[idx] = t_u8
+            self.cache_bytes += entry_bytes
+            return t_u8
+
+    def prefetch_indices(self, indices: list[int], max_workers: int = 8) -> None:
+        if self._gpu_full_u8 is not None or not indices:
+            return
+        with self._io_lock:
+            missing = [i for i in dict.fromkeys(indices) if i not in self._lru_u8]
+        if not missing:
+            return
+        if len(missing) == 1 or max_workers <= 1:
+            for idx in missing:
+                self._load_u8(idx)
+            return
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(missing))) as ex:
+            list(ex.map(self._load_u8, missing))
+
+    @torch.no_grad()
+    def warm_gpu_cache(self, max_vram_mb: int, *, io_workers: int = 8) -> dict:
+        if self.device.type != "cuda" or max_vram_mb <= 0 or not self.metas:
+            return {"cached_on_gpu": False, "reason": "cpu_or_disabled", "bytes_mb": 0.0}
+        n = len(self.metas)
+        full_bytes = n * self.height * self.width * 3
+        half_bytes = n * self.half_h * self.half_w * 3 * 2
+        q_bytes = n * self.q_h * self.q_w * 3 * 2
+        total_bytes = full_bytes + half_bytes + q_bytes
+        bytes_mb = round(float(total_bytes) / (1024.0 * 1024.0), 2)
+        if total_bytes > int(max_vram_mb) * 1024 * 1024:
+            return {"cached_on_gpu": False, "reason": "exceeds_budget", "bytes_mb": bytes_mb}
+
+        try:
+            paths = [m.path for m in self.metas]
+            workers = max(1, min(int(io_workers), n))
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                frames = list(ex.map(lambda p: _decode_resized_u8(p, self.width, self.height), paths))
+            cpu_full = torch.stack(frames, dim=0)  # [N, H, W, 3] uint8
+            del frames
+
+            gpu_full = cpu_full.to(self.device)
+            del cpu_full
+            gpu_half = torch.empty((n, self.half_h, self.half_w, 3), device=self.device, dtype=torch.float16)
+            gpu_quarter = torch.empty((n, self.q_h, self.q_w, 3), device=self.device, dtype=torch.float16)
+            for s0 in range(0, n, 32):
+                s1 = min(n, s0 + 32)
+                f_bchw = (gpu_full[s0:s1].permute(0, 3, 1, 2).float()) / 255.0
+                h_bchw = F.interpolate(f_bchw, size=(self.half_h, self.half_w), mode="area")
+                q_bchw = F.interpolate(h_bchw, size=(self.q_h, self.q_w), mode="area")
+                gpu_half[s0:s1] = h_bchw.permute(0, 2, 3, 1).to(torch.float16)
+                gpu_quarter[s0:s1] = q_bchw.permute(0, 2, 3, 1).to(torch.float16)
+
+            self._gpu_full_u8 = gpu_full
+            self._gpu_half_f16 = gpu_half
+            self._gpu_quarter_f16 = gpu_quarter
+            return {"cached_on_gpu": True, "num_images": n, "bytes_mb": bytes_mb}
+        except RuntimeError:
+            self._gpu_full_u8 = None
+            self._gpu_half_f16 = None
+            self._gpu_quarter_f16 = None
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
+            return {"cached_on_gpu": False, "reason": "cuda_oom", "bytes_mb": bytes_mb}
+
+    def get_rgb(self, idx: int, scale: str = "full", device: torch.device | None = None) -> Tensor:
+        dev = self.device if device is None else device
+        if self._gpu_full_u8 is not None:
+            self.lru_hits += 1
+            if scale == "full":
+                t = self._gpu_full_u8[idx].float() / 255.0
+            elif scale == "half":
+                t = self._gpu_half_f16[idx].float()
+            elif scale == "quarter":
+                t = self._gpu_quarter_f16[idx].float()
+            else:
+                raise ValueError(f"Unknown image scale {scale!r}")
+            return t if t.device == dev else t.to(dev)
+
+        t_u8 = self._load_u8(idx)
+        rgb = t_u8.to(device=dev, dtype=torch.float32) / 255.0
+        if scale == "full":
+            return rgb
+        if scale == "half":
+            return _downsample_hwc(rgb, self.half_h, self.half_w)
+        if scale == "quarter":
+            return _downsample_hwc(rgb, self.q_h, self.q_w)
+        raise ValueError(f"Unknown image scale {scale!r}")
+
+    def get_K(self, idx: int, scale: str = "full", device: torch.device | None = None) -> Tensor:
+        dev = self.device if device is None else device
+        K_full = self.metas[idx].K(1.0, dev)
+        if scale == "full":
+            return K_full
+        if scale == "half":
+            w_s, h_s = self.half_w, self.half_h
+        elif scale == "quarter":
+            w_s, h_s = self.q_w, self.q_h
+        else:
+            raise ValueError(f"Unknown image scale {scale!r}")
+        sx = float(w_s) / float(self.width)
+        sy = float(h_s) / float(self.height)
+        return torch.diag(torch.tensor([sx, sy, 1.0], device=dev, dtype=torch.float32)) @ K_full
+
+    def sample_rgb_batch(
+        self, indices: list[int], scale: str = "full", device: torch.device | None = None
+    ) -> Tensor:
+        dev = self.device if device is None else device
+        if not indices:
+            if scale == "full":
+                h, w = self.height, self.width
+            elif scale == "half":
+                h, w = self.half_h, self.half_w
+            elif scale == "quarter":
+                h, w = self.q_h, self.q_w
+            else:
+                raise ValueError(f"Unknown image scale {scale!r}")
+            return torch.zeros((0, h, w, 3), device=dev, dtype=torch.float32)
+
+        if self._gpu_full_u8 is not None:
+            self.lru_hits += len(indices)
+            idx_t = torch.as_tensor(indices, device=self._gpu_full_u8.device, dtype=torch.long)
+            if scale == "full":
+                batch = self._gpu_full_u8[idx_t].float() / 255.0
+            elif scale == "half":
+                batch = self._gpu_half_f16[idx_t].float()
+            elif scale == "quarter":
+                batch = self._gpu_quarter_f16[idx_t].float()
+            else:
+                raise ValueError(f"Unknown image scale {scale!r}")
+            return batch if batch.device == dev else batch.to(dev)
+
+        if len(indices) > 1:
+            self.prefetch_indices(indices, max_workers=8)
+        return torch.stack([self.get_rgb(i, scale, dev) for i in indices], dim=0)
+
+    def stacked_rgb(self) -> Tensor:
+        return torch.stack([self.get_rgb(i, "full", self.device) for i in range(len(self))], dim=0)
+
+    def stacked_quarter(self) -> Tensor:
+        return torch.stack([self.get_rgb(i, "quarter", self.device) for i in range(len(self))], dim=0)
+
+    def to(self, device: torch.device) -> "StreamingImageStore":
+        if device != self.device and self._gpu_full_u8 is not None:
+            if device.type == "cuda":
+                self._gpu_full_u8 = self._gpu_full_u8.to(device)
+                self._gpu_half_f16 = self._gpu_half_f16.to(device)
+                self._gpu_quarter_f16 = self._gpu_quarter_f16.to(device)
+            else:
+                self._gpu_full_u8 = None
+                self._gpu_half_f16 = None
+                self._gpu_quarter_f16 = None
+        self.device = device
+        return self
+
+
+def _parse_exif_focal(im: Image.Image, target_w: int) -> tuple[float, str, str]:
+    """Extract focal length in pixels for target_w from EXIF only (zero external 3D/SfM files)."""
+    default_fx = 1.2 * float(target_w)
+    timestamp = ""
+    try:
+        exif = im.getexif()
+    except Exception:
+        return default_fx, "default", timestamp
+    if not exif:
+        return default_fx, "default", timestamp
+
+    ifd = {}
+    try:
+        ifd = exif.get_ifd(0x8769) or {}
+    except Exception:
+        ifd = {}
+
+    dt = ifd.get(36867) or exif.get(306) or ""
+    if dt:
+        timestamp = str(dt)
+
+    fl35 = ifd.get(41989) or exif.get(41989)
+    if fl35 is not None:
+        try:
+            v35 = float(fl35)
+            if 8.0 <= v35 <= 400.0:
+                return (v35 / 36.0) * float(target_w), "exif_35mm", timestamp
+        except Exception:
+            pass
+
+    fl = ifd.get(37386) or exif.get(37386)
+    if fl is not None:
+        try:
+            v = float(fl)
+            if 10.0 <= v <= 300.0:
+                return (v / 36.0) * float(target_w), "exif_fl", timestamp
+        except Exception:
+            pass
+
+    return default_fx, "default", timestamp
+
+
+def _select_indices(total: int, max_images: int, explicit: tuple[int, ...] | None) -> list[int]:
+    if explicit is not None:
+        return [i for i in explicit if 0 <= i < total]
+    if max_images <= 0 or total <= max_images:
+        return list(range(total))
+    # Deterministic evenly-spaced coverage over sorted filenames
+    idx = np.linspace(0, total - 1, num=max_images)
+    return sorted({int(round(float(v))) for v in idx})
+
+
+def load_image_set(
+    images_dir: str | Path,
+    *,
+    width: int = 288,
+    height: int = 192,
+    max_images: int = 0,
+    image_indices: tuple[int, ...] | None = None,
+    shuffle_input: bool = False,
+    seed: int = 42,
+    device: torch.device = torch.device("cpu"),
+    streaming: bool | None = None,
+    cache_ram_mb: int = 2048,
+) -> ImageSet | StreamingImageStore:
+    """Load ONLY direct image files inside images_dir (auto-switches to StreamingImageStore for large sets)."""
+    root = Path(images_dir).resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Images directory not found: {root}")
+
+    candidates = sorted(
+        p for p in root.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+    )
+    if len(candidates) < 2:
+        raise ValueError(f"Need at least 2 images in {root}, found {len(candidates)}")
+
+    sel_idx = _select_indices(len(candidates), max_images, image_indices)
+    chosen = [candidates[i] for i in sel_idx]
+    if shuffle_input:
+        rng = random.Random(seed)
+        rng.shuffle(chosen)
+
+    use_streaming = (len(chosen) > 32) if streaming is None else bool(streaming)
+    if use_streaming:
+        metas: list[ImageMeta] = []
+        for idx, p in enumerate(chosen):
+            with Image.open(p) as raw_im:
+                fx, fsrc, ts = _parse_exif_focal(raw_im, width)
+            metas.append(
+                ImageMeta(
+                    index=idx,
+                    name=p.name,
+                    path=str(p),
+                    fx_init=fx,
+                    fy_init=fx,
+                    cx=0.5 * float(width),
+                    cy=0.5 * float(height),
+                    focal_source=fsrc,
+                    exif_timestamp=ts,
+                )
+            )
+        return StreamingImageStore(
+            metas=metas,
+            width=width,
+            height=height,
+            device=device,
+            cache_ram_mb=cache_ram_mb,
+        )
+
+    items: list[ImageItem] = []
+    half_w, half_h = max(16, width // 2), max(16, height // 2)
+    q_w, q_h = max(16, width // 4), max(16, height // 4)
+
+    for idx, p in enumerate(chosen):
+        with Image.open(p) as raw_im:
+            im = ImageOps.exif_transpose(raw_im).convert("RGB")
+            fx, fsrc, ts = _parse_exif_focal(raw_im, width)
+            resized = im.resize((width, height), Image.Resampling.LANCZOS)
+            arr = np.asarray(resized, dtype=np.float32) / 255.0
+
+        rgb = torch.from_numpy(np.ascontiguousarray(arr)).to(device=device, dtype=torch.float32)
+        rgb_half = _downsample_hwc(rgb, half_h, half_w)
+        rgb_quarter = _downsample_hwc(rgb, q_h, q_w)
+        items.append(
+            ImageItem(
+                index=idx,
+                name=p.name,
+                path=str(p),
+                rgb=rgb,
+                rgb_half=rgb_half,
+                rgb_quarter=rgb_quarter,
+                fx_init=fx,
+                fy_init=fx,
+                cx=0.5 * float(width),
+                cy=0.5 * float(height),
+                focal_source=fsrc,
+                exif_timestamp=ts,
+            )
+        )
+
+    return ImageSet(items=items, width=width, height=height, device=device)

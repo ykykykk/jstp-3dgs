@@ -1,0 +1,489 @@
+"""Command-line interface for jstp_3dgs (verify, reconstruct, inspect-ply)."""
+import argparse
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+from time import perf_counter
+
+import torch
+
+from .aligner import HierarchicalWorldAligner
+from .config import get_preset_config
+from .consolidator import SpatialBlockConsolidator
+from .data import StreamingImageStore, load_image_set
+from .diagnostics import run_diagnostics
+from .hardware import compute_auto_profile, configure_torch_backends, format_profile_summary, profile_to_dict
+from .ply_io import (
+    inspect_ply_header_stats,
+    load_ply_frustum_subset,
+    load_standard_ply,
+    save_comparison_grid,
+    save_transforms_json,
+)
+from .renderer import _gsplat_available, check_gsplat_parity, get_backend_diagnostics, psnr_from_rgb, render_gaussians
+
+
+def _resolve_device(choice: str) -> torch.device:
+    if choice == "cpu":
+        return torch.device("cpu")
+    if choice == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA requested but torch.cuda.is_available() is False")
+        return torch.device("cuda")
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def _move_tensors_to(obj, device: torch.device):
+    """Recursively move Tensor attributes on dataclasses/containers for resume safety."""
+    if isinstance(obj, torch.Tensor):
+        return obj.to(device)
+    if isinstance(obj, dict):
+        return {k: _move_tensors_to(v, device) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_move_tensors_to(v, device) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_move_tensors_to(v, device) for v in obj)
+    if hasattr(obj, "__dataclass_fields__"):
+        for fname in obj.__dataclass_fields__:
+            setattr(obj, fname, _move_tensors_to(getattr(obj, fname), device))
+        return obj
+    return obj
+
+
+def _select_preview_views(admitted_views: list[int], max_views: int = 16) -> list[int]:
+    if len(admitted_views) <= max_views:
+        return list(admitted_views)
+    step = len(admitted_views) / float(max_views)
+    picked = []
+    seen = set()
+    for i in range(max_views):
+        v = admitted_views[min(len(admitted_views) - 1, int(i * step))]
+        if v not in seen:
+            seen.add(v)
+            picked.append(v)
+    return picked
+
+
+def _ply_sh_coeffs(ply_data: dict) -> torch.Tensor:
+    sh_dc = ply_data["sh_dc"]
+    if sh_dc.dim() == 2:
+        sh_dc = sh_dc.unsqueeze(1)
+    sh_rest = ply_data["sh_rest"]
+    if sh_rest.numel() > 0:
+        if sh_rest.dim() == 2:
+            sh_rest = sh_rest.view(ply_data["means"].size(0), -1, 3)
+        return torch.cat([sh_dc, sh_rest], dim=1)
+    return sh_dc
+
+
+def cmd_reconstruct(args: argparse.Namespace) -> None:
+    t0 = perf_counter()
+    dev = _resolve_device(args.device)
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(dev)
+
+    img_indices = None
+    if args.indices:
+        img_indices = tuple(int(x.strip()) for x in args.indices.split(",") if x.strip())
+
+    cfg = get_preset_config(args.preset).with_overrides(
+        max_images=args.max_images,
+        image_width=args.width,
+        image_height=args.height,
+        image_indices=img_indices,
+        sensory_steps=args.sensory_steps,
+        consolidation_steps=args.consolidation_steps,
+        max_gaussians=args.max_gaussians,
+        holdout_every=args.holdout_every,
+        shuffle_input=args.shuffle,
+        streaming_data=args.streaming,
+        backend=args.backend,
+        local_world_size=args.local_world_size,
+        num_spatial_blocks=args.num_blocks,
+        block_max_gaussians=args.block_max_gaussians,
+        resume=True if args.resume else None,
+    )
+
+    out_dir = Path(args.out).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    images = load_image_set(
+        args.images,
+        width=cfg.image_width,
+        height=cfg.image_height,
+        max_images=cfg.max_images,
+        image_indices=cfg.image_indices,
+        shuffle_input=cfg.shuffle_input,
+        seed=cfg.seed,
+        device=dev,
+        streaming=cfg.streaming_data,
+        cache_ram_mb=cfg.cache_ram_mb,
+    )
+
+    profile = compute_auto_profile(
+        dev,
+        cfg=cfg,
+        num_views=len(images),
+        width=images.width,
+        height=images.height,
+        has_gsplat=_gsplat_available(dev),
+    )
+    configure_torch_backends(profile)
+    print(format_profile_summary(profile), flush=True)
+    gpu_cache_info = {"cached_on_gpu": False, "reason": "not_streaming", "bytes_mb": 0.0}
+    if isinstance(images, StreamingImageStore) and profile.gpu_image_cache_mb > 0:
+        gpu_cache_info = images.warm_gpu_cache(profile.gpu_image_cache_mb, io_workers=profile.io_workers)
+        print(f"[Data] warm_gpu_cache: {gpu_cache_info}", flush=True)
+
+    stage2_dir = out_dir / "stage2_alignment"
+    stage2_ckpt = stage2_dir / "state.pt"
+    if cfg.resume and stage2_ckpt.is_file():
+        ckpt = torch.load(stage2_ckpt, map_location=dev, weights_only=False)
+        field = ckpt["field"].to(dev)
+        cal = _move_tensors_to(ckpt["cal"], dev)
+        align_rep = ckpt["align_rep"]
+    else:
+        aligner = HierarchicalWorldAligner(cfg)
+        field, _encoder, cal, _tape, align_rep = aligner.align_and_initialize(images, checkpoint_dir=out_dir)
+        if cfg.resume:
+            stage2_dir.mkdir(parents=True, exist_ok=True)
+            stage2_tmp = stage2_ckpt.with_name(stage2_ckpt.name + ".tmp")
+            torch.save(
+                {"field": field, "cal": cal, "align_rep": align_rep},
+                stage2_tmp,
+            )
+            os.replace(stage2_tmp, stage2_ckpt)
+            (stage2_dir / "alignment_report.json").write_text(
+                json.dumps(asdict(align_rep), indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+    consolidator = SpatialBlockConsolidator(cfg)
+    cons_rep, ply_path = consolidator.consolidate_blocks(
+        field,
+        images,
+        cal,
+        admitted_views=align_rep.admitted_views,
+        out_dir=out_dir,
+        anchor_view=align_rep.seed_pair[0],
+    )
+
+    K_full = field.view_K(images.width, images.height)
+    poses_list = [field.view_pose_w2c(i) for i in range(len(images))]
+    admitted_flags = [bool(field.view_admitted[i].item()) for i in range(len(images))]
+    image_names = [images.get_meta(i).name for i in range(len(images))]
+    tf_path = save_transforms_json(
+        out_dir / "transforms.json",
+        poses_list,
+        K_full,
+        image_names,
+        admitted_flags,
+        images.width,
+        images.height,
+    )
+
+    # Render up to 6 visual verification previews (target | rendered | 3x error)
+    # without blowing memory on massive multi-block PLYs.
+    gt_previews = []
+    pred_previews = []
+    per_view_psnr = []
+    preview_vids = _select_preview_views(align_rep.admitted_views, max_views=16)
+    def _render_preview_view(
+        vid: int,
+        means: torch.Tensor,
+        quats: torch.Tensor,
+        log_scales: torch.Tensor,
+        op_logits: torch.Tensor,
+        sh_coeffs: torch.Tensor,
+    ) -> None:
+        rgb_gt = images.get_rgb(vid, device=dev)
+        out = render_gaussians(
+            means,
+            quats,
+            log_scales,
+            op_logits,
+            sh_coeffs,
+            poses_list[vid],
+            K_full,
+            images.width,
+            images.height,
+            sh_degree=field.sh_degree,
+            bg_color=rgb_gt.mean(dim=(0, 1)),
+            tile_size=cfg.tile_size,
+            depth_chunk=cfg.depth_chunk,
+            backend=cfg.backend,
+        )
+        pred = field.apply_view_exposure(out.rgb, vid)
+        pv = round(psnr_from_rgb(pred, rgb_gt), 2)
+        per_view_psnr.append({"view_idx": vid, "name": images.get_meta(vid).name, "psnr": pv})
+        if len(gt_previews) < 6:
+            gt_previews.append(rgb_gt)
+            pred_previews.append(pred)
+
+    with torch.no_grad():
+        if cons_rep.num_blocks_merged <= 1:
+            use_frustum = cfg.frustum_cull_latent or field.num_gaussians > 4096
+            dense_attrs = None if use_frustum else field.effective_attributes()
+            for vid in preview_vids:
+                if dense_attrs is not None:
+                    means, quats, log_scales, op_logits, sh_coeffs, _, _ = dense_attrs
+                else:
+                    _, means, quats, log_scales, op_logits, sh_coeffs, _, _, _ = (
+                        field.effective_attributes_for_view(poses_list[vid], K_full, images.width, images.height)
+                    )
+                if means.size(0) == 0:
+                    continue
+                _render_preview_view(vid, means, quats, log_scales, op_logits, sh_coeffs)
+        elif ply_path.is_file():
+            if cons_rep.final_gaussians <= 300_000:
+                ply_data = load_standard_ply(ply_path, device=dev)
+                means = ply_data["means"]
+                if means.size(0) > 0:
+                    sh_coeffs = _ply_sh_coeffs(ply_data)
+                    for vid in preview_vids:
+                        _render_preview_view(
+                            vid,
+                            means,
+                            ply_data["quats"],
+                            ply_data["log_scales"],
+                            ply_data["opacity_logits"],
+                            sh_coeffs,
+                        )
+            else:
+                for vid in _select_preview_views(align_rep.admitted_views, max_views=6):
+                    ply_data = load_ply_frustum_subset(
+                        ply_path,
+                        poses_list[vid],
+                        K_full,
+                        images.width,
+                        images.height,
+                        device=dev,
+                        margin=0.35,
+                        max_gaussians=1_000_000,
+                    )
+                    means = ply_data["means"]
+                    if means.size(0) == 0:
+                        del ply_data
+                        continue
+                    sh_coeffs = _ply_sh_coeffs(ply_data)
+                    _render_preview_view(
+                        vid,
+                        means,
+                        ply_data["quats"],
+                        ply_data["log_scales"],
+                        ply_data["opacity_logits"],
+                        sh_coeffs,
+                    )
+                    del ply_data
+
+    preview_path = None
+    if gt_previews:
+        preview_path = save_comparison_grid(out_dir / "preview_comparison.png", gt_previews, pred_previews)
+
+    elapsed = round(perf_counter() - t0, 2)
+    meta0 = images.get_meta(0)
+    diag = get_backend_diagnostics()
+    report = {
+        "device": str(dev),
+        "preset": args.preset,
+        "backend_configured": cfg.backend,
+        "backend_used": cons_rep.backend_used,
+        "active_default_backend": diag["active_default_backend"],
+        "image_store": type(images).__name__,
+        "elapsed_seconds": elapsed,
+        "num_input_images": len(images),
+        "resolution": [images.width, images.height],
+        "focal_px_initial": round(meta0.fx_init, 2),
+        "focal_px_final": round(float(K_full[0, 0].item()), 2),
+        "focal_source": meta0.focal_source,
+        "config": asdict(cfg),
+        "auto_compute_profile": profile_to_dict(profile),
+        "gpu_cache": gpu_cache_info,
+        "gpu_utilization": cons_rep.gpu_util_summary,
+        "alignment": asdict(align_rep),
+        "consolidation": asdict(cons_rep),
+        "per_view_psnr": per_view_psnr,
+        "outputs": {
+            "ply": str(ply_path),
+            "transforms_json": str(tf_path),
+            "preview_png": str(preview_path) if preview_path else None,
+        },
+    }
+    diag_json_path: str | None = None
+    (out_dir / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    if not getattr(args, "no_diagnose", False):
+        try:
+            run_diagnostics(
+                out_dir,
+                args.images,
+                device=str(dev),
+                holdout_every=cfg.holdout_every,
+                backend=cfg.backend,
+            )
+            diag_json_path = str(out_dir / "diagnostics.json")
+            report["outputs"]["diagnostics_json"] = diag_json_path
+            (out_dir / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception as exc:
+            print(f"[Diagnose] warning: post-run diagnostics skipped ({exc!r})", flush=True)
+
+    md_lines = [
+        "# JSTP-3DGS Reconstruction Report",
+        "",
+        f"- **Device / Preset / Store**: `{dev}` / `{args.preset}` / `{type(images).__name__}`",
+        f"- **Backend (config / active / used)**: `{cfg.backend}` / `{diag['active_default_backend']}` / `{cons_rep.backend_used}`",
+        f"- **Auto Profile / Batch Views / GPU Cache**: `{format_profile_summary(profile)}` | `B={cons_rep.batch_views}` | `gpu_cache={gpu_cache_info}`",
+        f"- **GPU Utilization**: `{cons_rep.gpu_util_summary}`",
+        f"- **Elapsed**: `{elapsed} s`",
+        f"- **Peak CUDA VRAM**: `{cons_rep.peak_vram_mb} MB`",
+        f"- **Images**: `{len(images)}` (`{images.width}x{images.height}`, focal `{report['focal_px_initial']} -> {report['focal_px_final']} px`, source `{report['focal_source']}`)",
+        f"- **Local Worlds / Aligned / Rejected (BA median reproj)**: `{align_rep.num_local_worlds}` / `{len(align_rep.admitted_views)}` / `{len(align_rep.rejected_views)}` (`{align_rep.ba_median_reproj_norm}` norm)",
+        f"- **Reserve Beam Events / BeatTape Loops**: `{align_rep.reserve_events}` / `{align_rep.loop_closures}`",
+        f"- **Spatial Blocks Merged / Final Gaussians / Effective Bundles (N_eff) / Mean Alpha**: `{cons_rep.num_blocks_merged}` / `{cons_rep.final_gaussians}` / `{cons_rep.effective_bundle_count}` / `{cons_rep.mean_alpha}`",
+        f"- **Train PSNR / Held-out PSNR (raw / aligned)**: `{cons_rep.train_psnr} dB` / `{cons_rep.heldout_psnr}` / `{cons_rep.heldout_psnr_pose_aligned}`",
+        f"- **Rigid Locks / ADC Events / Splits / Clones / Pruned / App Boosts**: `{cons_rep.rigid_lock_events}` / `{cons_rep.adc_events}` / `{cons_rep.geom_splits}` / `{cons_rep.geom_clones}` / `{cons_rep.pruned}` / `{cons_rep.app_conflict_boosts}`",
+        f"- **Reciprocal Trials (Pulls/Pushes) / A-GEM Projections**: `{cons_rep.reciprocal_trials}` (`{cons_rep.reciprocal_mutual_pulls}` / `{cons_rep.reciprocal_mutual_pushes}`) / `{cons_rep.agem_projections}`",
+        "",
+        f"Outputs: `{ply_path.name}`, `{tf_path.name}`" + (f", `{preview_path.name}`" if preview_path else ""),
+    ]
+    (out_dir / "report.md").write_text("\n".join(md_lines), encoding="utf-8")
+    print(json.dumps(
+        {
+            "status": "ok",
+            "elapsed_s": elapsed,
+            "peak_vram_mb": cons_rep.peak_vram_mb,
+            "num_local_worlds": align_rep.num_local_worlds,
+            "num_blocks_merged": cons_rep.num_blocks_merged,
+            "admitted": len(align_rep.admitted_views),
+            "rejected": len(align_rep.rejected_views),
+            "gaussians": cons_rep.final_gaussians,
+            "train_psnr": cons_rep.train_psnr,
+            "heldout_psnr": cons_rep.heldout_psnr,
+            "heldout_psnr_pose_aligned": cons_rep.heldout_psnr_pose_aligned,
+            "ply": str(ply_path),
+        },
+        ensure_ascii=False,
+    ))
+
+
+def cmd_inspect_ply(args: argparse.Namespace) -> None:
+    info = inspect_ply_header_stats(args.file)
+    print(json.dumps(info, indent=2, ensure_ascii=False))
+
+
+def cmd_doctor(args: argparse.Namespace) -> None:
+    info = get_backend_diagnostics()
+    if getattr(args, "check_gsplat", False):
+        info["gsplat_parity"] = check_gsplat_parity()
+    print(json.dumps(info, indent=2, ensure_ascii=False))
+
+
+def cmd_verify(args: argparse.Namespace) -> None:
+    from .tests.verify_invariants import run_all_invariants
+
+    run_all_invariants(
+        fast=bool(getattr(args, "fast", False)),
+        device=str(getattr(args, "device", "cpu")),
+        only=getattr(args, "only", None),
+    )
+
+
+def cmd_diagnose(args: argparse.Namespace) -> None:
+    res = run_diagnostics(
+        args.run_dir,
+        args.images,
+        device=str(getattr(args, "device", "auto")),
+        holdout_every=getattr(args, "holdout_every", None),
+        backend=str(getattr(args, "backend", "auto")),
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
+def cmd_eval_poses(args: argparse.Namespace) -> None:
+    from .pose_eval import eval_poses
+
+    res = eval_poses(
+        args.pred,
+        args.ref_colmap,
+        out_json=getattr(args, "out_json", None),
+        out_plot=getattr(args, "out_plot", None),
+        segment_size=int(getattr(args, "segment_size", 48)),
+    )
+    concise = {k: v for k, v in res.items() if k != "per_view"}
+    print(json.dumps(concise, indent=2, ensure_ascii=False))
+
+
+def main(argv=None) -> None:
+    p = argparse.ArgumentParser(prog="jstp_3dgs", description="JSTP-native zero-COLMAP 3DGS")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pv = sub.add_parser("verify", help="Run mathematical & architectural invariant suite (CPU or CUDA)")
+    pv.add_argument("--fast", action="store_true", help="Run fast smoke subset")
+    pv.add_argument("--device", default="cpu", choices=("auto", "cpu", "cuda"))
+    pv.add_argument("--only", default=None, help="Comma-separated check name substrings (additive with --fast)")
+    pv.set_defaults(func=cmd_verify)
+
+    pdiag = sub.add_parser("diagnose", help="Analyze reconstructed PLY, pose/focal drift, held-out views & GPU efficiency")
+    pdiag.add_argument("--run-dir", required=True, help="Output directory of a reconstruction run")
+    pdiag.add_argument("--images", default=None, help="Input photo directory (enables held-out attribution)")
+    pdiag.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
+    pdiag.add_argument("--backend", default="auto", choices=("auto", "torch_tile", "gsplat"))
+    pdiag.add_argument("--holdout-every", type=int, default=None)
+    pdiag.set_defaults(func=cmd_diagnose)
+
+    pd = sub.add_parser("doctor", help="Inspect PyTorch/CUDA/rasterizer backend capabilities")
+    pd.add_argument("--check-gsplat", action="store_true", help="Run tiny CUDA forward/backward parity check against gsplat")
+    pd.set_defaults(func=cmd_doctor)
+
+    pr = sub.add_parser("reconstruct", help="Reconstruct 3DGS directly from an image folder without COLMAP")
+    pr.add_argument("--images", required=True, help="Directory of input photos")
+    pr.add_argument("--out", required=True, help="Output directory")
+    pr.add_argument(
+        "--preset",
+        default="low_gpu",
+        choices=("cpu_smoke", "low_gpu", "full", "large_scene", "massive_scene"),
+    )
+    pr.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
+    pr.add_argument("--backend", default=None, choices=("auto", "torch_tile", "gsplat"))
+    pr.add_argument("--max-images", type=int, default=None)
+    pr.add_argument("--indices", default=None, help="Comma-separated 0-based image indices, e.g. 0,1,2,3")
+    pr.add_argument("--width", type=int, default=None)
+    pr.add_argument("--height", type=int, default=None)
+    pr.add_argument("--sensory-steps", type=int, default=None)
+    pr.add_argument("--consolidation-steps", type=int, default=None)
+    pr.add_argument("--max-gaussians", type=int, default=None)
+    pr.add_argument("--holdout-every", type=int, default=None)
+    pr.add_argument("--shuffle", action="store_true", help="Shuffle image order to test unordered alignment")
+    pr.add_argument(
+        "--streaming",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Force or disable StreamingImageStore LRU disk-to-RAM cache",
+    )
+    pr.add_argument("--local-world-size", type=int, default=None)
+    pr.add_argument("--num-blocks", type=int, default=None)
+    pr.add_argument("--block-max-gaussians", type=int, default=None)
+    pr.add_argument("--resume", action="store_true", help="Resume from saved stage/block checkpoints in --out")
+    pr.add_argument("--no-diagnose", action="store_true", help="Skip automatic post-run diagnostics.json generation")
+    pr.set_defaults(func=cmd_reconstruct)
+
+    pi = sub.add_parser("inspect-ply", help="Inspect and validate a standard 3DGS .ply file")
+    pi.add_argument("file", help="Path to .ply file")
+    pi.set_defaults(func=cmd_inspect_ply)
+
+    pe = sub.add_parser("eval-poses", help="Strictly offline evaluation of transforms.json against reference COLMAP sparse/0")
+    pe.add_argument("--pred", required=True, help="Path to predicted transforms.json")
+    pe.add_argument("--ref-colmap", required=True, help="Path to reference COLMAP sparse/0 directory")
+    pe.add_argument("--out-json", default=None, help="Output JSON path (default: <pred.parent>/pose_eval.json)")
+    pe.add_argument("--out-plot", default=None, help="Output PNG path (default: <pred.parent>/pose_comparison.png)")
+    pe.add_argument("--segment-size", type=int, default=48, help="View window size for segment breakdown")
+    pe.set_defaults(func=cmd_eval_poses)
+
+    args = p.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
