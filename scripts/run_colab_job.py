@@ -89,6 +89,8 @@ def build_reconstruct_cmd(
         cmd.append("--shuffle")
     if getattr(args, "no_diagnose", False):
         cmd.append("--no-diagnose")
+    if getattr(args, "stop_after_stage2", False):
+        cmd.append("--stop-after-stage2")
     return cmd
 
 
@@ -140,6 +142,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--local-world-size", type=int, default=0)
     p.add_argument("--shuffle", action="store_true")
     p.add_argument("--no-diagnose", action="store_true")
+    p.add_argument("--stop-after-stage2", action="store_true")
     p.add_argument("--skip-setup", action="store_true")
     p.add_argument("--dry-run", action="store_true", help="Print resolved commands without executing")
     return p.parse_args(argv)

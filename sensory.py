@@ -177,6 +177,10 @@ class EncodedView:
     kpts_xy_lo: Tensor | None = None
     kpts_feat_lo: Tensor | None = None
     kpts_scope_lo: Tensor | None = None
+    sift_xy: Tensor | None = None
+    sift_desc: Tensor | None = None
+    sift_score: Tensor | None = None
+    sift_global: Tensor | None = None
 
 
 class JSTPSensoryEncoder(nn.Module):

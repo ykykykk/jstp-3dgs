@@ -353,7 +353,16 @@ def save_transforms_json(
     for idx, (T, name, ok) in enumerate(zip(poses_w2c, names, admitted, strict=True)):
         if not ok:
             continue
-        T_c2w = torch.linalg.inv(T.detach().cpu().float())
+        T64 = T.detach().cpu().double()
+        U_r, _, Vh_r = torch.linalg.svd(T64[:3, :3])
+        R_orth = U_r @ Vh_r
+        if float(torch.linalg.det(R_orth).item()) < 0.0:
+            U_r = U_r.clone()
+            U_r[:, 2] *= -1.0
+            R_orth = U_r @ Vh_r
+        T_c2w = torch.eye(4, dtype=torch.float64)
+        T_c2w[:3, :3] = R_orth.t()
+        T_c2w[:3, 3] = -(R_orth.t() @ T64[:3, 3])
         frames.append(
             {
                 "file_path": name,

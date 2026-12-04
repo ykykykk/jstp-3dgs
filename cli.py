@@ -160,6 +160,59 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
                 encoding="utf-8",
             )
 
+    if getattr(args, "stop_after_stage2", False):
+        K_full = field.view_K(images.width, images.height)
+        poses_list = [field.view_pose_w2c(i) for i in range(len(images))]
+        admitted_flags = [bool(field.view_admitted[i].item()) for i in range(len(images))]
+        image_names = [images.get_meta(i).name for i in range(len(images))]
+        tf_path = save_transforms_json(
+            out_dir / "transforms.json",
+            poses_list,
+            K_full,
+            image_names,
+            admitted_flags,
+            images.width,
+            images.height,
+        )
+        elapsed = round(perf_counter() - t0, 2)
+        meta0 = images.get_meta(0)
+        report_s2 = {
+            "status": "ok_stage2_only",
+            "device": str(dev),
+            "preset": args.preset,
+            "elapsed_seconds": elapsed,
+            "stage1_seconds": align_rep.stage1_seconds,
+            "stage2_seconds": align_rep.stage2_seconds,
+            "num_input_images": len(images),
+            "resolution": [images.width, images.height],
+            "focal_px_initial": round(meta0.fx_init, 2),
+            "focal_sweep_px": align_rep.focal_sweep_px,
+            "focal_px_final": round(float(K_full[0, 0].item()), 2),
+            "focal_source": meta0.focal_source,
+            "alignment": asdict(align_rep),
+            "outputs": {"transforms_json": str(tf_path)},
+        }
+        (out_dir / "report.json").write_text(json.dumps(report_s2, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(
+            json.dumps(
+                {
+                    "status": "ok_stage2_only",
+                    "elapsed_s": elapsed,
+                    "stage1_s": align_rep.stage1_seconds,
+                    "stage2_s": align_rep.stage2_seconds,
+                    "admitted": len(align_rep.admitted_views),
+                    "rejected": len(align_rep.rejected_views),
+                    "num_tracks": align_rep.num_tracks,
+                    "focal_px_final": report_s2["focal_px_final"],
+                    "ba_median_reproj_px": align_rep.ba_median_reproj_px,
+                    "transforms_json": str(tf_path),
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+        return
+
     consolidator = SpatialBlockConsolidator(cfg)
     cons_rep, ply_path = consolidator.consolidate_blocks(
         field,
@@ -467,6 +520,7 @@ def main(argv=None) -> None:
     pr.add_argument("--block-max-gaussians", type=int, default=None)
     pr.add_argument("--resume", action="store_true", help="Resume from saved stage/block checkpoints in --out")
     pr.add_argument("--no-diagnose", action="store_true", help="Skip automatic post-run diagnostics.json generation")
+    pr.add_argument("--stop-after-stage2", action="store_true", help="Stop after Stage 1+2 camera alignment and save transforms.json")
     pr.set_defaults(func=cmd_reconstruct)
 
     pi = sub.add_parser("inspect-ply", help="Inspect and validate a standard 3DGS .ply file")

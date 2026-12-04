@@ -2870,6 +2870,222 @@ def _check_colmap_bin_parser_and_eval_poses() -> None:
         assert ev_pert["rot_err_deg_median"] < 0.05
 
 
+def _check_rootsift_subpixel_and_lm_schur_ba() -> None:
+    from ..aligner.ba_lm import lm_bundle_adjustment, lm_compute_analytical_jacobians
+    from ..aligner.matching import (
+        estimate_fundamental_ransac,
+        extract_rootsift_keypoints_batch,
+        match_rootsift_pairs_gpu,
+    )
+    from ..geometry import rotation_angle_deg, se3_from_rt
+
+    dev = _verify_device()
+    torch.manual_seed(42)
+
+    # 1. Analytical Jacobian finite-difference check in float64 (pose, 3D point, log_focal, k1, k2)
+    m_fd = 6
+    R_fd = rodrigues_to_mat(torch.tensor([[0.15, -0.22, 0.08]], dtype=torch.float64)).expand(m_fd, 3, 3).contiguous()
+    t_fd = torch.tensor([[0.25, -0.18, 2.4]], dtype=torch.float64).expand(m_fd, 3).contiguous()
+    X_fd = (torch.rand((m_fd, 3), dtype=torch.float64) - 0.5) * 1.2 + torch.tensor([0.1, -0.1, 1.5], dtype=torch.float64)
+    uv_obs_fd = torch.randn((m_fd, 2), dtype=torch.float64) * 0.1
+    alpha_fd = torch.tensor(0.14, dtype=torch.float64)
+    k1_fd = torch.tensor(-0.12, dtype=torch.float64)
+    k2_fd = torch.tensor(0.04, dtype=torch.float64)
+
+    res0, J_c, J_p, _, J_intr, _ = lm_compute_analytical_jacobians(
+        R_fd,
+        t_fd,
+        X_fd,
+        uv_obs_fd,
+        torch.exp(alpha_fd),
+        k1_fd,
+        k2_fd,
+        optimize_focal=True,
+        optimize_distortion=True,
+    )
+    assert J_intr is not None and J_intr.shape == (m_fd, 2, 3)
+    eps = 1e-6
+
+    for c_dim in range(6):
+        dxi = torch.zeros(6, dtype=torch.float64)
+        dxi[c_dim] = eps
+        Tp = se3_exp(dxi) @ se3_from_rt(R_fd[0], t_fd[0])
+        Tm = se3_exp(-dxi) @ se3_from_rt(R_fd[0], t_fd[0])
+        rp = lm_compute_analytical_jacobians(
+            Tp[:3, :3].unsqueeze(0).expand(m_fd, 3, 3),
+            Tp[:3, 3].unsqueeze(0).expand(m_fd, 3),
+            X_fd,
+            uv_obs_fd,
+            torch.exp(alpha_fd),
+            k1_fd,
+            k2_fd,
+        )[0]
+        rm = lm_compute_analytical_jacobians(
+            Tm[:3, :3].unsqueeze(0).expand(m_fd, 3, 3),
+            Tm[:3, 3].unsqueeze(0).expand(m_fd, 3),
+            X_fd,
+            uv_obs_fd,
+            torch.exp(alpha_fd),
+            k1_fd,
+            k2_fd,
+        )[0]
+        fd_c = (rp - rm) / (2.0 * eps)
+        err_c = float((fd_c - J_c[:, :, c_dim]).abs().max().item())
+        assert err_c < 1e-6, f"J_c dim {c_dim} FD mismatch: {err_c}"
+
+    for p_dim in range(3):
+        dX = torch.zeros_like(X_fd)
+        dX[:, p_dim] = eps
+        rp = lm_compute_analytical_jacobians(R_fd, t_fd, X_fd + dX, uv_obs_fd, torch.exp(alpha_fd), k1_fd, k2_fd)[0]
+        rm = lm_compute_analytical_jacobians(R_fd, t_fd, X_fd - dX, uv_obs_fd, torch.exp(alpha_fd), k1_fd, k2_fd)[0]
+        fd_p = (rp - rm) / (2.0 * eps)
+        err_p = float((fd_p - J_p[:, :, p_dim]).abs().max().item())
+        assert err_p < 1e-6, f"J_p dim {p_dim} FD mismatch: {err_p}"
+
+    rp_f = lm_compute_analytical_jacobians(R_fd, t_fd, X_fd, uv_obs_fd, torch.exp(alpha_fd + eps), k1_fd, k2_fd)[0]
+    rm_f = lm_compute_analytical_jacobians(R_fd, t_fd, X_fd, uv_obs_fd, torch.exp(alpha_fd - eps), k1_fd, k2_fd)[0]
+    assert float(((rp_f - rm_f) / (2.0 * eps) - J_intr[:, :, 0]).abs().max().item()) < 1e-6
+    rp_k1 = lm_compute_analytical_jacobians(R_fd, t_fd, X_fd, uv_obs_fd, torch.exp(alpha_fd), k1_fd + eps, k2_fd)[0]
+    rm_k1 = lm_compute_analytical_jacobians(R_fd, t_fd, X_fd, uv_obs_fd, torch.exp(alpha_fd), k1_fd - eps, k2_fd)[0]
+    assert float(((rp_k1 - rm_k1) / (2.0 * eps) - J_intr[:, :, 1]).abs().max().item()) < 1e-6
+    rp_k2 = lm_compute_analytical_jacobians(R_fd, t_fd, X_fd, uv_obs_fd, torch.exp(alpha_fd), k1_fd, k2_fd + eps)[0]
+    rm_k2 = lm_compute_analytical_jacobians(R_fd, t_fd, X_fd, uv_obs_fd, torch.exp(alpha_fd), k1_fd, k2_fd - eps)[0]
+    assert float(((rp_k2 - rm_k2) / (2.0 * eps) - J_intr[:, :, 2]).abs().max().item()) < 1e-6
+
+    # 2. LM + Schur BA with +40% wrong initial focal & 10% gross outliers on 16-view 360 orbit
+    g = torch.Generator(device="cpu").manual_seed(420)
+    f_true = 480.0
+    f_init = 1.40 * f_true
+    pts_gt = (torch.rand((80, 3), generator=g, dtype=torch.float32) - 0.5) * 1.6
+    poses_gt: dict[int, Tensor] = {}
+    poses_init: dict[int, Tensor] = {}
+    up = torch.tensor([0.0, 1.0, 0.0], dtype=torch.float32)
+    obs_vids: list[int] = []
+    obs_pidx: list[int] = []
+    obs_uvs: list[Tensor] = []
+
+    for vi in range(16):
+        ang = 2.0 * math.pi * float(vi) / 16.0
+        cam_c = torch.tensor([3.0 * math.cos(ang), 0.3 * math.sin(2.0 * ang), 3.0 * math.sin(ang)], dtype=torch.float32)
+        z_ax = F.normalize(-cam_c, dim=0)
+        x_ax = F.normalize(torch.linalg.cross(up, z_ax), dim=0)
+        y_ax = torch.linalg.cross(z_ax, x_ax)
+        R = torch.stack((x_ax, y_ax, z_ax), dim=0)
+        Tw = se3_from_rt(R, -(R @ cam_c))
+        poses_gt[vi] = Tw.to(dev)
+        if vi in (0, 1):
+            poses_init[vi] = Tw.clone().to(dev)
+        else:
+            dxi_n = torch.randn(6, generator=g) * torch.tensor([0.04, 0.04, 0.04, 0.05, 0.05, 0.05])
+            poses_init[vi] = (se3_exp(dxi_n) @ Tw).to(dev)
+        pc = (pts_gt @ R.t()) + (-(R @ cam_c)).unsqueeze(0)
+        for pi in range(pts_gt.size(0)):
+            if float(pc[pi, 2].item()) > 0.3:
+                uv_t = (f_true / f_init) * (pc[pi, :2] / pc[pi, 2])
+                if ((vi * 17 + pi * 13) % 10) == 0:
+                    uv_t = uv_t + torch.tensor([0.22, -0.18], dtype=torch.float32)  # 10% gross outlier!
+                obs_vids.append(vi)
+                obs_pidx.append(pi)
+                obs_uvs.append(uv_t)
+
+    pts_noisy = (pts_gt + 0.05 * torch.randn(pts_gt.shape, generator=g)).to(dev)
+    f_out: list[float] = []
+    poses_ref, _, med_rep = lm_bundle_adjustment(
+        poses_init,
+        pts_noisy,
+        obs_vids,
+        torch.tensor(obs_pidx, device=dev, dtype=torch.long),
+        torch.stack(obs_uvs, dim=0).to(dev),
+        anchor_view=0,
+        scale_ref_view=1,
+        max_iters=20,
+        huber_delta=0.005,
+        loss_type="cauchy",
+        optimize_focal=True,
+        focal_scale_out=f_out,
+    )
+    f_pred = f_init * float(f_out[0])
+    f_err_pct = abs(f_pred - f_true) / f_true * 100.0
+    rot_errs = sorted(rotation_angle_deg(poses_ref[vi][:3, :3], poses_gt[vi][:3, :3]) for vi in range(16))
+    med_rot_err = rot_errs[len(rot_errs) // 2]
+    assert torch.equal(poses_ref[0], poses_init[0]), "Anchor view shifted during LM BA"
+    assert f_err_pct < 0.5, f"Focal recovery error too high: {f_err_pct:.3f}% (pred={f_pred:.2f} vs {f_true})"
+    assert med_rot_err < 0.1, f"Median rotation error too high: {med_rot_err:.4f} deg"
+    assert med_rep < 1e-3, f"Median reproj too high: {med_rep:.6f}"
+
+    # 3. GPU Multi-scale DoG + Sub-pixel RootSIFT invariance (15 deg rot, 0.88x scale) & junk rejection
+    h_s, w_s = 120, 160
+    yy, xx = torch.meshgrid(
+        torch.arange(h_s, dtype=torch.float32) + 0.5,
+        torch.arange(w_s, dtype=torch.float32) + 0.5,
+        indexing="ij",
+    )
+    img1 = torch.zeros((h_s, w_s), dtype=torch.float32)
+    for k_b in range(72):
+        bx = 16.0 + ((k_b * 47.3) % (w_s - 32))
+        by = 16.0 + ((k_b * 31.7) % (h_s - 32))
+        amp = 0.55 if (k_b % 2 == 0) else -0.50
+        sig = 2.0 + 0.35 * (k_b % 4)
+        img1 = img1 + amp * torch.exp(-((xx - bx) ** 2 + (yy - by) ** 2) / (2.0 * sig * sig))
+    img1 = (0.5 + 0.45 * torch.tanh(img1)).clamp(0.0, 1.0)
+    rgb1 = img1.unsqueeze(-1).expand(h_s, w_s, 3).contiguous()
+
+    theta = math.radians(15.0)
+    sc_w = 0.88
+    cx_w, cy_w = 0.5 * w_s, 0.5 * h_s
+    tx_w, ty_w = 3.5, -2.5
+    c_t, s_t = math.cos(theta), math.sin(theta)
+    dx2 = xx - cx_w - tx_w
+    dy2 = yy - cy_w - ty_w
+    u1_src = (c_t * dx2 + s_t * dy2) / sc_w + cx_w
+    v1_src = (-s_t * dx2 + c_t * dy2) / sc_w + cy_w
+    grid = torch.stack((2.0 * u1_src / w_s - 1.0, 2.0 * v1_src / h_s - 1.0), dim=-1).unsqueeze(0)
+    rgb2 = F.grid_sample(
+        rgb1.permute(2, 0, 1).unsqueeze(0), grid, mode="bilinear", padding_mode="reflection", align_corners=False
+    )[0].permute(1, 2, 0).contiguous()
+    junk = torch.rand((h_s, w_s, 3), generator=g, dtype=torch.float32)
+
+    imgs_batch = torch.stack((rgb1, rgb2, junk), dim=0).to(dev)
+    sift_feats = extract_rootsift_keypoints_batch(imgs_batch, max_keypoints=1024, contrast_thresh=0.008, device=dev)
+    m_sift = match_rootsift_pairs_gpu(
+        [f[0] for f in sift_feats],
+        [f[1] for f in sift_feats],
+        [f[2] for f in sift_feats],
+        [(0, 1), (0, 2)],
+        dev=dev,
+        ratio_thresh=0.80,
+    )
+    assert (0, 1) in m_sift, "RootSIFT found 0 matches on rotated/scaled synthetic warp!"
+    _, _, p1, p2, w12 = m_sift[(0, 1)]
+    assert p1.size(0) >= 35, f"Too few RootSIFT matches on synthetic warp: {p1.size(0)}"
+    dx1 = p1[:, 0] - cx_w
+    dy1 = p1[:, 1] - cy_w
+    p2_true_x = sc_w * (c_t * dx1 - s_t * dy1) + cx_w + tx_w
+    p2_true_y = sc_w * (s_t * dx1 + c_t * dy1) + cy_w + ty_w
+    p2_true = torch.stack((p2_true_x, p2_true_y), dim=-1)
+    px_errs = (p2 - p2_true).norm(dim=-1)
+    inl_frac = float((px_errs < 1.2).float().mean().item())
+    med_err = float(px_errs.median().item())
+    assert inl_frac >= 0.85, f"RootSIFT inlier frac {inl_frac:.3f} < 0.85 (matches={p1.size(0)})"
+    assert med_err < 0.5, f"RootSIFT sub-pixel median error {med_err:.3f} >= 0.5 px"
+
+    if (0, 2) in m_sift:
+        _, _, pj1, pj2, wj = m_sift[(0, 2)]
+        _, _, n_inl_j = estimate_fundamental_ransac(pj1, pj2, wj, iters=128, thresh_px=2.0, min_inliers=5, seed=42)
+        assert n_inl_j < 6, f"Random noise produced {n_inl_j} F-inliers!"
+
+    # 4. Large-angle (~170 deg) SE(3) exp/log roundtrip must stay TF32-immune in float32
+    axis_170 = F.normalize(torch.tensor([0.3, -0.7, 0.65], device=dev, dtype=torch.float32), dim=0) * math.radians(170.0)
+    xi_170 = torch.cat((axis_170, torch.tensor([0.8, -1.2, 0.4], device=dev, dtype=torch.float32)), dim=0)
+    T_170 = se3_exp(xi_170)
+    R_170 = T_170[:3, :3].double()
+    ortho_err_170 = float((R_170.t() @ R_170 - torch.eye(3, device=dev, dtype=torch.float64)).abs().max().item())
+    assert ortho_err_170 < 1e-5, f"SO(3) orthogonality error at 170 deg too high: {ortho_err_170}"
+    T_170_rt = se3_exp(se3_log(T_170))
+    rot_rt_err = rotation_angle_deg(T_170[:3, :3], T_170_rt[:3, :3])
+    assert rot_rt_err < 0.01, f"SE(3) log/exp roundtrip error at 170 deg too high: {rot_rt_err:.4f} deg"
+
+
 _FAST_INVARIANTS = {
     "01_se3_exp_log_rodrigues_fd",
     "03_renderer_autograd_gauss_pose_focal_fd",
@@ -2892,6 +3108,7 @@ _FAST_INVARIANTS = {
     "39_focal_ba_opacity_guard_and_batched_heldout",
     "40_builtin_diagnostics_summary",
     "41_colmap_bin_parser_and_eval_poses",
+    "42_rootsift_subpixel_and_lm_schur_ba",
 }
 
 
@@ -2948,6 +3165,7 @@ def run_all_invariants(*, fast: bool = False, device: str = "cpu", only: str | N
         ("39_focal_ba_opacity_guard_and_batched_heldout", _check_focal_ba_opacity_guard_and_batched_heldout),
         ("40_builtin_diagnostics_summary", _check_builtin_diagnostics_summary),
         ("41_colmap_bin_parser_and_eval_poses", _check_colmap_bin_parser_and_eval_poses),
+        ("42_rootsift_subpixel_and_lm_schur_ba", _check_rootsift_subpixel_and_lm_schur_ba),
     ]
     tokens = [t.strip().lower() for t in only.split(",") if t.strip()] if only else []
     if fast and tokens:

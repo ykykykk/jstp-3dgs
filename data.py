@@ -448,6 +448,15 @@ def _parse_exif_focal(im: Image.Image, target_w: int) -> tuple[float, str, str]:
     if fl is not None:
         try:
             v = float(fl)
+            if 1.0 <= v <= 300.0:
+                fp_x = ifd.get(41486) or exif.get(41486)
+                fp_unit = ifd.get(41488) or exif.get(41488) or 2
+                unit_mm = {2: 25.4, 3: 10.0, 4: 1.0, 5: 0.001}.get(int(fp_unit), 0.0)
+                img_w_raw = float(max(im.size))
+                if fp_x is not None and unit_mm > 0.0 and float(fp_x) > 0.0 and img_w_raw > 0.0:
+                    sensor_w_mm = img_w_raw * unit_mm / float(fp_x)
+                    if 3.0 <= sensor_w_mm <= 60.0:
+                        return (v / sensor_w_mm) * float(target_w), "exif_focal_plane", timestamp
             if 10.0 <= v <= 300.0:
                 return (v / 36.0) * float(target_w), "exif_fl", timestamp
         except Exception:

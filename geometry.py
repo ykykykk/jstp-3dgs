@@ -20,8 +20,10 @@ def skew(v: Tensor) -> Tensor:
 
 
 def rodrigues_to_mat(rotvec: Tensor) -> Tensor:
-    """Convert axis-angle rotvec [..., 3] to SO(3) rotation matrices [..., 3, 3] (Taylor-safe near 0)."""
-    sq = (rotvec * rotvec).sum(dim=-1, keepdim=True)  # [..., 1]
+    """Convert axis-angle rotvec [..., 3] to SO(3) rotation matrices [..., 3, 3] (TF32-immune float64 math)."""
+    orig_dtype = rotvec.dtype
+    rv = rotvec.double()
+    sq = (rv * rv).sum(dim=-1, keepdim=True)  # [..., 1]
     theta = torch.sqrt(sq + 1e-16)
     small = sq < 1e-4
 
@@ -34,17 +36,18 @@ def rodrigues_to_mat(rotvec: Tensor) -> Tensor:
     b_taylor = 0.5 - sq / 24.0 + (sq * sq) / 720.0
     b = torch.where(small, b_taylor, b_exact).unsqueeze(-1)
 
-    K = skew(rotvec)
-    eye = torch.eye(3, device=rotvec.device, dtype=rotvec.dtype)
+    K = skew(rv)
+    eye = torch.eye(3, device=rv.device, dtype=torch.float64)
     while eye.ndim < K.ndim:
         eye = eye.unsqueeze(0)
-    return eye + a * K + b * (K @ K)
+    return (eye + a * K + b * (K @ K)).to(orig_dtype)
 
 
 def mat_to_rodrigues(R: Tensor) -> Tensor:
-    """Convert SO(3) rotation matrices [..., 3, 3] to axis-angle rotvec [..., 3]."""
+    """Convert SO(3) rotation matrices [..., 3, 3] to axis-angle rotvec [..., 3] (TF32-immune float64 math)."""
+    orig_dtype = R.dtype
     orig_shape = R.shape[:-2]
-    Rf = R.reshape(-1, 3, 3)
+    Rf = R.reshape(-1, 3, 3).double()
     tr = Rf[:, 0, 0] + Rf[:, 1, 1] + Rf[:, 2, 2]
     cos_t = ((tr - 1.0) * 0.5).clamp(-1.0 + 1e-7, 1.0 - 1e-7)
     theta = torch.acos(cos_t)  # [B]
@@ -60,7 +63,7 @@ def mat_to_rodrigues(R: Tensor) -> Tensor:
     rot_mid = vee * torch.where(small, scale_small, scale_mid).unsqueeze(-1)
 
     # Near pi: vee -> 0, recover axis from diagonal of (R + I)/2
-    near_pi = tr < -0.999
+    near_pi = tr < -0.99
     if near_pi.any():
         diag = torch.diagonal(Rf, dim1=-2, dim2=-1)  # [B, 3]
         idx_max = diag.argmax(dim=-1)
@@ -79,13 +82,15 @@ def mat_to_rodrigues(R: Tensor) -> Tensor:
         rot_out = torch.stack(axes, dim=0)
     else:
         rot_out = rot_mid
-    return rot_out.reshape(*orig_shape, 3)
+    return rot_out.reshape(*orig_shape, 3).to(orig_dtype)
 
 
 def se3_exp(xi: Tensor) -> Tensor:
-    """Exponential map se(3) -> SE(3): xi=[rotvec(3), rho(3)] -> [..., 4, 4]."""
-    rotvec = xi[..., :3]
-    rho = xi[..., 3:6]
+    """Exponential map se(3) -> SE(3): xi=[rotvec(3), rho(3)] -> [..., 4, 4] (TF32-immune float64 math)."""
+    orig_dtype = xi.dtype
+    xi64 = xi.double()
+    rotvec = xi64[..., :3]
+    rho = xi64[..., 3:6]
     R = rodrigues_to_mat(rotvec)
     sq = (rotvec * rotvec).sum(dim=-1, keepdim=True)
     theta = torch.sqrt(sq + 1e-16)
@@ -100,7 +105,7 @@ def se3_exp(xi: Tensor) -> Tensor:
     c = torch.where(small, c_taylor, c_exact).unsqueeze(-1)
 
     K = skew(rotvec)
-    eye = torch.eye(3, device=xi.device, dtype=xi.dtype)
+    eye = torch.eye(3, device=xi64.device, dtype=torch.float64)
     while eye.ndim < K.ndim:
         eye = eye.unsqueeze(0)
     V = eye + b * K + c * (K @ K)
@@ -109,13 +114,15 @@ def se3_exp(xi: Tensor) -> Tensor:
     top = torch.cat((R, t.unsqueeze(-1)), dim=-1)  # [..., 3, 4]
     bot = torch.zeros_like(top[..., :1, :])
     bot = torch.cat((bot[..., :3], torch.ones_like(bot[..., 3:4])), dim=-1)
-    return torch.cat((top, bot), dim=-2)
+    return torch.cat((top, bot), dim=-2).to(orig_dtype)
 
 
 def se3_log(T: Tensor) -> Tensor:
-    """Logarithm map SE(3) -> se(3): [..., 4, 4] -> [..., 6] ([rotvec, rho])."""
-    R = T[..., :3, :3]
-    t = T[..., :3, 3]
+    """Logarithm map SE(3) -> se(3): [..., 4, 4] -> [..., 6] ([rotvec, rho]) (TF32-immune float64 math)."""
+    orig_dtype = T.dtype
+    T64 = T.double()
+    R = T64[..., :3, :3]
+    t = T64[..., :3, 3]
     rotvec = mat_to_rodrigues(R)
     sq = (rotvec * rotvec).sum(dim=-1, keepdim=True)
     theta = torch.sqrt(sq + 1e-16)
@@ -128,12 +135,12 @@ def se3_log(T: Tensor) -> Tensor:
     d = torch.where(small, d_taylor, d_exact).unsqueeze(-1)
 
     K = skew(rotvec)
-    eye = torch.eye(3, device=T.device, dtype=T.dtype)
+    eye = torch.eye(3, device=T64.device, dtype=torch.float64)
     while eye.ndim < K.ndim:
         eye = eye.unsqueeze(0)
     V_inv = eye - 0.5 * K + d * (K @ K)
     rho = (V_inv @ t.unsqueeze(-1)).squeeze(-1)
-    return torch.cat((rotvec, rho), dim=-1)
+    return torch.cat((rotvec, rho), dim=-1).to(orig_dtype)
 
 
 def se3_from_rt(R: Tensor, t: Tensor) -> Tensor:
@@ -146,12 +153,12 @@ def se3_from_rt(R: Tensor, t: Tensor) -> Tensor:
 
 
 def se3_invert(T: Tensor) -> Tensor:
-    """Invert rigid SE(3) matrix [..., 4, 4]."""
-    R = T[..., :3, :3]
-    t = T[..., :3, 3]
+    """Invert rigid SE(3) matrix [..., 4, 4] cleanly in float64 (TF32-immune)."""
+    R = T[..., :3, :3].double()
+    t = T[..., :3, 3].double()
     Rt = R.transpose(-1, -2)
     t_inv = -(Rt @ t.unsqueeze(-1)).squeeze(-1)
-    return se3_from_rt(Rt, t_inv)
+    return se3_from_rt(Rt, t_inv).to(dtype=T.dtype)
 
 
 def quat_to_rotmat(q: Tensor) -> Tensor:
@@ -202,8 +209,8 @@ def rotmat_to_quat(R: Tensor) -> Tensor:
 
 
 def rotation_angle_deg(R1: Tensor, R2: Tensor) -> float:
-    """Geodesic angle in degrees between two 3x3 rotation matrices."""
-    rel = R1.float() @ R2.float().transpose(-1, -2)
+    """Geodesic angle in degrees between two 3x3 rotation matrices (TF32-immune float64)."""
+    rel = R1.double() @ R2.double().transpose(-1, -2)
     tr = rel[..., 0, 0] + rel[..., 1, 1] + rel[..., 2, 2]
     cos_t = ((tr - 1.0) * 0.5).clamp(-1.0, 1.0)
     return float(torch.acos(cos_t).item() * (180.0 / math.pi))
@@ -280,24 +287,33 @@ def triangulate_points(
     min_parallax_deg: float = 1.0,
     max_reproj_norm: float = 0.05,
 ) -> tuple[Tensor, Tensor]:
-    """Vectorized DLT triangulation returning (pts3d [N, 3], valid_mask [N])."""
+    """Vectorized DLT triangulation in float64 (TF32-immune) returning (pts3d [N, 3] fp32, valid [N])."""
     n = pts1_norm.size(0)
     if n == 0:
         return torch.zeros((0, 3), device=pts1_norm.device), torch.zeros(0, dtype=torch.bool, device=pts1_norm.device)
 
-    P1 = T1_w2c[:3, :4].float()
-    P2 = T2_w2c[:3, :4].float()
-    x1, y1 = pts1_norm[:, 0:1].float(), pts1_norm[:, 1:2].float()
-    x2, y2 = pts2_norm[:, 0:1].float(), pts2_norm[:, 1:2].float()
+    P1 = T1_w2c[:3, :4].double()
+    P2 = T2_w2c[:3, :4].double()
+    p1_64 = pts1_norm.double()
+    p2_64 = pts2_norm.double()
+    x1, y1 = p1_64[:, 0:1], p1_64[:, 1:2]
+    x2, y2 = p2_64[:, 0:1], p2_64[:, 1:2]
 
     r0 = x1 * P1[2:3, :] - P1[0:1, :]
     r1 = y1 * P1[2:3, :] - P1[1:2, :]
     r2 = x2 * P2[2:3, :] - P2[0:1, :]
     r3 = y2 * P2[2:3, :] - P2[1:2, :]
     A = torch.stack((r0, r1, r2, r3), dim=1)  # [N, 4, 4]
-    _, _, Vh = torch.linalg.svd(A)
-    Xh = Vh[:, -1, :]
-    w = torch.where(Xh[:, 3:4].abs() < 1e-8, torch.full_like(Xh[:, 3:4], 1e-8), Xh[:, 3:4])
+    if A.is_cuda and n > 512:
+        xh_parts: list[Tensor] = []
+        for s0 in range(0, n, 512):
+            _, _, vh_c = torch.linalg.svd(A[s0 : s0 + 512])
+            xh_parts.append(vh_c[:, -1, :])
+        Xh = torch.cat(xh_parts, dim=0)
+    else:
+        _, _, Vh = torch.linalg.svd(A)
+        Xh = Vh[:, -1, :]
+    w = torch.where(Xh[:, 3:4].abs() < 1e-10, torch.full_like(Xh[:, 3:4], 1e-10), Xh[:, 3:4])
     pts3d = Xh[:, :3] / w
 
     p1c = pts3d @ P1[:3, :3].t() + P1[:3, 3]
@@ -306,21 +322,21 @@ def triangulate_points(
     z2 = p2c[:, 2]
     ok_depth = (z1 > 0.05) & (z2 > 0.05) & torch.isfinite(pts3d).all(dim=-1)
 
-    uv1 = p1c[:, :2] / z1.clamp_min(1e-6).unsqueeze(-1)
-    uv2 = p2c[:, :2] / z2.clamp_min(1e-6).unsqueeze(-1)
-    reproj1 = (uv1 - pts1_norm).norm(dim=-1)
-    reproj2 = (uv2 - pts2_norm).norm(dim=-1)
+    uv1 = p1c[:, :2] / z1.clamp_min(1e-8).unsqueeze(-1)
+    uv2 = p2c[:, :2] / z2.clamp_min(1e-8).unsqueeze(-1)
+    reproj1 = (uv1 - p1_64).norm(dim=-1)
+    reproj2 = (uv2 - p2_64).norm(dim=-1)
     ok_reproj = (reproj1 < max_reproj_norm) & (reproj2 < max_reproj_norm)
 
     c1 = -(P1[:3, :3].t() @ P1[:3, 3])
     c2 = -(P2[:3, :3].t() @ P2[:3, 3])
     v1 = pts3d - c1.unsqueeze(0)
     v2 = pts3d - c2.unsqueeze(0)
-    cos_p = ((v1 * v2).sum(dim=-1) / (v1.norm(dim=-1) * v2.norm(dim=-1)).clamp_min(1e-8)).clamp(-1.0, 1.0)
+    cos_p = ((v1 * v2).sum(dim=-1) / (v1.norm(dim=-1) * v2.norm(dim=-1)).clamp_min(1e-10)).clamp(-1.0, 1.0)
     cos_max = math.cos(math.radians(min_parallax_deg))
     ok_par = cos_p <= cos_max
 
-    return pts3d, ok_depth & ok_reproj & ok_par
+    return pts3d.float(), ok_depth & ok_reproj & ok_par
 
 
 def _decompose_essential_cheirality(E: Tensor, pts1_norm: Tensor, pts2_norm: Tensor) -> tuple[Tensor, Tensor, int]:
@@ -521,24 +537,11 @@ class PnPPoseBeam:
 
 
 def _refine_pnp_pose(T_init: Tensor, pts3d: Tensor, pts2d_norm: Tensor, weights: Tensor, steps: int = 28) -> Tensor:
-    """Nonlinear se(3) Huber reprojection refinement on PnP inliers."""
-    if len(pts3d) < 4:
-        return T_init
-    xi = se3_log(T_init.detach()).clone().requires_grad_(True)
-    opt = torch.optim.Adam([xi], lr=0.025)
-    for _ in range(steps):
-        opt.zero_grad()
-        T = se3_exp(xi)
-        pc = pts3d @ T[:3, :3].t() + T[:3, 3]
-        z = pc[:, 2].clamp_min(0.05)
-        uv = pc[:, :2] / z.unsqueeze(-1)
-        err = (uv - pts2d_norm).norm(dim=-1)
-        # Huber with delta=0.02
-        huber = torch.where(err < 0.02, 0.5 * err * err / 0.02, err - 0.01)
-        loss = (weights * huber).mean()
-        loss.backward()
-        opt.step()
-    return se3_exp(xi.detach()).detach()
+    """Nonlinear se(3) Huber reprojection refinement on PnP inliers via 2nd-order float64 LM."""
+    from .aligner.ba_lm import lm_refine_pose_single
+
+    _ = steps
+    return lm_refine_pose_single(T_init, pts3d, pts2d_norm, weights, huber_delta=0.01, max_iters=12)
 
 
 def estimate_pnp_beams(
@@ -595,55 +598,55 @@ def estimate_pnp_beams(
         A = torch.cat((row_u, row_v), dim=1)  # [B, 12, 12]
         A64 = A.double()
         _, eigvecs = torch.linalg.eigh(A64.transpose(-1, -2) @ A64)
-        P_n = eigvecs[:, :, 0].float().reshape(iters, 3, 4)
+        P_n = eigvecs[:, :, 0].reshape(iters, 3, 4)
 
         M = P_n[:, :3, :3]
         p4 = P_n[:, :3, 3]
-        neg_det = (torch.linalg.det(M) < 0).float().view(-1, 1, 1) * (-2.0) + 1.0
+        neg_det = (torch.linalg.det(M) < 0).double().view(-1, 1, 1) * (-2.0) + 1.0
         M = M * neg_det
         p4 = p4 * neg_det.squeeze(-1)
 
         U, S, Vh_r = torch.linalg.svd(M)
         R_cand = U @ Vh_r
-        det_fix = (torch.linalg.det(R_cand) < 0).float()
+        det_fix = (torch.linalg.det(R_cand) < 0).double()
         if det_fix.any():
             U_fixed = U.clone()
             U_fixed[det_fix > 0, :, 2] *= -1.0
             R_cand = U_fixed @ Vh_r
-        sc = S.mean(dim=-1).clamp_min(1e-6)
+        sc = S.mean(dim=-1).clamp_min(1e-8)
         t_n = p4 / sc.unsqueeze(-1)
-        # Undo 3D centering & scaling: X_cam = R * ((X - c)/s) + t_n => X_cam = R/s * X + (t_n - R*c/s)
-        t_cand = t_n * scale3d - (R_cand @ center.squeeze(0))
+        # Undo 3D centering & scaling cleanly in float64 (TF32-immune)
+        t_cand = t_n * scale3d - (R_cand @ center.double().squeeze(0))
 
-        # Vectorized evaluation across all B hypotheses and N points
-        pc = torch.einsum("bij,nj->bni", R_cand, pts3d) + t_cand.unsqueeze(1)
+        # Vectorized evaluation across all B hypotheses and N points in float64
+        pc = torch.einsum("bij,nj->bni", R_cand, pts3d.double()) + t_cand.unsqueeze(1)
         zc = pc[..., 2]
         uv_pred = pc[..., :2] / zc.clamp_min(0.05).unsqueeze(-1)
-        reproj = (uv_pred - pts2d_norm.unsqueeze(0)).norm(dim=-1)
+        reproj = (uv_pred - pts2d_norm.double().unsqueeze(0)).norm(dim=-1)
         inl = (zc > 0.05) & (reproj < thresh)
-        scores = (inl.float() * w.unsqueeze(0)).sum(dim=-1) - 0.05 * reproj.clamp(max=thresh).mean(dim=-1)
+        scores = (inl.float() * w.unsqueeze(0)).sum(dim=-1) - 0.05 * reproj.float().clamp(max=thresh).mean(dim=-1)
 
         best_b = int(scores.argmax().item())
-        T_best = se3_from_rt(R_cand[best_b], t_cand[best_b])
+        T_best = se3_from_rt(R_cand[best_b].float(), t_cand[best_b].float())
         inl_mask = inl[best_b]
         if int(inl_mask.sum().item()) < min_inliers:
             break
 
         T_ref = _refine_pnp_pose(T_best, pts3d[inl_mask], pts2d_norm[inl_mask], w[inl_mask])
-        pc_r = pts3d @ T_ref[:3, :3].t() + T_ref[:3, 3]
+        pc_r = pts3d.double() @ T_ref[:3, :3].double().t() + T_ref[:3, 3].double()
         zc_r = pc_r[:, 2]
-        reproj_r = (pc_r[:, :2] / zc_r.clamp_min(0.05).unsqueeze(-1) - pts2d_norm).norm(dim=-1)
+        reproj_r = (pc_r[:, :2] / zc_r.clamp_min(0.05).unsqueeze(-1) - pts2d_norm.double()).norm(dim=-1)
         inl_r = (zc_r > 0.05) & (reproj_r < thresh)
         n_r = int(inl_r.sum().item())
         if n_r < min_inliers:
             avail[inl_mask] = False
             continue
 
-        c_new = -(T_ref[:3, :3].t() @ T_ref[:3, 3])
+        c_new = -(T_ref[:3, :3].double().t() @ T_ref[:3, 3].double())
         distinct = True
         for prev in beams:
             r_diff = rotation_angle_deg(T_ref[:3, :3], prev.T_w2c[:3, :3])
-            c_prev = -(prev.T_w2c[:3, :3].t() @ prev.T_w2c[:3, 3])
+            c_prev = -(prev.T_w2c[:3, :3].double().t() @ prev.T_w2c[:3, 3].double())
             t_rel = float((c_new - c_prev).norm().item()) / max(scale3d, 1e-3)
             if r_diff < 10.0 and t_rel < 0.15:
                 distinct = False
@@ -659,6 +662,8 @@ def estimate_pnp_beams(
                 )
             )
         avail[inl_r] = False
+        if len(beams) == 1 and n_r >= max(48, int(0.60 * n)):
+            break
 
     return beams
 
@@ -682,154 +687,28 @@ def sparse_bundle_adjustment(
     focal_log_bounds: tuple[float, float] = (-0.55, 0.40),
     focal_scale_out: list[float] | None = None,
 ) -> tuple[dict[int, Tensor], Tensor, float]:
-    """Pure-PyTorch sparse geometric Bundle Adjustment (Huber reprojection on SE(3) poses, 3D points, and optional focal scale)."""
-    if len(poses_w2c) < 2 or pts3d.size(0) < 4 or len(obs_view_ids) < 8:
-        if focal_scale_out is not None:
-            focal_scale_out.clear()
-            focal_scale_out.append(1.0)
-        return dict(poses_w2c), pts3d.detach().clone(), 0.0
+    """Pure-PyTorch 2nd-order float64 Levenberg-Marquardt + Schur-complement sparse Bundle Adjustment."""
+    from .aligner.ba_lm import lm_bundle_adjustment
 
-    dev = pts3d.device
-    vids = sorted(poses_w2c.keys())
-    vid_to_local = {vid: idx for idx, vid in enumerate(vids)}
-    anchor_local = vid_to_local.get(anchor_view, 0)
-    frozen_locals = {anchor_local}
-    if frozen_views:
-        for fv in frozen_views:
-            if fv in vid_to_local:
-                frozen_locals.add(vid_to_local[fv])
-    ref_local = (
-        vid_to_local[scale_ref_view]
-        if (scale_ref_view is not None and scale_ref_view in vid_to_local and vid_to_local[scale_ref_view] != anchor_local)
-        else None
+    _ = (lr_pose, lr_pts, lr_focal)
+    max_iters = max(8, min(25, int(steps)))
+    return lm_bundle_adjustment(
+        poses_w2c,
+        pts3d,
+        obs_view_ids,
+        obs_pt_idx,
+        obs_uv_norm,
+        anchor_view=anchor_view,
+        scale_ref_view=scale_ref_view,
+        frozen_views=frozen_views,
+        max_iters=max_iters,
+        huber_delta=huber_delta,
+        loss_type="huber",
+        optimize_focal=optimize_focal,
+        optimize_distortion=False,
+        focal_log_bounds=focal_log_bounds,
+        focal_scale_out=focal_scale_out,
     )
-
-    obs_v_local = torch.tensor([vid_to_local[v] for v in obs_view_ids], device=dev, dtype=torch.long)
-    obs_p_idx = obs_pt_idx.to(dev, dtype=torch.long)
-    obs_uv = obs_uv_norm.to(dev, dtype=torch.float32)
-
-    v_cnt = len(vids)
-    if len(frozen_locals) >= v_cnt:
-        if focal_scale_out is not None:
-            focal_scale_out.clear()
-            focal_scale_out.append(1.0)
-        return dict(poses_w2c), pts3d.detach().clone(), 0.0
-
-    T_init = torch.stack([poses_w2c[vid].detach().to(dev, dtype=torch.float32) for vid in vids], dim=0)
-    xi_init = se3_log(T_init).detach()
-    frozen_mask = torch.zeros((v_cnt, 1), device=dev, dtype=torch.bool)
-    for fi in frozen_locals:
-        frozen_mask[fi, 0] = True
-
-    xi_param = xi_init.clone().requires_grad_(True)
-    pts_param = pts3d.detach().to(dev, dtype=torch.float32).clone().requires_grad_(True)
-    all_opt_params = [xi_param, pts_param]
-    d_log_f = torch.zeros(1, device=dev, dtype=torch.float32, requires_grad=optimize_focal)
-    if optimize_focal:
-        all_opt_params.append(d_log_f)
-
-    with torch.no_grad():
-        T_anc0 = T_init[anchor_local]
-        c_anc0 = -(T_anc0[:3, :3].t() @ T_anc0[:3, 3])
-        if ref_local is not None:
-            T_ref0 = T_init[ref_local]
-            c_ref0 = -(T_ref0[:3, :3].t() @ T_ref0[:3, 3])
-            d0 = (c_ref0 - c_anc0).norm().clamp_min(1e-4)
-        else:
-            d0 = None
-
-    f_lo, f_hi = float(focal_log_bounds[0]), float(focal_log_bounds[1])
-
-    def _eval_ba_loss() -> tuple[Tensor, Tensor, Tensor]:
-        xi_eff = torch.where(frozen_mask, xi_init, xi_param)
-        T_all = se3_exp(xi_eff)
-        T_obs = T_all[obs_v_local]  # [M, 4, 4]
-        X_obs = pts_param[obs_p_idx]  # [M, 3]
-        p_cam = torch.bmm(T_obs[:, :3, :3], X_obs.unsqueeze(-1)).squeeze(-1) + T_obs[:, :3, 3]
-        z_raw = p_cam[:, 2]
-        z_safe = z_raw.clamp_min(0.05)
-        if optimize_focal:
-            f_scale = torch.exp(d_log_f.clamp(f_lo, f_hi))
-            uv_pred = f_scale * (p_cam[:, :2] / z_safe.unsqueeze(-1))
-        else:
-            uv_pred = p_cam[:, :2] / z_safe.unsqueeze(-1)
-        err = uv_pred - obs_uv
-        loss_reproj = F.huber_loss(err, torch.zeros_like(err), delta=huber_delta)
-        loss_depth = 0.1 * F.relu(0.05 - z_raw).mean()
-        loss_total = loss_reproj + loss_depth
-        if optimize_focal:
-            loss_total = loss_total + 2e-4 * d_log_f.square().mean()
-        if ref_local is not None and d0 is not None:
-            T_ref = T_all[ref_local]
-            c_ref = -(T_ref[:3, :3].t() @ T_ref[:3, 3])
-            loss_total = loss_total + 0.05 * ((c_ref - c_anc0).norm() - d0).square()
-        return loss_total, p_cam, xi_eff
-
-    opt_groups = [
-        {"params": [xi_param], "lr": lr_pose},
-        {"params": [pts_param], "lr": lr_pts},
-    ]
-    if optimize_focal:
-        opt_groups.append({"params": [d_log_f], "lr": lr_focal})
-    opt = make_adam(
-        opt_groups,
-        use_fused=(dev.type == "cuda"),
-    )
-
-    with torch.no_grad():
-        init_loss, _, xi_eff0 = _eval_ba_loss()
-        fin0 = torch.isfinite(init_loss)
-        best_loss_t = torch.where(fin0, init_loss.detach(), init_loss.new_full((), float("inf")))
-        best_xi = xi_eff0.detach().clone()
-        best_pts = pts_param.detach().clone()
-        best_dlf = d_log_f.detach().clone()
-
-    for _ in range(max(1, steps)):
-        opt.zero_grad(set_to_none=True)
-        loss, _, xi_eff = _eval_ba_loss()
-        with torch.no_grad():
-            fin = torch.isfinite(loss)
-            improved = fin & (loss.detach() < best_loss_t)
-            best_loss_t = torch.where(improved, loss.detach(), best_loss_t)
-            best_xi = torch.where(improved.view(1, 1), xi_eff.detach(), best_xi)
-            best_pts = torch.where(improved.view(1, 1), pts_param.detach(), best_pts)
-            best_dlf = torch.where(improved.view(1), d_log_f.detach(), best_dlf)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(all_opt_params, 2.0)
-        opt.step()
-
-    with torch.no_grad():
-        final_loss, _, xi_eff_fin = _eval_ba_loss()
-        use_final = torch.isfinite(final_loss) & (final_loss.detach() <= best_loss_t)
-        best_xi = torch.where(use_final.view(1, 1), xi_eff_fin.detach(), best_xi)
-        best_pts = torch.where(use_final.view(1, 1), pts_param.detach(), best_pts)
-        best_dlf = torch.where(use_final.view(1), d_log_f.detach(), best_dlf)
-        T_best = se3_exp(best_xi)
-        T_obs_b = T_best[obs_v_local]
-        X_obs_b = best_pts[obs_p_idx]
-        p_cam_eval = torch.bmm(T_obs_b[:, :3, :3], X_obs_b.unsqueeze(-1)).squeeze(-1) + T_obs_b[:, :3, 3]
-        best_f_scale = torch.exp(best_dlf.clamp(f_lo, f_hi)) if optimize_focal else best_dlf.new_ones(1)
-
-        z_ok = p_cam_eval[:, 2] > 0.05
-        if z_ok.any():
-            uv_eval = best_f_scale * (p_cam_eval[z_ok, :2] / p_cam_eval[z_ok, 2:3])
-            reproj = (uv_eval - obs_uv[z_ok]).norm(dim=-1)
-            med_reproj = float(reproj.median().item())
-        else:
-            med_reproj = 1.0
-
-        if focal_scale_out is not None:
-            focal_scale_out.clear()
-            focal_scale_out.append(float(best_f_scale.item()) if optimize_focal else 1.0)
-
-    T_final = se3_exp(best_xi).detach()
-    poses_out = dict(poses_w2c)
-    for i, vid in enumerate(vids):
-        if i in frozen_locals:
-            poses_out[vid] = poses_w2c[vid].detach().to(dev, dtype=torch.float32).clone()
-        else:
-            poses_out[vid] = T_final[i].clone()
-    return poses_out, best_pts.detach(), med_reproj
 
 
 def optimize_sim3_pose_graph(
