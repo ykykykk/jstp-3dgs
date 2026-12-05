@@ -697,12 +697,9 @@ def estimate_fundamental_ransac(
         return None, torch.zeros(n, dtype=torch.bool, device=dev), 0
 
     w = torch.ones(n, device=dev, dtype=torch.float32) if weights is None else weights.float().clamp_min(1e-4)
-    gen = torch.Generator(device="cpu").manual_seed(seed)
+    gen = torch.Generator(device=dev).manual_seed(seed)
     p_sub = w / w.sum()
-    if dev.type == "cuda":
-        idx = torch.multinomial(p_sub.expand(iters, -1), 8, replacement=False)
-    else:
-        idx = torch.multinomial(p_sub.cpu().expand(iters, -1), 8, replacement=False, generator=gen).to(dev)
+    idx = torch.multinomial(p_sub.expand(iters, -1), 8, replacement=False, generator=gen)
 
     p1_h, T1_h = _hartley_norm_2d(pts1_px[idx])
     p2_h, T2_h = _hartley_norm_2d(pts2_px[idx])
@@ -922,3 +919,72 @@ def decompose_essential_from_F(
         best_par = float(torch.acos(cos_p).median().item() * (180.0 / math.pi))
         best_ok = ok_full
     return best_T, best_ok, best_par
+
+
+@torch.no_grad()
+def build_scene_bow_tfidf_sim(
+    sift_descs: list[Tensor | None],
+    dev: torch.device,
+    *,
+    num_words: int = 1024,
+    iters: int = 12,
+    seed: int = 42,
+) -> Tensor | None:
+    """Build GPU scene-adaptive soft-assigned BoW TF-IDF cosine similarity [V, V] from RootSIFT descriptors."""
+    v = len(sift_descs)
+    if v < 2:
+        return None
+
+    norm_views: list[Tensor | None] = []
+    nonempty_parts: list[Tensor] = []
+    total_desc = 0
+    for d in sift_descs:
+        if d is not None and d.numel() > 0 and d.size(0) > 0:
+            dn = F.normalize(d.detach().float(), dim=-1)
+            norm_views.append(dn)
+            nonempty_parts.append(dn)
+            total_desc += int(dn.size(0))
+        else:
+            norm_views.append(None)
+
+    if len(nonempty_parts) < 2 or total_desc < 128:
+        return None
+
+    cat_d = torch.cat(nonempty_parts, dim=0)
+    step_s = max(1, total_desc // 65536)
+    samp = cat_d[::step_s][:65536].to(dev)
+    del cat_d
+
+    k_words = min(int(num_words), int(samp.size(0)), max(64, int(samp.size(0)) // 16))
+    k_words = max(2, k_words)
+    g_gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    perm = torch.randperm(samp.size(0), generator=g_gen)[:k_words].to(dev)
+    cents = samp[perm].clone()
+
+    for _ in range(max(1, int(iters))):
+        acc = torch.zeros_like(cents)
+        cnt = torch.zeros(k_words, device=dev, dtype=torch.float32)
+        for c0 in range(0, samp.size(0), 8192):
+            sub = samp[c0 : c0 + 8192]
+            idx_k = (sub @ cents.t()).argmax(dim=-1)
+            acc.index_add_(0, idx_k, sub)
+            cnt.index_add_(0, idx_k, torch.ones_like(idx_k, dtype=torch.float32))
+        alive = cnt > 0
+        if alive.any():
+            cents[alive] = F.normalize(acc[alive], dim=-1)
+
+    bow = torch.zeros((v, k_words), device=dev, dtype=torch.float32)
+    k_soft = min(3, k_words)
+    cents_t = cents.t()
+    for vi, dv_cpu in enumerate(norm_views):
+        if dv_cpu is None or dv_cpu.size(0) == 0:
+            continue
+        dv = dv_cpu.to(dev)
+        top_vals, top_idx = torch.topk(dv @ cents_t, k=k_soft, dim=-1)
+        w_soft = F.softmax(top_vals * 10.0, dim=-1)
+        bow[vi].scatter_add_(0, top_idx.reshape(-1), w_soft.reshape(-1))
+
+    df = (bow > 0.1).float().sum(dim=0).clamp_min(1.0)
+    idf = torch.log((float(v) + 1.0) / (df + 1.0)) + 1.0
+    bow_tfidf = F.normalize(bow * idf.unsqueeze(0), dim=-1)
+    return bow_tfidf @ bow_tfidf.t()

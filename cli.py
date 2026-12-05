@@ -9,7 +9,7 @@ from time import perf_counter
 import torch
 
 from .aligner import HierarchicalWorldAligner
-from .config import get_preset_config
+from .config import PRESETS, get_preset_config
 from .consolidator import SpatialBlockConsolidator
 from .data import StreamingImageStore, load_image_set
 from .diagnostics import run_diagnostics
@@ -292,12 +292,19 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
                     continue
                 _render_preview_view(vid, means, quats, log_scales, op_logits, sh_coeffs)
         elif ply_path.is_file():
-            if cons_rep.final_gaussians <= 300_000:
+            load_full_preview = cons_rep.final_gaussians <= 300_000
+            if not load_full_preview and dev.type == "cuda" and cons_rep.final_gaussians <= 8_000_000:
+                try:
+                    free_b, _ = torch.cuda.mem_get_info(dev)
+                    load_full_preview = free_b >= max(3_500_000_000, 3 * int(ply_path.stat().st_size))
+                except Exception:
+                    load_full_preview = False
+            if load_full_preview:
                 ply_data = load_standard_ply(ply_path, device=dev)
                 means = ply_data["means"]
                 if means.size(0) > 0:
                     sh_coeffs = _ply_sh_coeffs(ply_data)
-                    for vid in preview_vids:
+                    for vid in _select_preview_views(align_rep.admitted_views, max_views=6):
                         _render_preview_view(
                             vid,
                             means,
@@ -306,6 +313,9 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
                             ply_data["opacity_logits"],
                             sh_coeffs,
                         )
+                del ply_data
+                if dev.type == "cuda":
+                    torch.cuda.empty_cache()
             else:
                 for vid in _select_preview_views(align_rep.admitted_views, max_views=6):
                     ply_data = load_ply_frustum_subset(
@@ -316,7 +326,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
                         images.height,
                         device=dev,
                         margin=0.35,
-                        max_gaussians=1_000_000,
+                        max_gaussians=2_500_000,
                     )
                     means = ply_data["means"]
                     if means.size(0) == 0:
@@ -571,7 +581,7 @@ def main(argv=None) -> None:
     pr.add_argument(
         "--preset",
         default="low_gpu",
-        choices=("cpu_smoke", "low_gpu", "full", "ultra", "large_scene", "massive_scene"),
+        choices=tuple(PRESETS.keys()),
     )
     pr.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     pr.add_argument("--backend", default=None, choices=("auto", "torch_tile", "gsplat"))

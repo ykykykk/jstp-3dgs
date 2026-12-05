@@ -54,8 +54,98 @@ class SpatialBlockConsolidator:
             return rep, ply_path
 
         dev = images.device
+        shards_dir = out_dir / "stage3_blocks"
+        shards_dir.mkdir(parents=True, exist_ok=True)
+        coarse_baked: dict[str, torch.Tensor] | None = None
+        coarse_sh_all: torch.Tensor | None = None
+
+        if self.cfg.block_coarse_steps > 0:
+            coarse_ckpt = shards_dir / "coarse_scaffold.pt"
+            _pg_keys = {
+                "means", "quats", "base_log_scales", "base_opacity_logits",
+                "base_sh_dc", "base_sh_rest", "z_raw", "delta_attr",
+            }
+            resumed_coarse = False
+            if self.cfg.resume and coarse_ckpt.is_file():
+                try:
+                    cs = torch.load(coarse_ckpt, map_location="cpu", weights_only=False)
+                    field._replace_gaussian_tensors(
+                        cs["means"].to(dev),
+                        cs["quats"].to(dev),
+                        cs["base_log_scales"].to(dev),
+                        cs["base_opacity_logits"].to(dev),
+                        cs["base_sh_dc"].to(dev),
+                        cs["base_sh_rest"].to(dev),
+                        cs["z_raw"].to(dev),
+                        cs["delta_attr"].to(dev),
+                    )
+                    non_pg = {k: v.to(dev) for k, v in cs["non_pg_state"].items()}
+                    field.load_state_dict(non_pg, strict=False)
+                    resumed_coarse = True
+                    print(
+                        f"[Stage 3/3 CoarseScaffold] resumed from {coarse_ckpt.name} (G={field.num_gaussians})",
+                        flush=True,
+                    )
+                    del cs
+                except Exception:
+                    resumed_coarse = False
+
+            if not resumed_coarse:
+                coarse_cfg = self.cfg.with_overrides(
+                    num_spatial_blocks=1,
+                    max_gaussians=self.cfg.block_coarse_max_gaussians,
+                    consolidation_steps=self.cfg.block_coarse_steps,
+                    adc_until_step=max(1, int(0.75 * self.cfg.block_coarse_steps)),
+                    coarse_warmup_frac=0.10,
+                    progressive_sh=True,
+                    mcmc_growth_ratio=max(0.12, self.cfg.mcmc_growth_ratio),
+                )
+                coarse_step_ckpt = (shards_dir / "coarse_step_ckpt.pt") if self.cfg.resume else None
+                JointConsolidator(coarse_cfg).consolidate(
+                    field,
+                    images,
+                    cal,
+                    admitted_views=admitted_views,
+                    anchor_view=anchor_view,
+                    ckpt_path=coarse_step_ckpt,
+                    block_label="CoarseScaffold",
+                )
+                if self.cfg.resume:
+                    cs_tmp = coarse_ckpt.with_name(coarse_ckpt.name + ".tmp")
+                    torch.save(
+                        {
+                            "means": field.means.detach().cpu(),
+                            "quats": field.quats.detach().cpu(),
+                            "base_log_scales": field.base_log_scales.detach().cpu(),
+                            "base_opacity_logits": field.base_opacity_logits.detach().cpu(),
+                            "base_sh_dc": field.base_sh_dc.detach().cpu(),
+                            "base_sh_rest": field.base_sh_rest.detach().cpu(),
+                            "z_raw": field.z_raw.detach().cpu(),
+                            "delta_attr": field.delta_attr.detach().cpu(),
+                            "non_pg_state": {
+                                k: val.detach().cpu()
+                                for k, val in field.state_dict().items()
+                                if k not in _pg_keys
+                            },
+                        },
+                        cs_tmp,
+                    )
+                    os.replace(cs_tmp, coarse_ckpt)
+
+            with torch.no_grad():
+                baked_gpu = field.bake_to_standard_gaussians(chunk_size=65536)
+                coarse_baked = {k: v.detach().cpu() for k, v in baked_gpu.items()}
+                del baked_gpu
+                coarse_sh_all = (
+                    torch.cat((coarse_baked["sh_dc"], coarse_baked["sh_rest"]), dim=1)
+                    if (field.k_sh > 1 and coarse_baked["sh_rest"].numel() > 0)
+                    else coarse_baked["sh_dc"]
+                )
+                if dev.type == "cuda":
+                    torch.cuda.empty_cache()
+
         poses_cpu = {vid: field.view_pose_w2c(vid).detach().cpu() for vid in admitted_views}
-        means_cpu = field.means.detach().cpu()
+        means_cpu = coarse_baked["means"] if coarse_baked is not None else field.means.detach().cpu()
         blocks = partition_scene_blocks(
             means_cpu,
             poses_cpu,
@@ -63,8 +153,6 @@ class SpatialBlockConsolidator:
             halo_ratio=self.cfg.block_halo_ratio,
         )
 
-        shards_dir = out_dir / "stage3_blocks"
-        shards_dir.mkdir(parents=True, exist_ok=True)
         manifest_path = shards_dir / "manifest.json"
         completed: dict[int, dict] = {}
         if self.cfg.resume and manifest_path.exists():
@@ -172,6 +260,20 @@ class SpatialBlockConsolidator:
                 )
                 d_b = (snap["means"] - center_b).norm(dim=-1)
                 hal_idx = torch.topk(d_b, k=min(64, snap["means"].size(0)), largest=False).indices
+                hal_mask = torch.zeros(snap["means"].size(0), dtype=torch.bool)
+                hal_mask[hal_idx] = True
+
+            ctx_gpu: dict[str, torch.Tensor] | None = None
+            if self.cfg.block_context_splats and coarse_baked is not None and coarse_sh_all is not None:
+                ctx_mask = ~hal_mask
+                if ctx_mask.any():
+                    ctx_gpu = {
+                        "means": coarse_baked["means"][ctx_mask].to(dev),
+                        "quats": coarse_baked["quats"][ctx_mask].to(dev),
+                        "log_scales": coarse_baked["log_scales"][ctx_mask].to(dev),
+                        "opacity_logits": coarse_baked["opacity_logits"][ctx_mask].to(dev),
+                        "sh_coeffs": coarse_sh_all[ctx_mask].to(dev),
+                    }
 
             b_views = [v for v in blk.view_ids if v in admitted_set]
             if not b_views:
@@ -218,6 +320,7 @@ class SpatialBlockConsolidator:
             blk_cfg = self.cfg.with_overrides(
                 max_gaussians=self.cfg.block_max_gaussians,
                 holdout_every=0,
+                progressive_sh=(False if self.cfg.block_coarse_steps > 0 else self.cfg.progressive_sh),
             )
             b_held = [v for v in b_views if v in global_held_set]
             b_train = [v for v in b_views if v not in global_held_set]
@@ -237,6 +340,9 @@ class SpatialBlockConsolidator:
                 block_label=f"Block {blk.block_id + 1}/{len(blocks)}",
                 heldout_views_override=b_held,
                 freeze_cameras=True,
+                context_gaussians=ctx_gpu,
+                interior_bounds=(blk.interior_min, blk.interior_max),
+                halo_bounds=(blk.halo_min, blk.halo_max),
             )
 
             baked_int = local_field.extract_interior_baked(blk.interior_min, blk.interior_max, chunk_size=65536)
@@ -300,7 +406,7 @@ class SpatialBlockConsolidator:
             )
             os.replace(mf_tmp, manifest_path)
 
-            del local_field, baked_int
+            del ctx_gpu, local_field, baked_int
             if dev.type == "cuda":
                 torch.cuda.empty_cache()
 

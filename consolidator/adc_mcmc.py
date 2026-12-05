@@ -190,6 +190,8 @@ def apply_mcmc_step(
     adc_interval: int,
     adc_until_step: int,
     pos_grad_thresh: float = 0.0002,
+    interior_bounds: tuple[Tensor, Tensor] | None = None,
+    halo_bounds: tuple[Tensor, Tensor] | None = None,
 ) -> dict[str, int]:
     """Perform 3DGS-MCMC dead relocation + major-axis needle splitting + schedule-aware quota growth."""
     n_orig = field.num_gaussians
@@ -197,6 +199,20 @@ def apply_mcmc_step(
     scales = torch.exp(log_s.clamp(-10.0, 5.0))
     scales_max = scales.max(dim=-1).values
     op = torch.sigmoid(op_log.reshape(-1))
+
+    sp_w: Tensor | None = None
+    hal_min: Tensor | None = None
+    hal_max: Tensor | None = None
+    if interior_bounds is not None and n_orig > 0:
+        int_min = interior_bounds[0].to(device=dev, dtype=torch.float32).view(1, 3)
+        int_max = interior_bounds[1].to(device=dev, dtype=torch.float32).view(1, 3)
+        in_int = ((field.means.data >= int_min) & (field.means.data < int_max)).all(dim=-1)
+        sp_w = torch.where(in_int, 2.5, 0.55)
+    if halo_bounds is not None and n_orig > 0:
+        hal_min = halo_bounds[0].to(device=dev, dtype=torch.float32).view(1, 3)
+        hal_max = halo_bounds[1].to(device=dev, dtype=torch.float32).view(1, 3)
+        in_hal = ((field.means.data >= hal_min) & (field.means.data <= hal_max)).all(dim=-1)
+        sp_w = torch.where(in_hal, sp_w if sp_w is not None else torch.ones_like(op), 0.05)
 
     dead_mask = (op < float(mcmc_dead_opacity)) | (scales_max >= max_scale_allowed)
     if int((~dead_mask).sum().item()) < min(64, n_orig):
@@ -215,6 +231,8 @@ def apply_mcmc_step(
         hi_live = live_idx[op[live_idx] >= 0.35]
         pool_live = hi_live if hi_live.numel() >= min(live_idx.numel(), max(64, n_reloc)) else live_idx
         w_live = op[pool_live].pow(2).clamp_min(1e-4)
+        if sp_w is not None:
+            w_live = (w_live * sp_w[pool_live]).clamp_min(1e-6)
         sampled_local = torch.multinomial(w_live, n_reloc, replacement=(n_reloc > pool_live.numel()))
         extra_cnt = torch.bincount(sampled_local, minlength=pool_live.numel())
         touched_local = (extra_cnt > 0).nonzero(as_tuple=False).squeeze(-1)
@@ -357,6 +375,8 @@ def apply_mcmc_step(
             0.35 * op_work[elig_idx].pow(2)
             + 0.65 * (avg_pos_abs[elig_idx] / pos_mean).clamp(max=8.0)
         ).clamp_min(1e-4)
+        if sp_w is not None:
+            w_elig = (w_elig * sp_w[elig_idx]).clamp_min(1e-6)
         sampled_e = torch.multinomial(w_elig, n_grow, replacement=(n_grow > elig_idx.numel()))
         grow_idx = elig_idx[sampled_e]
         extra_g = torch.bincount(grow_idx, minlength=n_orig)
@@ -392,6 +412,8 @@ def apply_mcmc_step(
 
     n_added = n_split + n_grow
     if n_added > 0:
+        if hal_min is not None and hal_max is not None and add_m:
+            add_m = [torch.max(torch.min(m_new, hal_max), hal_min) for m_new in add_m]
         surv_idx = torch.arange(n_orig, device=dev, dtype=torch.long)
         field._replace_gaussian_tensors(
             torch.cat((field.means.data, *add_m), dim=0),

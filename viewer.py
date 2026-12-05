@@ -9,6 +9,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -864,6 +865,21 @@ def _apply_client_pose(client: Any, c2w: np.ndarray, look_dist: float) -> None:
         _set()
 
 
+def _pick_available_port(host: str, preferred_port: int, max_tries: int = 32) -> int:
+    """Return `preferred_port` if bindable, otherwise step upward to the first free port."""
+    bind_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    base = max(1, int(preferred_port))
+    for offset in range(max(1, int(max_tries))):
+        cand = base + offset
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind((bind_host, cand))
+                return cand
+            except OSError:
+                continue
+    return base
+
+
 def launch_cloud_viewer(
     ply_path: str | Path,
     *,
@@ -881,7 +897,7 @@ def launch_cloud_viewer(
         import nerfview
     except ImportError as exc:
         raise RuntimeError(
-            "Interactive cloud viewer requires `viser` and `nerfview`. Install with: pip install -q viser nerfview"
+            "Interactive cloud viewer requires `viser` and `nerfview`. Install with: pip install -q viser nerfview splines"
         ) from exc
 
     if device == "cpu":
@@ -904,7 +920,11 @@ def launch_cloud_viewer(
     init_c2w = frame_info["init_c2w"]
     init_look_dist = max(0.5, float(np.linalg.norm(scene_center - init_c2w[:3, 3])))
 
-    server = viser.ViserServer(host=host, port=int(port))
+    actual_port = _pick_available_port(host, int(port))
+    if actual_port != int(port):
+        print(f"[Viewer] Port {int(port)} already in use; switched to available port {actual_port}.", flush=True)
+
+    server = viser.ViserServer(host=host, port=actual_port)
     server.scene.set_up_direction(tuple(float(v) for v in up_vec))
 
     state: dict[str, Any] = {
@@ -1082,7 +1102,7 @@ def launch_cloud_viewer(
     url_out = p_ply.parent / "viewer_url.txt"
     tunnel_proc: subprocess.Popen | None = None
     try:
-        public_url, tunnel_proc = _start_share_tunnel(int(port), share, url_out)
+        public_url, tunnel_proc = _start_share_tunnel(actual_port, share, url_out)
         print("=" * 72, flush=True)
         print(f"[Cloud Viewer LIVE] {public_url}", flush=True)
         print(f"[Cloud Viewer] PLY: {p_ply} ({scene['num_gaussians']:,} splats)", flush=True)

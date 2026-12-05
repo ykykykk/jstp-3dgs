@@ -136,11 +136,16 @@ def run_diagnostics(
             admitted_set_order = (rep.get("alignment") or {}).get("admitted_views") or [
                 int(fr.get("view_index", idx)) for idx, fr in enumerate(tf["frames"]) if fr.get("admitted", True)
             ]
+            h_off_s2 = (
+                int((rep.get("config") or {}).get("holdout_offset", eff_holdout - 1)) % eff_holdout
+                if eff_holdout > 0
+                else 0
+            )
             ho_vids = (
                 {
                     v
                     for pos, v in enumerate(admitted_set_order)
-                    if eff_holdout > 0 and len(admitted_set_order) >= 4 and (pos % eff_holdout == eff_holdout - 1)
+                    if eff_holdout > 0 and len(admitted_set_order) >= 4 and (pos % eff_holdout == h_off_s2)
                 }
                 if eff_holdout > 0
                 else set()
@@ -293,7 +298,7 @@ def run_diagnostics(
                 else ply_data["sh_dc"].detach()
             )
             sh_deg = int(round(math.sqrt(max(1, sh_f.size(1)))) - 1)
-            chunk_h = 2 if n_g > 400_000 else len(eval_held)
+            chunk_h = 1 if n_g > 3_000_000 else (2 if n_g > 400_000 else len(eval_held))
             per_view: list[dict] = []
 
             for h0 in range(0, len(eval_held), chunk_h):

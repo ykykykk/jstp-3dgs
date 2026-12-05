@@ -28,6 +28,7 @@ from ..v9_primitives import (
 )
 from .adc_mcmc import apply_mcmc_step, inject_mcmc_position_noise, preserve_adam_after_adc
 from .losses import (
+    _concat_context_gaussians,
     _select_stratified_witnesses,
     compute_batch_loss,
     compute_view_loss,
@@ -90,6 +91,7 @@ class JointConsolidator:
         sh_degree_override: int | None = None,
         ext_val: float | None = None,
         opacity_reg_scale: float = 1.0,
+        context_gaussians: dict[str, Tensor] | None = None,
     ) -> tuple[Tensor, object, Tensor, Tensor, Tensor, Tensor, Tensor | None]:
         return compute_view_loss(
             self.cfg,
@@ -104,6 +106,7 @@ class JointConsolidator:
             sh_degree_override=sh_degree_override,
             ext_val=ext_val,
             opacity_reg_scale=opacity_reg_scale,
+            context_gaussians=context_gaussians,
         )
 
     def _compute_batch_loss(
@@ -120,6 +123,7 @@ class JointConsolidator:
         sh_degree_override: int | None = None,
         ext_val: float | None = None,
         opacity_reg_scale: float = 1.0,
+        context_gaussians: dict[str, Tensor] | None = None,
     ) -> tuple[Tensor, object, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None]:
         return compute_batch_loss(
             self.cfg,
@@ -134,6 +138,7 @@ class JointConsolidator:
             sh_degree_override=sh_degree_override,
             ext_val=ext_val,
             opacity_reg_scale=opacity_reg_scale,
+            context_gaussians=context_gaussians,
         )
 
     @torch.no_grad()
@@ -161,6 +166,9 @@ class JointConsolidator:
         heldout_views_override: list[int] | None = None,
         max_steps_stop: int | None = None,
         freeze_cameras: bool = False,
+        context_gaussians: dict[str, Tensor] | None = None,
+        interior_bounds: tuple[Tensor, Tensor] | None = None,
+        halo_bounds: tuple[Tensor, Tensor] | None = None,
     ) -> ConsolidationReport:
         """Run joint consolidation on admitted views (holding out holdout_every or override if configured)."""
         dev = images.device
@@ -458,6 +466,7 @@ class JointConsolidator:
                         sh_degree_override=cur_sh_deg,
                         ext_val=ext_val,
                         opacity_reg_scale=op_reg_scale,
+                        context_gaussians=context_gaussians,
                     )
                     runtime_backend = out_b.backend_used
                     ema_photo_t = p_loss_det if ema_photo_t is None else (0.9 * ema_photo_t + 0.1 * p_loss_det)
@@ -475,6 +484,7 @@ class JointConsolidator:
                     total_loss = loss + use_neff * (0.002 * (n_eff / float(field.bundle_dim))) + pose_reg
                     total_loss.backward()
 
+                    n_act_b = int(active_idx.numel()) if active_idx is not None else field.num_gaussians
                     if (
                         not freeze_cameras
                         and field.log_focal.grad is None
@@ -482,9 +492,9 @@ class JointConsolidator:
                     ):
                         rw, rh = float(tgt_b.size(2)), float(tgt_b.size(1))
                         c_xy = out_b.means2d.new_tensor([rw * 0.5, rh * 0.5])
-                        m2_d = out_b.means2d.detach()
-                        m2_g = out_b.means2d.grad.detach()
-                        valid_m2 = out_b.visible_mask.unsqueeze(-1) & torch.isfinite(m2_g) & torch.isfinite(m2_d)
+                        m2_d = out_b.means2d.detach()[:, :n_act_b, :]
+                        m2_g = out_b.means2d.grad.detach()[:, :n_act_b, :]
+                        valid_m2 = out_b.visible_mask[:, :n_act_b].unsqueeze(-1) & torch.isfinite(m2_g) & torch.isfinite(m2_d)
                         g_lf = torch.where(valid_m2, m2_g * (m2_d - c_xy), torch.zeros_like(m2_g)).sum()
                         field.log_focal.grad = torch.where(
                             torch.isfinite(g_lf),
@@ -508,13 +518,13 @@ class JointConsolidator:
                             stats["rigid_lock_events"] += 1
 
                     # Sync-free GPU gradient accumulation (no .any(), no boolean indexing)
-                    vis_bv = out_b.visible_mask  # [B, M]
+                    vis_bv = out_b.visible_mask[:, :n_act_b]  # [B, M]
                     vis_f = vis_bv.float()
                     vis_cnt_m = vis_f.sum(dim=0)  # [M]
                     vis_any_m = (vis_cnt_m > 0).float()  # [M]
                     if out_b.means2d.grad is not None and not rigid_locked:
                         diag = math.hypot(float(images.width), float(images.height)) * 0.5
-                        m2g_raw = out_b.means2d.grad.detach()
+                        m2g_raw = out_b.means2d.grad.detach()[:, :n_act_b, :]
                         valid_g = vis_bv.unsqueeze(-1) & torch.isfinite(m2g_raw)
                         m2g_masked = torch.where(valid_g, m2g_raw * (diag * float(b_views)), torch.zeros_like(m2g_raw))
                         m2g_vec_sum = m2g_masked.sum(dim=0)  # [M, 2]
@@ -558,6 +568,7 @@ class JointConsolidator:
                         sh_degree_override=cur_sh_deg,
                         ext_val=ext_val,
                         opacity_reg_scale=op_reg_scale,
+                        context_gaussians=context_gaussians,
                     )
                     runtime_backend = out.backend_used
                     ema_photo_t = p_loss_det if ema_photo_t is None else (0.9 * ema_photo_t + 0.1 * p_loss_det)
@@ -576,16 +587,17 @@ class JointConsolidator:
 
                     item = images.items[vid]
                     tgt_cmp = item.rgb if use_full_res else item.rgb_half
+                    n_act_s = int(active_idx.numel()) if active_idx is not None else field.num_gaussians
                     if (
                         not freeze_cameras
                         and field.log_focal.grad is None
                         and out.means2d.grad is not None
                     ):
                         rw, rh = float(tgt_cmp.size(1)), float(tgt_cmp.size(0))
-                        m2 = out.means2d.detach().reshape(-1, 2)
-                        m2_g = out.means2d.grad.detach().reshape(-1, 2)
+                        m2 = out.means2d.detach().reshape(-1, 2)[:n_act_s]
+                        m2_g = out.means2d.grad.detach().reshape(-1, 2)[:n_act_s]
                         c_xy = m2.new_tensor([rw * 0.5, rh * 0.5])
-                        valid_m2 = out.visible_mask.reshape(-1, 1) & torch.isfinite(m2_g) & torch.isfinite(m2)
+                        valid_m2 = out.visible_mask[:n_act_s].reshape(-1, 1) & torch.isfinite(m2_g) & torch.isfinite(m2)
                         g_lf = torch.where(valid_m2, m2_g * (m2 - c_xy), torch.zeros_like(m2_g)).sum()
                         field.log_focal.grad = torch.where(
                             torch.isfinite(g_lf),
@@ -607,12 +619,13 @@ class JointConsolidator:
                         if rigid_locked:
                             stats["rigid_lock_events"] += 1
 
-                    vis_local = out.visible_mask
+                    vis_local = out.visible_mask[:n_act_s]
                     vis_local_f = vis_local.float()
                     if out.means2d.grad is not None and not rigid_locked:
                         m2g = out.means2d.grad.detach()
                         if m2g.ndim == 3 and m2g.size(0) == 1:
                             m2g = m2g[0]
+                        m2g = m2g[:n_act_s]
                         diag = math.hypot(float(images.width), float(images.height)) * 0.5
                         valid_g = vis_local.unsqueeze(-1) & torch.isfinite(m2g)
                         m2g_norm = torch.where(valid_g, m2g * diag, torch.zeros_like(m2g))
@@ -775,6 +788,8 @@ class JointConsolidator:
                                 step=step,
                                 adc_interval=self.cfg.adc_interval,
                                 adc_until_step=self.cfg.adc_until_step,
+                                interior_bounds=interior_bounds,
+                                halo_bounds=halo_bounds,
                             )
                             stats["mcmc_relocated"] += int(mcmc_res["relocated"])
                             stats["geom_splits"] += int(mcmc_res["split"])
@@ -982,6 +997,9 @@ class JointConsolidator:
                 _, _, _, _, _, _, gated_sub = field.effective_attributes_subset(idx_sub)
                 n_eff_final = float(field.effective_bundle_count(gated_sub).item())
             K_full = field.view_K(images.width, images.height)
+            means_e, quats_e, ls_e, op_e, sh_e, _ = _concat_context_gaussians(
+                means, quats, log_scales, op_logits, sh_coeffs, context_gaussians
+            )
 
             def _sample_eval_vids(vids: list[int], max_n: int = 16) -> list[int]:
                 if len(vids) <= max_n:
@@ -997,11 +1015,11 @@ class JointConsolidator:
                 for ev_vid in sample_vids:
                     item = images.items[ev_vid]
                     out = render_gaussians(
-                        means,
-                        quats,
-                        log_scales,
-                        op_logits,
-                        sh_coeffs,
+                        means_e,
+                        quats_e,
+                        ls_e,
+                        op_e,
+                        sh_e,
                         field.view_pose_w2c(ev_vid),
                         K_full,
                         images.width,
@@ -1026,11 +1044,11 @@ class JointConsolidator:
         if heldout_views:
             from ..geometry import se3_exp
 
-            means_f = means.detach()
-            quats_f = quats.detach()
-            ls_f = log_scales.detach()
-            op_f = op_logits.detach()
-            sh_f = sh_coeffs.detach()
+            means_f = means_e.detach()
+            quats_f = quats_e.detach()
+            ls_f = ls_e.detach()
+            op_f = op_e.detach()
+            sh_f = sh_e.detach()
             K_f = K_full.detach()
             eval_held = _sample_eval_vids(heldout_views, max_n=16)
             chunk_h = max(2, min(4, b_views))

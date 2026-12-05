@@ -33,6 +33,7 @@ from ..spatial import (
 from ..v9_primitives import BeatTape, SceneScaleCalibration
 from .ba_lm import lm_bundle_adjustment, lm_refine_pose_single
 from .matching import (
+    build_scene_bow_tfidf_sim,
     decompose_essential_from_F,
     estimate_focal_from_fundamental_edges,
     estimate_fundamental_ransac,
@@ -47,6 +48,7 @@ from .tracks import (
     _Track,
     _rgb_to_sh_dc,
     _sample_rgb_at_px,
+    fuse_cross_world_edges,
     merge_cross_world_tracks,
     retriangulate_tracks,
 )
@@ -65,6 +67,84 @@ def _focal_for_view(images, vid: int, override_focal_px: float | None, device: t
     if override_focal_px is not None:
         return _K_from_focal(float(meta.cx), float(meta.cy), float(override_focal_px), device)
     return images.get_K(vid, "full", device) if hasattr(images, "get_K") else images.items[vid].K(1.0, device)
+
+
+def _solve_pnp_with_lm_refine(
+    pts3d_t: Tensor | None,
+    pts2d_t: Tensor | None,
+    wt: Tensor | None,
+    Ku: Tensor,
+    eff_f: float,
+    *,
+    pnp_thresh_px: float,
+    max_med_reproj_px: float,
+    min_pnp_inl: int,
+    beam_width: int,
+    pnp_iters: int,
+    seed: int,
+    retry_mode: bool = False,
+) -> tuple[str, Tensor, float, int, int] | None:
+    """Solve camera pose via multi-beam PnP RANSAC followed by two-pass 6-DoF LM refinement."""
+    if pts3d_t is None or pts2d_t is None or wt is None or pts3d_t.size(0) < 6:
+        return None
+    pnp_thr_norm = pnp_thresh_px / max(20.0, eff_f)
+    pts2d_n = pixel_to_norm(pts2d_t, Ku)
+    pnp_beams = estimate_pnp_beams(
+        pts3d_t,
+        pts2d_n,
+        wt,
+        beam_width=beam_width,
+        iters=pnp_iters,
+        thresh=pnp_thr_norm,
+        min_inliers=min_pnp_inl,
+        seed=seed,
+    )
+    if not pnp_beams:
+        return None
+
+    b0 = pnp_beams[0]
+    T_ref = lm_refine_pose_single(
+        b0.T_w2c,
+        pts3d_t[b0.inlier_mask],
+        pts2d_n[b0.inlier_mask],
+        wt[b0.inlier_mask],
+        huber_delta=0.5 * pnp_thr_norm,
+        max_iters=12,
+    )
+    pc = pts3d_t @ T_ref[:3, :3].t() + T_ref[:3, 3]
+    zc = pc[:, 2]
+    reproj_n = (pc[:, :2] / zc.clamp_min(0.05).unsqueeze(-1) - pts2d_n).norm(dim=-1)
+    inl_fin = (zc > 0.05) & (reproj_n < pnp_thr_norm)
+    n_inl = int(inl_fin.sum().item())
+    if n_inl < min_pnp_inl:
+        return None
+
+    T_ref = lm_refine_pose_single(
+        T_ref,
+        pts3d_t[inl_fin],
+        pts2d_n[inl_fin],
+        wt[inl_fin],
+        huber_delta=0.4 * pnp_thr_norm,
+        max_iters=10,
+    )
+    pc2 = pts3d_t @ T_ref[:3, :3].t() + T_ref[:3, 3]
+    zc2 = pc2[:, 2]
+    reproj_n2 = (pc2[:, :2] / zc2.clamp_min(0.05).unsqueeze(-1) - pts2d_n).norm(dim=-1)
+    inl_fin2 = (zc2 > 0.05) & (reproj_n2 < pnp_thr_norm)
+    n_inl2 = int(inl_fin2.sum().item())
+    inl_frac = float(n_inl2) / float(max(1, pts3d_t.size(0)))
+    if n_inl2 < min_pnp_inl or (inl_frac < 0.25 and n_inl2 < 24):
+        return None
+
+    med_px = float(reproj_n2[inl_fin2].median().item()) * eff_f
+    if med_px > max_med_reproj_px:
+        return None
+    ambiguous = (
+        not retry_mode
+        and len(pnp_beams) >= 2
+        and pnp_beams[1].inliers >= max(min_pnp_inl, int(0.85 * n_inl2))
+    )
+    return ("reserve" if ambiguous else "ready"), T_ref, med_px, n_inl2, len(pnp_beams)
 
 
 class LocalWorldAligner:
@@ -97,30 +177,17 @@ class LocalWorldAligner:
         descs = torch.stack(desc_parts, dim=0)  # [V, D_tot]
 
         pairs: set[tuple[int, int]] = set()
+        use_sift = all(ev.sift_xy is not None and ev.sift_desc is not None and ev.sift_score is not None for ev in encoded)
+        ts_pos: dict[int, int] = {i: i for i in range(v)}
         if v <= 20:
             for i in range(v):
                 for j in range(i + 1, v):
                     pairs.add((i, j))
         else:
-            # 1. Visual top-K neighbors via chunked descriptor cosine similarity
-            k_nbr = min(v - 1, self.cfg.top_k_neighbors)
-            chunk = 512
-            descs_t = descs.t()
-            for c0 in range(0, v, chunk):
-                c1 = min(v, c0 + chunk)
-                sim_c = descs[c0:c1] @ descs_t
-                rows = torch.arange(c0, c1, device=sim_c.device)
-                sim_c[torch.arange(c1 - c0, device=sim_c.device), rows] = -1e9
-                top_mat = torch.topk(sim_c, k=k_nbr, dim=-1).indices.tolist()
-                for local_i, nbrs in enumerate(top_mat):
-                    i = c0 + local_i
-                    for j in nbrs:
-                        a, b = (i, j) if i < j else (j, i)
-                        pairs.add((a, b))
-
-            # 2. Multi-stride ring neighbors in filename / EXIF timestamp order
+            # 1. Multi-stride ring neighbors in filename / EXIF timestamp order
             metas = [images.get_meta(i) if hasattr(images, "get_meta") else images.items[i] for i in range(v)]
             ts_order = [m.index for m in sorted(metas, key=lambda m: (m.exif_timestamp, m.name))]
+            ts_pos = {vid: pos for pos, vid in enumerate(ts_order)}
             for pos in range(len(ts_order)):
                 vi = ts_order[pos]
                 for step in (1, 2, 3, 5, 8, 12):
@@ -129,8 +196,50 @@ class LocalWorldAligner:
                         a, b = (vi, vj) if vi < vj else (vj, vi)
                         pairs.add((a, b))
 
+            pos_t = torch.tensor([ts_pos[i] for i in range(v)], device=dev, dtype=torch.long)
+            diff_pos = (pos_t.unsqueeze(1) - pos_t.unsqueeze(0)).abs()
+            ring_dist = torch.minimum(diff_pos, int(v) - diff_pos)
+            nonlocal_ban = (ring_dist <= 12) if v > 28 else torch.eye(v, dtype=torch.bool, device=dev)
+
+            # 2a. Scene-adaptive GPU BoW TF-IDF non-local loop/cross-arc retrieval
+            sim_bow = (
+                build_scene_bow_tfidf_sim([ev.sift_desc for ev in encoded], dev, num_words=1024, seed=self.cfg.seed)
+                if use_sift
+                else None
+            )
+            if sim_bow is not None:
+                sim_bow = sim_bow.masked_fill(nonlocal_ban, -1e9)
+                valid_bow = int((sim_bow > -1e8).sum(dim=-1).min().item())
+                k_bow = min(valid_bow, max(16, int(self.cfg.top_k_neighbors)))
+                if k_bow > 0:
+                    top_bow = torch.topk(sim_bow, k=k_bow, dim=-1).indices.tolist()
+                    for i, nbrs in enumerate(top_bow):
+                        for j in nbrs:
+                            if j != i:
+                                a, b = (i, j) if i < j else (j, i)
+                                pairs.add((a, b))
+
+            # 2b. Compact global descriptor non-local retrieval supplement
+            k_glob_req = max(8, int(self.cfg.top_k_neighbors) // 2) if sim_bow is not None else min(v - 1, int(self.cfg.top_k_neighbors))
+            chunk = 512
+            descs_t = descs.t()
+            for c0 in range(0, v, chunk):
+                c1 = min(v, c0 + chunk)
+                sim_c = descs[c0:c1] @ descs_t
+                sim_c = sim_c.masked_fill(nonlocal_ban[c0:c1], -1e9)
+                valid_g = int((sim_c > -1e8).sum(dim=-1).min().item())
+                k_take = min(k_glob_req, valid_g)
+                if k_take <= 0:
+                    continue
+                top_mat = torch.topk(sim_c, k=k_take, dim=-1).indices.tolist()
+                for local_i, nbrs in enumerate(top_mat):
+                    i = c0 + local_i
+                    for j in nbrs:
+                        if j != i:
+                            a, b = (i, j) if i < j else (j, i)
+                            pairs.add((a, b))
+
         pair_list = sorted(pairs)
-        use_sift = all(ev.sift_xy is not None and ev.sift_desc is not None and ev.sift_score is not None for ev in encoded)
         sift_matched: dict[tuple[int, int], tuple[Tensor, Tensor, Tensor, Tensor, Tensor]] = {}
         if use_sift:
             sift_matched = match_rootsift_pairs_gpu(
@@ -170,112 +279,170 @@ class LocalWorldAligner:
             for idx in range(v)
         ]
 
-        tiny_synth = max(w, h) < 160
         f_thresh_px = min(2.0, max(0.9, 0.018 * float(max(w, h)))) if tiny_synth else max(2.0, 0.0028 * float(max(w, h)))
         min_edge_inl = min(self.cfg.min_inliers, 10) if tiny_synth else self.cfg.min_inliers
 
         edges: dict[tuple[int, int], _PairEdge] = {}
-        for i, j in pair_list:
-            idx_i: Tensor | None = None
-            idx_j: Tensor | None = None
-            used_sift_pair = False
-            if (i, j) in sift_matched and (not tiny_synth or sift_matched[(i, j)][2].size(0) >= 12):
-                idx_i, idx_j, pts_i_d, pts_j_d, w_d = sift_matched[(i, j)]
-                used_sift_pair = True
-            elif (i, j) in jstp_matched:
-                pts_i_d, pts_j_d, w_d = jstp_matched[(i, j)]
-            else:
-                continue
 
-            pts_i_d = pts_i_d.to(dev)
-            pts_j_d = pts_j_d.to(dev)
-            w_d = w_d.to(dev)
-            if pts_i_d.size(0) < max(8, min_edge_inl):
-                continue
+        def _ingest_verified_pairs(
+            batch_pairs: list[tuple[int, int]],
+            sift_dict: dict[tuple[int, int], tuple[Tensor, Tensor, Tensor, Tensor, Tensor]],
+            jstp_dict: dict[tuple[int, int], tuple[Tensor, Tensor, Tensor]],
+        ) -> None:
+            for i, j in batch_pairs:
+                idx_i: Tensor | None = None
+                idx_j: Tensor | None = None
+                used_sift_pair = False
+                if (i, j) in sift_dict and (not tiny_synth or sift_dict[(i, j)][2].size(0) >= 12):
+                    idx_i, idx_j, pts_i_d, pts_j_d, w_d = sift_dict[(i, j)]
+                    used_sift_pair = True
+                elif (i, j) in jstp_dict:
+                    pts_i_d, pts_j_d, w_d = jstp_dict[(i, j)]
+                else:
+                    continue
 
-            F_mat, inl_f, n_inl_f = estimate_fundamental_ransac(
-                pts_i_d,
-                pts_j_d,
-                w_d,
-                iters=self.cfg.ransac_iters,
-                thresh_px=f_thresh_px,
-                min_inliers=min_edge_inl,
-                seed=self.cfg.seed + i * 97 + j,
-            )
+                pts_i_d = pts_i_d.to(dev)
+                pts_j_d = pts_j_d.to(dev)
+                w_d = w_d.to(dev)
+                if pts_i_d.size(0) < max(8, min_edge_inl):
+                    continue
 
-            # Retain normalized-Essential fallback only when F-RANSAC fell slightly below threshold on tiny synthetic scenes
-            if F_mat is not None and n_inl_f >= min_edge_inl:
-                pi_in = pts_i_d[inl_f]
-                pj_in = pts_j_d[inl_f]
-                w_in = w_d[inl_f]
-                idx_i_in = idx_i[inl_f] if (used_sift_pair and idx_i is not None) else None
-                idx_j_in = idx_j[inl_f] if (used_sift_pair and idx_j is not None) else None
-                pi_n = pixel_to_norm(pi_in, k_cache[i])
-                pj_n = pixel_to_norm(pj_in, k_cache[j])
-                # Defer Essential decomposition until seed selection / chaining with calibrated focal (saves ~35s/scene)
-                beams = [
-                    RelativePoseBeam(
-                        T_21=torch.eye(4, dtype=torch.float32, device=store_dev),
-                        inlier_mask=torch.ones(n_inl_f, dtype=torch.bool, device=store_dev),
-                        inliers=n_inl_f,
-                        score=float(w_in.sum().item()),
-                        parallax_deg=0.0,
-                    )
-                ]
-                edges[(i, j)] = _PairEdge(
-                    i=i,
-                    j=j,
-                    pts_i_px=pi_in.to(store_dev),
-                    pts_j_px=pj_in.to(store_dev),
-                    pts_i_norm=pi_n.to(store_dev),
-                    pts_j_norm=pj_n.to(store_dev),
-                    weights=w_in.to(store_dev),
-                    beams=beams,
-                    idx_i=None if idx_i_in is None else idx_i_in.to(store_dev),
-                    idx_j=None if idx_j_in is None else idx_j_in.to(store_dev),
-                    F_mat=F_mat.to(store_dev),
-                    num_inliers=n_inl_f,
-                    homography_ratio=1.0,
-                )
-            elif tiny_synth:
-                pi_n = pixel_to_norm(pts_i_d, k_cache[i])
-                pj_n = pixel_to_norm(pts_j_d, k_cache[j])
-                e_beams = estimate_essential_beams(
-                    pi_n,
-                    pj_n,
+                F_mat, inl_f, n_inl_f = estimate_fundamental_ransac(
+                    pts_i_d,
+                    pts_j_d,
                     w_d,
-                    beam_width=1,
-                    iters=max(96, self.cfg.ransac_iters // 2),
-                    thresh=0.018,
-                    min_inliers=max(10, min_edge_inl),
+                    iters=self.cfg.ransac_iters,
+                    thresh_px=f_thresh_px,
+                    min_inliers=min_edge_inl,
                     seed=self.cfg.seed + i * 97 + j,
                 )
-                if e_beams:
-                    b0 = e_beams[0]
-                    inl_b = b0.inlier_mask
+
+                # Retain normalized-Essential fallback only when F-RANSAC fell slightly below threshold on tiny synthetic scenes
+                if F_mat is not None and n_inl_f >= min_edge_inl:
+                    pi_in = pts_i_d[inl_f]
+                    pj_in = pts_j_d[inl_f]
+                    w_in = w_d[inl_f]
+                    idx_i_in = idx_i[inl_f] if (used_sift_pair and idx_i is not None) else None
+                    idx_j_in = idx_j[inl_f] if (used_sift_pair and idx_j is not None) else None
+                    pi_n = pixel_to_norm(pi_in, k_cache[i])
+                    pj_n = pixel_to_norm(pj_in, k_cache[j])
+                    beams = [
+                        RelativePoseBeam(
+                            T_21=torch.eye(4, dtype=torch.float32, device=store_dev),
+                            inlier_mask=torch.ones(n_inl_f, dtype=torch.bool, device=store_dev),
+                            inliers=n_inl_f,
+                            score=float(w_in.sum().item()),
+                            parallax_deg=0.0,
+                        )
+                    ]
                     edges[(i, j)] = _PairEdge(
                         i=i,
                         j=j,
-                        pts_i_px=pts_i_d[inl_b].to(store_dev),
-                        pts_j_px=pts_j_d[inl_b].to(store_dev),
-                        pts_i_norm=pi_n[inl_b].to(store_dev),
-                        pts_j_norm=pj_n[inl_b].to(store_dev),
-                        weights=w_d[inl_b].to(store_dev),
-                        beams=[
-                            RelativePoseBeam(
-                                T_21=b0.T_21.to(store_dev),
-                                inlier_mask=torch.ones(b0.inliers, dtype=torch.bool, device=store_dev),
-                                inliers=b0.inliers,
-                                score=b0.score,
-                                parallax_deg=b0.parallax_deg,
-                            )
-                        ],
-                        idx_i=None if (not used_sift_pair or idx_i is None) else idx_i[inl_b].to(store_dev),
-                        idx_j=None if (not used_sift_pair or idx_j is None) else idx_j[inl_b].to(store_dev),
-                        F_mat=None,
-                        num_inliers=b0.inliers,
-                        homography_ratio=0.5,
+                        pts_i_px=pi_in.to(store_dev),
+                        pts_j_px=pj_in.to(store_dev),
+                        pts_i_norm=pi_n.to(store_dev),
+                        pts_j_norm=pj_n.to(store_dev),
+                        weights=w_in.to(store_dev),
+                        beams=beams,
+                        idx_i=None if idx_i_in is None else idx_i_in.to(store_dev),
+                        idx_j=None if idx_j_in is None else idx_j_in.to(store_dev),
+                        F_mat=F_mat.to(store_dev),
+                        num_inliers=n_inl_f,
+                        homography_ratio=1.0,
                     )
+                elif tiny_synth:
+                    pi_n = pixel_to_norm(pts_i_d, k_cache[i])
+                    pj_n = pixel_to_norm(pts_j_d, k_cache[j])
+                    e_beams = estimate_essential_beams(
+                        pi_n,
+                        pj_n,
+                        w_d,
+                        beam_width=1,
+                        iters=max(96, self.cfg.ransac_iters // 2),
+                        thresh=0.018,
+                        min_inliers=max(10, min_edge_inl),
+                        seed=self.cfg.seed + i * 97 + j,
+                    )
+                    if e_beams:
+                        b0 = e_beams[0]
+                        inl_b = b0.inlier_mask
+                        edges[(i, j)] = _PairEdge(
+                            i=i,
+                            j=j,
+                            pts_i_px=pts_i_d[inl_b].to(store_dev),
+                            pts_j_px=pts_j_d[inl_b].to(store_dev),
+                            pts_i_norm=pi_n[inl_b].to(store_dev),
+                            pts_j_norm=pj_n[inl_b].to(store_dev),
+                            weights=w_d[inl_b].to(store_dev),
+                            beams=[
+                                RelativePoseBeam(
+                                    T_21=b0.T_21.to(store_dev),
+                                    inlier_mask=torch.ones(b0.inliers, dtype=torch.bool, device=store_dev),
+                                    inliers=b0.inliers,
+                                    score=b0.score,
+                                    parallax_deg=b0.parallax_deg,
+                                )
+                            ],
+                            idx_i=None if (not used_sift_pair or idx_i is None) else idx_i[inl_b].to(store_dev),
+                            idx_j=None if (not used_sift_pair or idx_j is None) else idx_j[inl_b].to(store_dev),
+                            F_mat=None,
+                            num_inliers=b0.inliers,
+                            homography_ratio=0.5,
+                        )
+
+        _ingest_verified_pairs(pair_list, sift_matched, jstp_matched)
+
+        # 2-Hop transitive bridge expansion around strong non-local verified edges
+        if use_sift and v > 20 and edges:
+            strong_lists: dict[int, list[tuple[int, int]]] = {}
+            nonlocal_bridges: list[tuple[int, int, int]] = []
+            for (ei, ej), e in edges.items():
+                strong_lists.setdefault(ei, []).append((e.num_inliers, ej))
+                strong_lists.setdefault(ej, []).append((e.num_inliers, ei))
+                d_ts = abs(ts_pos[ei] - ts_pos[ej])
+                if min(d_ts, int(v) - d_ts) > 12 and e.num_inliers >= 35:
+                    nonlocal_bridges.append((e.num_inliers, ei, ej))
+
+            strong_top = {
+                u: [nb for _, nb in sorted(lst, reverse=True)[:3]]
+                for u, lst in strong_lists.items()
+            }
+            nonlocal_bridges.sort(reverse=True)
+            cap_extra = min(2500, 8 * int(v))
+            extra_pairs: list[tuple[int, int]] = []
+            for _, bi, bj in nonlocal_bridges:
+                for ni in [bi] + strong_top.get(bi, []):
+                    for nj in [bj] + strong_top.get(bj, []):
+                        if ni == nj:
+                            continue
+                        pair = (ni, nj) if ni < nj else (nj, ni)
+                        if pair not in pairs:
+                            pairs.add(pair)
+                            extra_pairs.append(pair)
+                            if len(extra_pairs) >= cap_extra:
+                                break
+                    if len(extra_pairs) >= cap_extra:
+                        break
+                if len(extra_pairs) >= cap_extra:
+                    break
+
+            if extra_pairs:
+                extra_sift = match_rootsift_pairs_gpu(
+                    [ev.sift_xy for ev in encoded],
+                    [ev.sift_desc for ev in encoded],
+                    [ev.sift_score for ev in encoded],
+                    extra_pairs,
+                    dev=dev,
+                    ratio_thresh=0.80,
+                    max_matches=self.cfg.max_matches_per_pair,
+                    batch_size=32,
+                )
+                n_before = len(edges)
+                _ingest_verified_pairs(extra_pairs, extra_sift, {})
+                print(
+                    f"[Stage 1/3 BridgeExpand] tested={len(extra_pairs)} | added_F_edges={len(edges) - n_before} | total_F_edges={len(edges)}",
+                    flush=True,
+                )
 
         # Evaluate homography ratio ONLY on top-50 edges by inlier count (< 0.1 s total)
         top_keys = sorted(edges.keys(), key=lambda k: edges[k].num_inliers, reverse=True)[:50]
@@ -673,6 +840,7 @@ class LocalWorldAligner:
         max_gaussians_local: int = 8000,
         build_field_out: bool = True,
         profile: AutoComputeProfile | None = None,
+        focal_override_init: float | None = None,
     ) -> dict:
         """Align a single world via geometric SfM, focal self-calibration & 2nd-order LM Schur BA."""
         dev = images.device
@@ -702,7 +870,10 @@ class LocalWorldAligner:
         f_sweep_px = float(meta0.fx_init)
         f_cur: float | None = None
 
-        if use_focal_cal and len(subset_sorted) >= 6:
+        if use_focal_cal and focal_override_init is not None:
+            f_sweep_px = float(focal_override_init)
+            f_cur = float(focal_override_init)
+        elif use_focal_cal and len(subset_sorted) >= 6:
             f_est, f_cost = estimate_focal_from_fundamental_edges(sub_edges, w, h, dev=dev)
             if 10.0 <= f_est <= 5.0 * float(max(w, h)):
                 f_sweep_px = f_est
@@ -829,63 +1000,20 @@ class LocalWorldAligner:
             )
             eff_f = f_cur if f_cur is not None else float(_focal_for_view(images, u, None, dev)[0, 0].item())
             Ku = _focal_for_view(images, u, f_cur, dev)
-            pnp_thr_norm = pnp_thresh_px / max(20.0, eff_f)
-
-            if pts3d_t is not None and pts3d_t.size(0) >= 6:
-                pts2d_n = pixel_to_norm(pts2d_t, Ku)
-                pnp_beams = estimate_pnp_beams(
-                    pts3d_t,
-                    pts2d_n,
-                    wt,
-                    beam_width=self.cfg.beam_width,
-                    iters=self.cfg.pnp_iters,
-                    thresh=pnp_thr_norm,
-                    min_inliers=min_pnp_inl,
-                    seed=self.cfg.seed + u * 31,
-                )
-                if pnp_beams:
-                    b0 = pnp_beams[0]
-                    # LO-RANSAC 6-DoF LM polish over inliers
-                    T_ref = lm_refine_pose_single(
-                        b0.T_w2c,
-                        pts3d_t[b0.inlier_mask],
-                        pts2d_n[b0.inlier_mask],
-                        wt[b0.inlier_mask],
-                        huber_delta=0.5 * pnp_thr_norm,
-                        max_iters=12,
-                    )
-                    pc = pts3d_t @ T_ref[:3, :3].t() + T_ref[:3, 3]
-                    zc = pc[:, 2]
-                    reproj_n = (pc[:, :2] / zc.clamp_min(0.05).unsqueeze(-1) - pts2d_n).norm(dim=-1)
-                    inl_fin = (zc > 0.05) & (reproj_n < pnp_thr_norm)
-                    n_inl = int(inl_fin.sum().item())
-                    if n_inl >= min_pnp_inl:
-                        T_ref = lm_refine_pose_single(
-                            T_ref,
-                            pts3d_t[inl_fin],
-                            pts2d_n[inl_fin],
-                            wt[inl_fin],
-                            huber_delta=0.4 * pnp_thr_norm,
-                            max_iters=10,
-                        )
-                        pc2 = pts3d_t @ T_ref[:3, :3].t() + T_ref[:3, 3]
-                        zc2 = pc2[:, 2]
-                        reproj_n2 = (pc2[:, :2] / zc2.clamp_min(0.05).unsqueeze(-1) - pts2d_n).norm(dim=-1)
-                        inl_fin2 = (zc2 > 0.05) & (reproj_n2 < pnp_thr_norm)
-                        n_inl2 = int(inl_fin2.sum().item())
-                        inl_frac = float(n_inl2) / float(max(1, pts3d_t.size(0)))
-                        if n_inl2 >= min_pnp_inl and (inl_frac >= 0.25 or n_inl2 >= 24):
-                            med_px = float(reproj_n2[inl_fin2].median().item()) * eff_f
-                            if med_px <= max_med_reproj_px:
-                                ambiguous = (
-                                    not retry_mode
-                                    and len(pnp_beams) >= 2
-                                    and pnp_beams[1].inliers >= max(min_pnp_inl, int(0.85 * n_inl2))
-                                )
-                                return ("reserve" if ambiguous else "ready"), T_ref, med_px, n_inl2, len(pnp_beams)
-
-            # Geometric Essential-chained fallback (only used during retry or stalled frontier)
-            return None
+            return _solve_pnp_with_lm_refine(
+                pts3d_t,
+                pts2d_t,
+                wt,
+                Ku,
+                eff_f,
+                pnp_thresh_px=pnp_thresh_px,
+                max_med_reproj_px=max_med_reproj_px,
+                min_pnp_inl=min_pnp_inl,
+                beam_width=self.cfg.beam_width,
+                pnp_iters=self.cfg.pnp_iters,
+                seed=self.cfg.seed + u * 31,
+                retry_mode=retry_mode,
+            )
 
         def _try_essential_chain(u: int) -> tuple[Tensor, float, int] | None:
             T_eye = torch.eye(4, device=dev, dtype=torch.float32)
@@ -896,7 +1024,8 @@ class LocalWorldAligner:
             )
             best_score = -1.0
             best_pack = None
-            min_ess_edge = 18 if max(w, h) < 160 else 30
+            min_ess_edge = 18 if max(w, h) < 160 else max(45, 2 * min_pnp_inl)
+            min_tr_req = max(6, min_pnp_inl // 2)
             for a in sorted(admitted):
                 key = (a, u) if a < u else (u, a)
                 edge = sub_edges.get(key)
@@ -918,9 +1047,12 @@ class LocalWorldAligner:
                 pu_px = (edge.pts_j_px if edge.i == a else edge.pts_i_px).to(dev)
                 if edge.F_mat is not None:
                     F_use = edge.F_mat.to(dev) if edge.i == a else edge.F_mat.to(dev).t()
-                    T_rel, _, _ = decompose_essential_from_F(F_use, Ka, Ku, pa_px, pu_px)
+                    T_rel, _, par_deg = decompose_essential_from_F(F_use, Ka, Ku, pa_px, pu_px)
                 else:
                     T_rel = edge.beams[0].T_21.to(dev) if edge.i == a else se3_invert(edge.beams[0].T_21.to(dev))
+                    par_deg = float(edge.beams[0].parallax_deg)
+                if max(w, h) >= 160 and par_deg < 3.0:
+                    continue
 
                 pa_n = pixel_to_norm(pa_px, Ka)
                 pu_n = pixel_to_norm(pu_px, Ku)
@@ -937,8 +1069,17 @@ class LocalWorldAligner:
                     T_rel = T_rel.clone()
                     T_rel[:3, 3] = T_rel[:3, 3] * rel_scale
                 T_prop = T_rel @ Ta
-                # Require consistency against existing 3D tracks if correspondences exist
-                if pts3d_u is not None and pts2d_u is not None and pts3d_u.size(0) >= min_pnp_inl:
+                # Unconditionally verify 3D track consistency on established worlds (prevents scale/orientation leaps)
+                if len(admitted) >= 12:
+                    if pts3d_u is None or pts2d_u is None or pts3d_u.size(0) < min_tr_req:
+                        continue
+                    pc_chk = pts3d_u @ T_prop[:3, :3].t() + T_prop[:3, 3]
+                    zc_chk = pc_chk[:, 2]
+                    uv_chk = eff_f * (pc_chk[:, :2] / zc_chk.clamp_min(0.05).unsqueeze(-1)) + torch.stack((Ku[0, 2], Ku[1, 2]))
+                    n_tr_ok = int(((zc_chk > 0.05) & ((uv_chk - pts2d_u).norm(dim=-1) < pnp_thresh_px)).sum().item())
+                    if n_tr_ok < min_tr_req:
+                        continue
+                elif pts3d_u is not None and pts2d_u is not None and pts3d_u.size(0) >= min_pnp_inl:
                     pc_chk = pts3d_u @ T_prop[:3, :3].t() + T_prop[:3, 3]
                     zc_chk = pc_chk[:, 2]
                     uv_chk = eff_f * (pc_chk[:, :2] / zc_chk.clamp_min(0.05).unsqueeze(-1)) + torch.stack((Ku[0, 2], Ku[1, 2]))
@@ -1909,7 +2050,7 @@ class HierarchicalWorldAligner:
                     images,
                     max_keypoints=self.cfg.rootsift_max_kpts,
                     max_side=1600,
-                    contrast_thresh=0.002 if max(images.width, images.height) < 160 else (0.006 if max(images.width, images.height) < 256 else 0.015),
+                    contrast_thresh=0.002 if max(images.width, images.height) < 160 else (0.006 if max(images.width, images.height) < 256 else 0.009),
                     device=dev,
                 )
                 for vi, (s_xy, s_desc, s_sc, s_glob) in enumerate(sift_res):
@@ -1964,6 +2105,17 @@ class HierarchicalWorldAligner:
             )
 
         t_s2 = perf_counter()
+        meta0_g = images.get_meta(0) if hasattr(images, "get_meta") else images.items[0]
+        shared_f_init: float | None = None
+        if getattr(meta0_g, "focal_source", "default") == "default" and v >= 6:
+            f_est_g, f_cost_g = estimate_focal_from_fundamental_edges(edges, images.width, images.height, dev=dev)
+            if 10.0 <= f_est_g <= 5.0 * float(max(images.width, images.height)):
+                shared_f_init = float(f_est_g)
+                print(
+                    f"[Stage 2/3 GlobalFocalSweep] default {meta0_g.fx_init:.1f} -> {shared_f_init:.1f} px (cost={f_cost_g:.4f})",
+                    flush=True,
+                )
+
         world_results: list[dict] = []
         worlds_dir = (ckpt_root / "stage2_alignment" / "worlds") if (ckpt_root is not None) else None
         n_worlds = len(world_subsets)
@@ -1998,8 +2150,8 @@ class HierarchicalWorldAligner:
                             "reserve_events": int(wd["reserve_events"]),
                             "loop_closures": int(wd["loop_closures"]),
                             "per_view_status": list(wd["per_view_status"]),
-                            "focal_sweep_px": float(wd.get("focal_sweep_px", images.items[0].fx_init)),
-                            "calibrated_focal_px": float(wd.get("calibrated_focal_px", images.items[0].fx_init)),
+                            "focal_sweep_px": float(wd.get("focal_sweep_px", meta0_g.fx_init)),
+                            "calibrated_focal_px": float(wd.get("calibrated_focal_px", meta0_g.fx_init)),
                         }
                         print(
                             f"[Stage 2/3 World {wi + 1}/{n_worlds}] resumed ({len(w_res['admitted_views'])}/{len(subset)} views)",
@@ -2019,6 +2171,7 @@ class HierarchicalWorldAligner:
                     max_gaussians_local=min(6000, self.cfg.max_gaussians),
                     build_field_out=False,
                     profile=profile,
+                    focal_override_init=shared_f_init,
                 )
                 dt_w = perf_counter() - t_w
                 print(
@@ -2050,8 +2203,8 @@ class HierarchicalWorldAligner:
                             "reserve_events": int(w_res["reserve_events"]),
                             "loop_closures": int(w_res["loop_closures"]),
                             "per_view_status": list(w_res["per_view_status"]),
-                            "focal_sweep_px": float(w_res.get("focal_sweep_px", images.items[0].fx_init)),
-                            "calibrated_focal_px": float(w_res.get("calibrated_focal_px", images.items[0].fx_init)),
+                            "focal_sweep_px": float(w_res.get("focal_sweep_px", meta0_g.fx_init)),
+                            "calibrated_focal_px": float(w_res.get("calibrated_focal_px", meta0_g.fx_init)),
                         },
                         w_ckpt,
                     )
@@ -2087,17 +2240,42 @@ class HierarchicalWorldAligner:
             pts_b_sh: list[Tensor] = []
             pts_a_sh: list[Tensor] = []
             px_thr = max(1.5, 0.006 * float(images.width))
-            for cv in common_views[:8]:
+            for cv in common_views[:16]:
                 tids_a, pxs_a, xyz_a = tb_a.get_view_obs(cv, device=dev)
                 tids_b, pxs_b, xyz_b = tb_b.get_view_obs(cv, device=dev)
                 if not tids_a or not tids_b or pxs_a is None or pxs_b is None or xyz_a is None or xyz_b is None:
                     continue
+                pos_a_by_kp = {
+                    int(tb_a.tracks[t].obs_kp[cv]): slot_a
+                    for slot_a, t in enumerate(tids_a)
+                    if tb_a.tracks[t] is not None and int(tb_a.tracks[t].obs_kp.get(cv, -1)) >= 0
+                }
+                exact_a_idx: list[int] = []
+                exact_b_idx: list[int] = []
+                matched_b_slots: set[int] = set()
+                for slot_b, tb_id in enumerate(tids_b):
+                    tr_b = tb_b.tracks[tb_id]
+                    if tr_b is None:
+                        continue
+                    kp_b = int(tr_b.obs_kp.get(cv, -1))
+                    if kp_b >= 0 and kp_b in pos_a_by_kp:
+                        exact_b_idx.append(slot_b)
+                        exact_a_idx.append(pos_a_by_kp[kp_b])
+                        matched_b_slots.add(slot_b)
+                if exact_a_idx:
+                    pts_b_sh.append(xyz_b[torch.tensor(exact_b_idx, device=dev, dtype=torch.long)])
+                    pts_a_sh.append(xyz_a[torch.tensor(exact_a_idx, device=dev, dtype=torch.long)])
+
                 dists = torch.cdist(pxs_b, pxs_a)
                 md, mi = dists.min(dim=-1)
                 feat_a = F.normalize(torch.stack([tb_a.tracks[t].feat.to(dev, dtype=torch.float32) for t in tids_a], dim=0), dim=-1)
                 feat_b = F.normalize(torch.stack([tb_b.tracks[t].feat.to(dev, dtype=torch.float32) for t in tids_b], dim=0), dim=-1)
                 cos = (feat_b * feat_a[mi]).sum(dim=-1)
                 hit = (md < px_thr) & (cos > 0.72)
+                if matched_b_slots:
+                    unmatched_b = torch.ones(len(tids_b), dtype=torch.bool, device=dev)
+                    unmatched_b[torch.tensor(sorted(matched_b_slots), device=dev, dtype=torch.long)] = False
+                    hit = hit & unmatched_b
                 if hit.any():
                     pts_b_sh.append(xyz_b[hit])
                     pts_a_sh.append(xyz_a[mi[hit]])
@@ -2107,6 +2285,11 @@ class HierarchicalWorldAligner:
             try:
                 s_ab, R_ab, t_ab, n_inl = estimate_sim3_from_poses(
                     poses_b, poses_a, shared_tracks_src=st_b, shared_tracks_dst=st_a, seed=self.cfg.seed
+                )
+                print(
+                    f"[Stage 2/3 Sim3Bridge] worlds=({wa},{wb}) | common={len(common_views)} | "
+                    f"shared_pts={0 if st_b is None else int(st_b.size(0))} | inliers={n_inl}",
+                    flush=True,
                 )
                 bridge_edges.append((wa, wb, s_ab, R_ab, t_ab, float(n_inl)))
             except ValueError:
@@ -2183,6 +2366,19 @@ class HierarchicalWorldAligner:
             max_rad=50.0,
             device=dev,
         )
+        n_em, n_eo = fuse_cross_world_edges(
+            global_tracks,
+            edges,
+            view_to_worlds,
+            global_poses,
+            lambda vid: _focal_for_view(images, vid, use_f_override, dev),
+            max_reproj_px=max(6.0, 0.008 * float(images.width)),
+            device=dev,
+        )
+        print(
+            f"[Stage 2/3 CrossWorldMerge] worlds={len(conn_list)} | tracks={len(global_tracks)} | edge_merges={n_em} | edge_obs={n_eo}",
+            flush=True,
+        )
 
         # Canonical scale calibration on stitched global world
         _, all_xyz_g, _ = global_tracks.all_active(device=dev)
@@ -2230,6 +2426,119 @@ class HierarchicalWorldAligner:
             calibrated_focal = max(0.45 * float(images.width), min(2.0 * float(images.width), calibrated_focal * float(f_scale_box[0])))
             if use_f_override is not None:
                 use_f_override = calibrated_focal
+
+        # Global Post-Stitch PnP recovery pass over remaining unadmitted views
+        if len(admitted_set) < v:
+            global_adj: dict[int, list[tuple[int, _PairEdge]]] = {}
+            for (ei, ej), edge_ij in edges.items():
+                if ei not in admitted_set:
+                    global_adj.setdefault(ei, []).append((ej, edge_ij))
+                if ej not in admitted_set:
+                    global_adj.setdefault(ej, []).append((ei, edge_ij))
+            max_wh = max(images.width, images.height)
+            if max_wh < 160:
+                rec_pnp_px = max(1.1, 0.022 * float(max_wh))
+                rec_med_px = max(0.9, 0.016 * float(max_wh))
+                rec_min_inl = 6
+            else:
+                rec_pnp_px = max(3.5, 0.006 * float(max_wh))
+                rec_med_px = max(4.0, 0.007 * float(max_wh))
+                rec_min_inl = 12
+            tri_rec_px = max(1.5, 0.018 * float(max_wh)) if max_wh < 160 else max(3.0, 0.0045 * float(max_wh))
+            n_rec_tot = 0
+            for _ in range(2):
+                newly_rec: list[int] = []
+                for u_rec in [u for u in range(v) if u not in admitted_set]:
+                    pts3d_r, pts2d_r, wt_r, _, _ = self.local_aligner._gather_pnp_correspondences(
+                        u_rec, admitted_set, edges, global_tracks, encoded, images, dev, adj_edges=global_adj.get(u_rec, ())
+                    )
+                    Ku_r = _focal_for_view(images, u_rec, use_f_override, dev)
+                    eff_fr = float(Ku_r[0, 0].item())
+                    pnp_res = _solve_pnp_with_lm_refine(
+                        pts3d_r,
+                        pts2d_r,
+                        wt_r,
+                        Ku_r,
+                        eff_fr,
+                        pnp_thresh_px=rec_pnp_px,
+                        max_med_reproj_px=rec_med_px,
+                        min_pnp_inl=rec_min_inl,
+                        beam_width=self.cfg.beam_width,
+                        pnp_iters=self.cfg.pnp_iters,
+                        seed=self.cfg.seed + u_rec * 31,
+                        retry_mode=True,
+                    )
+                    if pnp_res is None:
+                        continue
+                    _, T_u, med_px_u, n_inl_u, n_beams_u = pnp_res
+                    global_poses[u_rec] = T_u.detach()
+                    admitted_set.add(u_rec)
+                    newly_rec.append(u_rec)
+                    mu_rec = images.get_meta(u_rec) if hasattr(images, "get_meta") else images.items[u_rec]
+                    best_status[u_rec] = {
+                        "view_idx": u_rec,
+                        "name": mu_rec.name,
+                        "status": "admitted_global_recovery",
+                        "loss": round(med_px_u, 3),
+                        "alpha_cov": 1.0,
+                        "inliers": n_inl_u,
+                        "beams_tested": n_beams_u,
+                    }
+                    # Bind & triangulate observations with admitted neighbors
+                    sift_u_desc = (
+                        F.normalize(encoded[u_rec].sift_desc.to(dev, dtype=torch.float32), dim=-1)
+                        if encoded[u_rec].sift_desc is not None and encoded[u_rec].sift_desc.size(0) > 0
+                        else None
+                    )
+                    for a_rec, edge_au in global_adj.get(u_rec, ()):
+                        if a_rec not in admitted_set or a_rec == u_rec:
+                            continue
+                        Ka_r = _focal_for_view(images, a_rec, use_f_override, dev)
+                        pa_r = (edge_au.pts_i_px if edge_au.i == a_rec else edge_au.pts_j_px).to(dev)
+                        pu_r = (edge_au.pts_j_px if edge_au.i == a_rec else edge_au.pts_i_px).to(dev)
+                        pts_tri, ok_tri = triangulate_points(
+                            pixel_to_norm(pa_r, Ka_r),
+                            pixel_to_norm(pu_r, Ku_r),
+                            global_poses[a_rec].detach(),
+                            global_poses[u_rec].detach(),
+                            min_parallax_deg=1.5,
+                            max_reproj_norm=tri_rec_px / max(20.0, eff_fr),
+                        )
+                        ok_tri = ok_tri & (pts_tri.norm(dim=-1) < 12.0 * ext)
+                        if not ok_tri.any():
+                            continue
+                        idx_a_r = edge_au.idx_i if edge_au.i == a_rec else edge_au.idx_j
+                        idx_u_r = edge_au.idx_j if edge_au.i == a_rec else edge_au.idx_i
+                        idx_a_l = idx_a_r.tolist() if idx_a_r is not None else None
+                        idx_u_l = idx_u_r.tolist() if idx_u_r is not None else None
+                        for mi in ok_tri.nonzero(as_tuple=False).squeeze(-1).tolist():
+                            ka_i = int(idx_a_l[mi]) if idx_a_l is not None else -1
+                            ku_i = int(idx_u_l[mi]) if idx_u_l is not None else -1
+                            tid_ex = global_tracks.kp_to_track.get((a_rec, ka_i)) if ka_i >= 0 else None
+                            if tid_ex is not None and global_tracks.tracks[tid_ex] is not None:
+                                fu = sift_u_desc[ku_i] if (sift_u_desc is not None and ku_i >= 0) else None
+                                global_tracks.add_observation(tid_ex, u_rec, pu_r[mi], feat_u=fu, kp_idx=ku_i)
+                            else:
+                                feat_t = sift_u_desc[ku_i] if (sift_u_desc is not None and ku_i >= 0) else F.normalize(encoded[u_rec].desc.to(dev), dim=0)
+                                obs_kp_n = {}
+                                if ka_i >= 0:
+                                    obs_kp_n[a_rec] = ka_i
+                                if ku_i >= 0:
+                                    obs_kp_n[u_rec] = ku_i
+                                global_tracks.add_track(
+                                    _Track(
+                                        xyz=pts_tri[mi].detach(),
+                                        feat=feat_t.detach(),
+                                        obs={a_rec: pa_r[mi].detach(), u_rec: pu_r[mi].detach()},
+                                        obs_kp=obs_kp_n,
+                                    )
+                                )
+                n_rec_tot += len(newly_rec)
+                if not newly_rec:
+                    break
+            admitted_sorted = sorted(admitted_set)
+            if n_rec_tot > 0:
+                print(f"[Stage 2/3 GlobalRecovery] recovered={n_rec_tot}", flush=True)
 
         retriangulate_tracks(
             global_tracks,

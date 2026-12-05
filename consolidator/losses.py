@@ -99,6 +99,39 @@ def _floater_suppression_loss(d_cam: Tensor, vis_mask: Tensor, op: Tensor, near_
     return -torch.log((1.0 - p_floater * near_w).clamp_min(1e-4)).sum() / near_w.sum().clamp_min(1.0)
 
 
+def _concat_context_gaussians(
+    means: Tensor,
+    quats: Tensor,
+    log_scales: Tensor,
+    op_logits: Tensor,
+    sh_coeffs: Tensor,
+    context_gaussians: dict[str, Tensor] | None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, int]:
+    """Append frozen exterior context splats (SH-aligned) after active trainable splats."""
+    n_act = int(means.size(0))
+    if context_gaussians is None or context_gaussians["means"].size(0) == 0:
+        return means, quats, log_scales, op_logits, sh_coeffs, n_act
+    ctx_m = context_gaussians["means"].detach()
+    ctx_q = context_gaussians["quats"].detach()
+    ctx_ls = context_gaussians["log_scales"].detach()
+    ctx_op = context_gaussians["opacity_logits"].detach()
+    ctx_sh = context_gaussians["sh_coeffs"].detach()
+    k_sh = int(sh_coeffs.size(1))
+    if ctx_sh.size(1) > k_sh:
+        ctx_sh = ctx_sh[:, :k_sh, :]
+    elif ctx_sh.size(1) < k_sh:
+        pad = torch.zeros((ctx_sh.size(0), k_sh - ctx_sh.size(1), 3), device=ctx_sh.device, dtype=ctx_sh.dtype)
+        ctx_sh = torch.cat((ctx_sh, pad), dim=1)
+    return (
+        torch.cat((means, ctx_m), dim=0),
+        torch.cat((quats, ctx_q), dim=0),
+        torch.cat((log_scales, ctx_ls), dim=0),
+        torch.cat((op_logits, ctx_op), dim=0),
+        torch.cat((sh_coeffs, ctx_sh), dim=0),
+        n_act,
+    )
+
+
 def compute_view_loss(
     cfg: JSTP3DGSConfig,
     field: JSTPLatentGaussianField,
@@ -113,6 +146,7 @@ def compute_view_loss(
     sh_degree_override: int | None = None,
     ext_val: float | None = None,
     opacity_reg_scale: float = 1.0,
+    context_gaussians: dict[str, Tensor] | None = None,
 ) -> tuple[Tensor, object, Tensor, Tensor, Tensor, Tensor, Tensor | None]:
     item = images.items[view_idx]
     tgt = item.rgb if full_res else item.rgb_half
@@ -135,12 +169,15 @@ def compute_view_loss(
 
     bg = tgt.mean(dim=(0, 1)) if bg_color is None else bg_color.to(device=tgt.device, dtype=torch.float32)
     sh_deg_use = field.sh_degree if sh_degree_override is None else min(field.sh_degree, max(0, int(sh_degree_override)))
+    r_means, r_quats, r_ls, r_op, r_sh, n_act = _concat_context_gaussians(
+        means, quats, log_scales, op_logits, sh_coeffs, context_gaussians
+    )
     out = render_gaussians(
-        means,
-        quats,
-        log_scales,
-        op_logits,
-        sh_coeffs,
+        r_means,
+        r_quats,
+        r_ls,
+        r_op,
+        r_sh,
         T_w2c,
         K,
         w,
@@ -179,7 +216,7 @@ def compute_view_loss(
     if include_floater_neg and cfg.floater_neg_weight > 0.0 and out.depths_cam.numel() > 0:
         near_thresh = max(0.08, min(0.6, cfg.near_plane_guard * ext_norm))
         op = torch.sigmoid(op_logits.reshape(-1))
-        neg_loss = _floater_suppression_loss(out.depths_cam, out.visible_mask, op, near_thresh)
+        neg_loss = _floater_suppression_loss(out.depths_cam[:n_act], out.visible_mask[:n_act], op, near_thresh)
         loss = loss + cfg.floater_neg_weight * neg_loss
 
     return loss, out, pred, gated, sh_coeffs, p_loss.detach(), active_idx
@@ -199,6 +236,7 @@ def compute_batch_loss(
     sh_degree_override: int | None = None,
     ext_val: float | None = None,
     opacity_reg_scale: float = 1.0,
+    context_gaussians: dict[str, Tensor] | None = None,
 ) -> tuple[Tensor, object, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None]:
     dev = field.means.device
     scale = "full" if full_res else "half"
@@ -221,12 +259,15 @@ def compute_batch_loss(
 
     bg = tgt_b.mean(dim=(1, 2)) if bg_color is None else bg_color.to(device=dev, dtype=torch.float32)
     sh_deg_use = field.sh_degree if sh_degree_override is None else min(field.sh_degree, max(0, int(sh_degree_override)))
+    r_means, r_quats, r_ls, r_op, r_sh, n_act = _concat_context_gaussians(
+        means, quats, log_scales, op_logits, sh_coeffs, context_gaussians
+    )
     out_b = render_gaussians_batch(
-        means,
-        quats,
-        log_scales,
-        op_logits,
-        sh_coeffs,
+        r_means,
+        r_quats,
+        r_ls,
+        r_op,
+        r_sh,
         T_b,
         K,
         w,
@@ -264,8 +305,8 @@ def compute_batch_loss(
 
     if include_floater_neg and cfg.floater_neg_weight > 0.0 and out_b.depths_cam.numel() > 0:
         near_thresh = max(0.08, min(0.6, cfg.near_plane_guard * ext_norm))
-        op = torch.sigmoid(op_logits.reshape(-1)).unsqueeze(0).expand_as(out_b.depths_cam)
-        neg_loss = _floater_suppression_loss(out_b.depths_cam, out_b.visible_mask, op, near_thresh)
+        op = torch.sigmoid(op_logits.reshape(-1)).unsqueeze(0).expand(out_b.depths_cam.size(0), n_act)
+        neg_loss = _floater_suppression_loss(out_b.depths_cam[:, :n_act], out_b.visible_mask[:, :n_act], op, near_thresh)
         loss = loss + cfg.floater_neg_weight * neg_loss
 
     return loss, out_b, pred_b, tgt_b, gated, sh_coeffs, p_loss.detach(), active_idx

@@ -3592,6 +3592,235 @@ def _check_cloud_viewer_orbit_and_compressed_ply() -> None:
             assert out_mp4.is_file() and out_mp4.stat().st_size > 0 and orb_res["frames"] == 6
 
 
+def _check_cross_world_merge_and_mega_block_context() -> None:
+    import json
+    import socket
+    import tempfile
+    from pathlib import Path
+
+    from ..aligner.matching import build_scene_bow_tfidf_sim
+    from ..aligner.tracks import TrackBank, _PairEdge, _Track, fuse_cross_world_edges
+    from ..config import get_preset_config
+    from ..consolidator import SpatialBlockConsolidator
+    from ..geometry import RelativePoseBeam, se3_from_rt
+    from ..latent_field import JSTPLatentGaussianField
+    from ..ply_io import inspect_ply_header_stats
+    from ..renderer import render_gaussians
+    from ..v9_primitives import SceneScaleCalibration
+    from ..viewer import _pick_available_port
+
+    dev = _verify_device()
+
+    # 1. Verify PRESETS["mega"] contract
+    mega = get_preset_config("mega")
+    assert mega.sh_degree == 3
+    assert mega.num_spatial_blocks == 4
+    assert mega.block_max_gaussians == 1_400_000
+    assert mega.block_coarse_steps == 1200
+    assert mega.block_coarse_max_gaussians == 320_000
+    assert mega.block_context_splats is True
+    assert mega.streaming_data is True
+    assert mega.local_world_size == 200
+    assert mega.local_world_overlap == 28
+
+    # 1b. Verify build_scene_bow_tfidf_sim matches views sharing local RootSIFT clusters
+    torch.manual_seed(123)
+    cluster_words = F.normalize(torch.randn(40, 128, device=dev), dim=-1)
+    bg0 = F.normalize(torch.randn(8, 128, device=dev), dim=-1)
+    bg1 = F.normalize(torch.randn(8, 128, device=dev), dim=-1)
+    bg2 = F.normalize(torch.randn(44, 128, device=dev), dim=-1)
+    v0 = F.normalize(torch.cat((cluster_words[:36] + 0.02 * torch.randn(36, 128, device=dev), bg0), dim=0), dim=-1)
+    v1 = F.normalize(torch.cat((cluster_words[:36] + 0.02 * torch.randn(36, 128, device=dev), bg1), dim=0), dim=-1)
+    v2 = bg2
+    sim_bow = build_scene_bow_tfidf_sim([v0, v1, v2], dev, num_words=64, iters=10, seed=42)
+    assert sim_bow is not None and sim_bow.shape == (3, 3)
+    assert float(sim_bow[0, 1].item()) > 0.7 and float(sim_bow[0, 1].item()) > float(sim_bow[0, 2].item()) + 0.40, (
+        f"Expected v0~v1 > 0.7 and > v0~v2 + 0.40, got {sim_bow}"
+    )
+
+    # 2. Verify fuse_cross_world_edges merges separate cross-world tracks & adds observations
+    K_mat = torch.tensor([[60.0, 0.0, 32.0], [0.0, 60.0, 24.0], [0.0, 0.0, 1.0]], device=dev, dtype=torch.float32)
+    T0 = torch.eye(4, device=dev, dtype=torch.float32)
+    T1 = se3_from_rt(torch.eye(3, device=dev, dtype=torch.float32), torch.tensor([-0.5, 0.0, 0.0], device=dev))
+    T2 = se3_from_rt(torch.eye(3, device=dev, dtype=torch.float32), torch.tensor([-1.0, 0.0, 0.0], device=dev))
+    T3 = se3_from_rt(torch.eye(3, device=dev, dtype=torch.float32), torch.tensor([-1.5, 0.0, 0.0], device=dev))
+    global_poses = {0: T0, 1: T1, 2: T2, 3: T3}
+
+    def _proj(T: torch.Tensor, X: torch.Tensor) -> torch.Tensor:
+        pc = T[:3, :3] @ X + T[:3, 3]
+        return torch.stack((60.0 * pc[0] / pc[2] + 32.0, 60.0 * pc[1] / pc[2] + 24.0))
+
+    X_a = torch.tensor([0.2, 0.1, 3.0], device=dev, dtype=torch.float32)
+    X_b = torch.tensor([-0.2, -0.1, 3.2], device=dev, dtype=torch.float32)
+    tb = TrackBank()
+    tid_a0 = tb.add_track(
+        _Track(
+            xyz=X_a.clone(),
+            feat=torch.tensor([1.0, 0.0, 0.0, 0.0], device=dev),
+            obs={0: _proj(T0, X_a), 1: _proj(T1, X_a)},
+            obs_kp={0: 10, 1: 11},
+        )
+    )
+    tid_a1 = tb.add_track(
+        _Track(
+            xyz=X_a.clone(),
+            feat=torch.tensor([1.0, 0.0, 0.0, 0.0], device=dev),
+            obs={2: _proj(T2, X_a), 3: _proj(T3, X_a)},
+            obs_kp={2: 12, 3: 13},
+        )
+    )
+    tid_b0 = tb.add_track(
+        _Track(
+            xyz=X_b.clone(),
+            feat=torch.tensor([0.0, 1.0, 0.0, 0.0], device=dev),
+            obs={0: _proj(T0, X_b), 1: _proj(T1, X_b)},
+            obs_kp={0: 20, 1: 21},
+        )
+    )
+    edge_cross = _PairEdge(
+        i=1,
+        j=2,
+        pts_i_px=torch.stack((_proj(T1, X_a), _proj(T1, X_b)), dim=0),
+        pts_j_px=torch.stack((_proj(T2, X_a), _proj(T2, X_b)), dim=0),
+        pts_i_norm=torch.zeros((2, 2), device=dev),
+        pts_j_norm=torch.zeros((2, 2), device=dev),
+        weights=torch.ones(2, device=dev),
+        beams=[
+            RelativePoseBeam(
+                T_21=torch.eye(4, device=dev),
+                inlier_mask=torch.ones(2, dtype=torch.bool, device=dev),
+                inliers=2,
+                score=1.0,
+                parallax_deg=5.0,
+            )
+        ],
+        idx_i=torch.tensor([11, 21], device=dev, dtype=torch.long),
+        idx_j=torch.tensor([12, 22], device=dev, dtype=torch.long),
+    )
+    n_m, n_o = fuse_cross_world_edges(
+        tb,
+        {(1, 2): edge_cross},
+        {0: [0], 1: [0], 2: [1], 3: [1]},
+        global_poses,
+        lambda _vid: K_mat,
+        max_reproj_px=3.0,
+        device=dev,
+    )
+    assert n_m == 1 and n_o == 1, f"Expected (1 merge, 1 obs), got ({n_m}, {n_o})"
+    assert len(tb) == 2 and tb.tracks[tid_a1] is None
+    assert set(tb.tracks[tid_a0].obs.keys()) == {0, 1, 2, 3}
+    assert set(tb.tracks[tid_b0].obs.keys()) == {0, 1, 2}
+
+    # 3. Verify Phase A coarse scaffold + Phase B context + mid-run resume
+    torch.manual_seed(77)
+    n_pts = 40
+    means_w = torch.cat(
+        (
+            torch.tensor([[-0.9, 0.0, 3.2], [0.9, 0.0, 3.2]], device=dev).repeat_interleave(n_pts // 2, dim=0)
+            + 0.18 * torch.randn((n_pts, 3), device=dev),
+        ),
+        dim=0,
+    )
+    quats_w = torch.zeros((n_pts, 4), device=dev)
+    quats_w[:, 0] = 1.0
+    field = JSTPLatentGaussianField(
+        means=means_w,
+        quats=quats_w,
+        log_scales=torch.full((n_pts, 3), -2.4, device=dev),
+        opacity_logits=torch.full((n_pts, 1), 0.7, device=dev),
+        sh_dc=torch.randn((n_pts, 1, 3), device=dev) * 0.4,
+        num_views=4,
+        init_focal=60.0,
+        sh_degree=1,
+        seed=11,
+    ).to(dev)
+    cam_poses = [
+        se3_from_rt(torch.eye(3, device=dev), torch.tensor([-0.6 + 0.4 * k, 0.0, 0.0], device=dev))
+        for k in range(4)
+    ]
+    with torch.no_grad():
+        for vi, Tp in enumerate(cam_poses):
+            field.set_view_pose_w2c(vi, Tp, admitted=True)
+        gm, gq, gl, go, gsh, _, _ = field.effective_attributes()
+        rgbs = [
+            render_gaussians(gm, gq, gl, go, gsh, Tp, K_mat, 48, 32, sh_degree=1).rgb.detach()
+            for Tp in cam_poses
+        ]
+    items_blk = [
+        ImageItem(
+            index=i,
+            name=f"mega_{i:02d}.png",
+            path="",
+            rgb=rgbs[i],
+            rgb_half=F.interpolate(rgbs[i].permute(2, 0, 1).unsqueeze(0), scale_factor=0.5, mode="area")[0].permute(1, 2, 0),
+            rgb_quarter=F.interpolate(rgbs[i].permute(2, 0, 1).unsqueeze(0), scale_factor=0.25, mode="area")[0].permute(1, 2, 0),
+            fx_init=60.0,
+            fy_init=60.0,
+            cx=24.0,
+            cy=16.0,
+            focal_source="test",
+        )
+        for i in range(len(rgbs))
+    ]
+    images = _to_device_image_set(items_blk, 48, 32, dev)
+    cal = SceneScaleCalibration().to(dev)
+    cal.fit_from_seed(torch.zeros((2, 3), device=dev), means_w)
+
+    cfg = get_preset_config("cpu_smoke").with_overrides(
+        image_width=48,
+        image_height=32,
+        sh_degree=1,
+        num_spatial_blocks=2,
+        block_max_gaussians=96,
+        block_halo_ratio=0.15,
+        block_coarse_steps=4,
+        block_coarse_max_gaussians=64,
+        block_context_splats=True,
+        consolidation_steps=4,
+        max_gaussians=256,
+        mcmc_relocate=True,
+        adc_interval=2,
+        adc_until_step=3,
+        resume=True,
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        out_dir = Path(tmp)
+        cons = SpatialBlockConsolidator(cfg)
+        rep1, ply_path = cons.consolidate_blocks(
+            field, images, cal, admitted_views=[0, 1, 2, 3], out_dir=out_dir, anchor_view=0,
+        )
+        assert rep1.num_blocks_merged == 2
+        coarse_ckpt = out_dir / "stage3_blocks" / "coarse_scaffold.pt"
+        b0 = out_dir / "stage3_blocks" / "block_000.ply"
+        b1 = out_dir / "stage3_blocks" / "block_001.ply"
+        manifest = out_dir / "stage3_blocks" / "manifest.json"
+        assert coarse_ckpt.is_file() and b0.is_file() and b1.is_file() and manifest.is_file() and ply_path.is_file()
+        stats_m = inspect_ply_header_stats(ply_path)
+        assert stats_m["num_gaussians"] > 0 and stats_m["all_finite"] is True
+
+        # Simulate mid-run interruption after block 0 by removing block 1 and patching manifest
+        b0_bytes = b0.read_bytes()
+        coarse_bytes = coarse_ckpt.read_bytes()
+        b1.unlink()
+        mf_obj = json.loads(manifest.read_text(encoding="utf-8"))
+        mf_obj["blocks"] = [rec for rec in mf_obj["blocks"] if int(rec["block_id"]) == 0]
+        manifest.write_text(json.dumps(mf_obj, indent=2), encoding="utf-8")
+
+        rep2, _ = cons.consolidate_blocks(
+            field, images, cal, admitted_views=[0, 1, 2, 3], out_dir=out_dir, anchor_view=0,
+        )
+        assert coarse_ckpt.read_bytes() == coarse_bytes, "Coarse scaffold checkpoint should be reused cleanly"
+        assert b0.read_bytes() == b0_bytes, "Completed block_000.ply should be reused untouched on resume"
+        assert b1.is_file() and rep2.final_gaussians > 0
+
+    # 4. Verify _pick_available_port skips an already-occupied port
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        occ_port = int(srv.getsockname()[1])
+        picked = _pick_available_port("127.0.0.1", occ_port, max_tries=16)
+        assert picked > occ_port, f"Expected port > {occ_port}, got {picked}"
+
+
 _FAST_INVARIANTS = {
     "01_se3_exp_log_rodrigues_fd",
     "03_renderer_autograd_gauss_pose_focal_fd",
@@ -3617,6 +3846,7 @@ _FAST_INVARIANTS = {
     "42_rootsift_subpixel_and_lm_schur_ba",
     "43_mcmc_relocation_and_ultra_preset",
     "44_cloud_viewer_orbit_and_compressed_ply",
+    "45_cross_world_merge_and_mega_block_context",
 }
 
 
@@ -3676,6 +3906,7 @@ def run_all_invariants(*, fast: bool = False, device: str = "cpu", only: str | N
         ("42_rootsift_subpixel_and_lm_schur_ba", _check_rootsift_subpixel_and_lm_schur_ba),
         ("43_mcmc_relocation_and_ultra_preset", _check_mcmc_relocation_and_ultra_preset),
         ("44_cloud_viewer_orbit_and_compressed_ply", _check_cloud_viewer_orbit_and_compressed_ply),
+        ("45_cross_world_merge_and_mega_block_context", _check_cross_world_merge_and_mega_block_context),
     ]
     tokens = [t.strip().lower() for t in only.split(",") if t.strip()] if only else []
     if fast and tokens:

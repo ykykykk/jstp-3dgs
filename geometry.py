@@ -427,7 +427,7 @@ def estimate_essential_beams(
     if n < max(8, min_inliers):
         return []
     w = torch.ones(n, device=dev, dtype=torch.float32) if weights is None else weights.float().clamp_min(1e-4)
-    gen = torch.Generator(device="cpu").manual_seed(seed)
+    gen = torch.Generator(device=dev).manual_seed(seed)
 
     beams: list[RelativePoseBeam] = []
     avail = torch.ones(n, dtype=torch.bool, device=dev)
@@ -441,13 +441,8 @@ def estimate_essential_beams(
         # Sample batched 8-tuples weighted by match quality
         p_sub = w[avail_idx]
         p_sub = p_sub / p_sub.sum()
-        if dev.type == "cuda":
-            samples_local = torch.multinomial(p_sub.expand(iters, -1), 8, replacement=False)
-            idx = avail_idx[samples_local]  # [B, 8]
-        else:
-            p_cpu = p_sub.cpu()
-            samples_local = torch.multinomial(p_cpu.expand(iters, -1), 8, replacement=False, generator=gen)
-            idx = avail_idx[samples_local.to(dev)]  # [B, 8]
+        samples_local = torch.multinomial(p_sub.expand(iters, -1), 8, replacement=False, generator=gen)
+        idx = avail_idx[samples_local]  # [B, 8]
 
         p1 = pts1_norm[idx]  # [B, 8, 2]
         p2 = pts2_norm[idx]
@@ -561,7 +556,7 @@ def estimate_pnp_beams(
     if n < max(6, min_inliers):
         return []
     w = torch.ones(n, device=dev, dtype=torch.float32) if weights is None else weights.float().clamp_min(1e-4)
-    gen = torch.Generator(device="cpu").manual_seed(seed)
+    gen = torch.Generator(device=dev).manual_seed(seed)
 
     # Center and isotropically scale 3D points for DLT numerical stability
     center = pts3d.mean(dim=0, keepdim=True)
@@ -579,12 +574,8 @@ def estimate_pnp_beams(
 
         p_sub = w[avail_idx]
         p_sub = p_sub / p_sub.sum()
-        if dev.type == "cuda":
-            samples_local = torch.multinomial(p_sub.expand(iters, -1), 6, replacement=False)
-            idx = avail_idx[samples_local]  # [B, 6]
-        else:
-            samples_local = torch.multinomial(p_sub.cpu().expand(iters, -1), 6, replacement=False, generator=gen)
-            idx = avail_idx[samples_local.to(dev)]  # [B, 6]
+        samples_local = torch.multinomial(p_sub.expand(iters, -1), 6, replacement=False, generator=gen)
+        idx = avail_idx[samples_local]  # [B, 6]
 
         X = pts_n[idx]        # [B, 6, 3]
         uv = pts2d_norm[idx]  # [B, 6, 2]
