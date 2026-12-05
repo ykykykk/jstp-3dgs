@@ -1,4 +1,5 @@
 """Standard 3DGS binary PLY export/import, PlayCanvas compressed PLY, transforms.json, and comparison grids."""
+import gc
 import json
 from pathlib import Path
 
@@ -59,6 +60,17 @@ def save_standard_ply(path: str | Path, baked: dict[str, Tensor], *, chunk_size:
     return out_path
 
 
+def _close_memmap(arr: np.ndarray | None) -> None:
+    if arr is None:
+        return
+    mm = getattr(arr, "_mmap", None)
+    if mm is not None:
+        try:
+            mm.close()
+        except Exception:
+            pass
+
+
 def _decode_ply_struct_array(
     arr: np.ndarray,
     f_rest_cols: list[str],
@@ -79,23 +91,24 @@ def _decode_ply_struct_array(
             "sh_rest": torch.zeros((0, n_rest // 3, 3), dtype=torch.float32),
         }
     else:
-        means = np.stack([arr["x"], arr["y"], arr["z"]], axis=1)
-        quats = np.stack([arr["rot_0"], arr["rot_1"], arr["rot_2"], arr["rot_3"]], axis=1)
-        scales = np.stack([arr["scale_0"], arr["scale_1"], arr["scale_2"]], axis=1)
-        opacity = arr["opacity"][:, None]
-        sh_dc = np.stack([arr["f_dc_0"], arr["f_dc_1"], arr["f_dc_2"]], axis=1)[:, None, :]
+        means = np.stack([arr["x"], arr["y"], arr["z"]], axis=1).astype(np.float32, copy=False)
+        quats = np.stack([arr["rot_0"], arr["rot_1"], arr["rot_2"], arr["rot_3"]], axis=1).astype(np.float32, copy=False)
+        scales = np.stack([arr["scale_0"], arr["scale_1"], arr["scale_2"]], axis=1).astype(np.float32, copy=False)
+        opacity = np.array(arr["opacity"][:, None], dtype=np.float32, copy=True)
+        sh_dc = np.stack([arr["f_dc_0"], arr["f_dc_1"], arr["f_dc_2"]], axis=1)[:, None, :].astype(np.float32, copy=False)
         if n_rest > 0:
             f_rest_flat = np.stack([arr[c] for c in f_rest_cols], axis=1)
-            sh_rest = f_rest_flat.reshape(n, 3, n_rest // 3).transpose(0, 2, 1)
+            sh_rest = np.ascontiguousarray(f_rest_flat.reshape(n, 3, n_rest // 3).transpose(0, 2, 1), dtype=np.float32)
+            del f_rest_flat
         else:
             sh_rest = np.zeros((n, 0, 3), dtype=np.float32)
         out = {
-            "means": torch.from_numpy(np.ascontiguousarray(means)),
-            "quats": torch.from_numpy(np.ascontiguousarray(quats)),
-            "log_scales": torch.from_numpy(np.ascontiguousarray(scales)),
-            "opacity_logits": torch.from_numpy(np.ascontiguousarray(opacity)),
-            "sh_dc": torch.from_numpy(np.ascontiguousarray(sh_dc)),
-            "sh_rest": torch.from_numpy(np.ascontiguousarray(sh_rest)),
+            "means": torch.from_numpy(np.ascontiguousarray(means, dtype=np.float32)),
+            "quats": torch.from_numpy(np.ascontiguousarray(quats, dtype=np.float32)),
+            "log_scales": torch.from_numpy(np.ascontiguousarray(scales, dtype=np.float32)),
+            "opacity_logits": torch.from_numpy(np.ascontiguousarray(opacity, dtype=np.float32)),
+            "sh_dc": torch.from_numpy(np.ascontiguousarray(sh_dc, dtype=np.float32)),
+            "sh_rest": torch.from_numpy(sh_rest),
         }
     if device is not None:
         out = {k: v.to(device) for k, v in out.items()}
@@ -104,29 +117,20 @@ def _decode_ply_struct_array(
 
 
 def load_standard_ply(path: str | Path, *, device: torch.device | None = None) -> dict:
-    """Load standard 3DGS binary little-endian .ply back into tensors."""
+    """Load standard 3DGS binary little-endian .ply via zero-copy memmap into tensors."""
     in_path = Path(path)
-    with open(in_path, "rb") as f:
-        header_lines = []
-        while True:
-            line = f.readline().decode("ascii")
-            header_lines.append(line.strip())
-            if line.strip() == "end_header":
-                break
-        payload = f.read()
-
-    n = 0
-    props: list[str] = []
-    for line in header_lines:
-        if line.startswith("element vertex "):
-            n = int(line.split()[-1])
-        elif line.startswith("property float "):
-            props.append(line.split()[-1])
-
+    n, props, payload_off = _read_ply_header(in_path)
     dtype = np.dtype([(p, "<f4") for p in props])
-    arr = np.frombuffer(payload, dtype=dtype, count=n)
     f_rest_cols = [p for p in props if p.startswith("f_rest_")]
-    return _decode_ply_struct_array(arr, f_rest_cols, props, device=device)
+    if n == 0:
+        return _decode_ply_struct_array(np.empty(0, dtype=dtype), f_rest_cols, props, device=device)
+
+    arr = np.memmap(in_path, dtype=dtype, mode="r", offset=payload_off, shape=(n,))
+    try:
+        return _decode_ply_struct_array(arr, f_rest_cols, props, device=device)
+    finally:
+        _close_memmap(arr)
+        del arr
 
 
 def load_ply_frustum_subset(
@@ -673,33 +677,67 @@ def export_compressed_ply(
     dst_path = Path(dst_ply)
     dst_path.parent.mkdir(parents=True, exist_ok=True)
 
-    data = load_any_ply(src_path, device=None)
-    means = data["means"].detach().cpu().float().numpy()
-    n = int(means.shape[0])
-    if n <= 0:
-        raise ValueError(f"Cannot export compressed PLY with 0 Gaussians from {src_path}")
-
-    quats = data["quats"].detach().cpu().float().numpy()
-    log_scales = np.clip(data["log_scales"].detach().cpu().float().numpy(), -20.0, 20.0)
-    op_logits = np.clip(data["opacity_logits"].detach().cpu().float().numpy().reshape(-1), -30.0, 30.0)
-    alpha = (1.0 / (1.0 + np.exp(-op_logits.astype(np.float64)))).astype(np.float32)
-    sh_dc = data["sh_dc"].detach().cpu().float().numpy().reshape(n, 3)
-    rgb = (0.5 + _SH_C0 * sh_dc).astype(np.float32)
-    sh_rest = data["sh_rest"].detach().cpu().float().numpy()
-
-    avail_bands = int(sh_rest.shape[1]) if (sh_rest.ndim == 3 and sh_rest.size > 0) else 0
-    if avail_bands >= 15:
-        max_avail_deg = 3
-    elif avail_bands >= 8:
-        max_avail_deg = 2
-    elif avail_bands >= 3:
-        max_avail_deg = 1
-    else:
-        max_avail_deg = 0
-    eff_sh_deg = min(max(0, int(sh_degree)), max_avail_deg)
     bands_for_deg = {0: 0, 1: 3, 2: 8, 3: 15}
-    k_bands = bands_for_deg[eff_sh_deg]
-    n_sh_coeffs = 3 * k_bands
+    meta_c = inspect_compressed_ply_header(src_path)
+    sh_flat: np.ndarray | None = None
+    if not meta_c["is_compressed"]:
+        n, props, payload_off = _read_ply_header(src_path)
+        if n <= 0:
+            raise ValueError(f"Cannot export compressed PLY with 0 Gaussians from {src_path}")
+        f_rest_cols = [p for p in props if p.startswith("f_rest_")]
+        avail_bands = len(f_rest_cols) // 3
+        max_avail_deg = 3 if avail_bands >= 15 else (2 if avail_bands >= 8 else (1 if avail_bands >= 3 else 0))
+        eff_sh_deg = min(max(0, int(sh_degree)), max_avail_deg)
+        k_bands = bands_for_deg[eff_sh_deg]
+        n_sh_coeffs = 3 * k_bands
+
+        dtype = np.dtype([(p, "<f4") for p in props])
+        arr = np.memmap(src_path, dtype=dtype, mode="r", offset=payload_off, shape=(n,))
+        try:
+            means = np.stack([arr["x"], arr["y"], arr["z"]], axis=1).astype(np.float32, copy=False)
+            quats = np.stack([arr["rot_0"], arr["rot_1"], arr["rot_2"], arr["rot_3"]], axis=1).astype(np.float32, copy=False)
+            log_scales = np.clip(
+                np.stack([arr["scale_0"], arr["scale_1"], arr["scale_2"]], axis=1).astype(np.float32, copy=False),
+                -20.0,
+                20.0,
+            )
+            op_logits = np.clip(np.array(arr["opacity"], dtype=np.float32, copy=True).reshape(-1), -30.0, 30.0)
+            sh_dc = np.stack([arr["f_dc_0"], arr["f_dc_1"], arr["f_dc_2"]], axis=1).astype(np.float32, copy=False).reshape(n, 3)
+            if k_bands > 0:
+                sel_cols = [f_rest_cols[ch * avail_bands + b] for ch in range(3) for b in range(k_bands)]
+                sh_flat = np.stack([arr[c] for c in sel_cols], axis=1).astype(np.float32, copy=False)
+        finally:
+            _close_memmap(arr)
+            del arr
+        alpha = (1.0 / (1.0 + np.exp(-op_logits.astype(np.float64)))).astype(np.float32)
+        del op_logits
+        rgb = (0.5 + _SH_C0 * sh_dc).astype(np.float32)
+        del sh_dc
+    else:
+        data = load_any_ply(src_path, device=None)
+        means = data.pop("means").detach().cpu().float().numpy()
+        n = int(means.shape[0])
+        if n <= 0:
+            raise ValueError(f"Cannot export compressed PLY with 0 Gaussians from {src_path}")
+        quats = data.pop("quats").detach().cpu().float().numpy()
+        log_scales = np.clip(data.pop("log_scales").detach().cpu().float().numpy(), -20.0, 20.0)
+        op_logits = np.clip(data.pop("opacity_logits").detach().cpu().float().numpy().reshape(-1), -30.0, 30.0)
+        alpha = (1.0 / (1.0 + np.exp(-op_logits.astype(np.float64)))).astype(np.float32)
+        del op_logits
+        sh_dc = data.pop("sh_dc").detach().cpu().float().numpy().reshape(n, 3)
+        rgb = (0.5 + _SH_C0 * sh_dc).astype(np.float32)
+        del sh_dc
+        sh_rest = data.pop("sh_rest").detach().cpu().float().numpy()
+        del data
+        avail_bands = int(sh_rest.shape[1]) if (sh_rest.ndim == 3 and sh_rest.size > 0) else 0
+        max_avail_deg = 3 if avail_bands >= 15 else (2 if avail_bands >= 8 else (1 if avail_bands >= 3 else 0))
+        eff_sh_deg = min(max(0, int(sh_degree)), max_avail_deg)
+        k_bands = bands_for_deg[eff_sh_deg]
+        n_sh_coeffs = 3 * k_bands
+        if k_bands > 0:
+            sh_flat = np.ascontiguousarray(sh_rest[:, :k_bands, :].transpose(0, 2, 1).reshape(n, n_sh_coeffs), dtype=np.float32)
+        del sh_rest
+        gc.collect()
 
     # 30-bit 3D Morton spatial sort so each chunk_size group has tight bounds
     bmin = means.min(axis=0)
@@ -711,26 +749,34 @@ def export_compressed_ply(
         | (_part1by2_u32(coords[:, 1]) << np.uint32(1))
         | _part1by2_u32(coords[:, 0])
     )
+    del coords
     order = np.argsort(morton, kind="stable")
+    del morton
+    gc.collect()
 
     means = means[order]
-    quats = quats[order]
     log_scales = log_scales[order]
     alpha = alpha[order]
     rgb = rgb[order]
-    if k_bands > 0:
-        sh_sel = sh_rest[order, :k_bands, :]
-        # Channel-major f_rest order [N, 3, K] -> [N, 3*K]
-        sh_flat = sh_sel.transpose(0, 2, 1).reshape(n, n_sh_coeffs)
-        sh_u8 = np.clip(np.rint((sh_flat / 8.0 + 0.5) * 255.0), 0.0, 255.0).astype(np.uint8)
-    else:
-        sh_u8 = None
 
     csize = max(1, int(chunk_size))
     num_chunks = (n + csize - 1) // csize
     chunk_table = np.zeros((num_chunks, 18), dtype="<f4")
     vert_table = np.zeros((n, 4), dtype="<u4")
+
+    quats = quats[order]
     vert_table[:, 1] = _pack_rotations_u32(quats)
+    del quats
+
+    if sh_flat is not None and n_sh_coeffs > 0:
+        sh_ord = sh_flat[order]
+        del sh_flat
+        sh_u8 = np.clip(np.rint((sh_ord / 8.0 + 0.5) * 255.0), 0.0, 255.0).astype(np.uint8)
+        del sh_ord
+    else:
+        sh_u8 = None
+    del order
+    gc.collect()
 
     n_full_chunks = n // csize
     n_full = n_full_chunks * csize
@@ -763,6 +809,7 @@ def export_compressed_ply(
         vert_table[:n_full, 0] = _pack111011(p_norm[:, 0], p_norm[:, 1], p_norm[:, 2])
         vert_table[:n_full, 2] = _pack111011(sc_norm[:, 0], sc_norm[:, 1], sc_norm[:, 2])
         vert_table[:n_full, 3] = _pack8888(c_norm[:, 0], c_norm[:, 1], c_norm[:, 2], alpha[:n_full])
+        del p_norm, sc_norm, c_norm
 
     if n_full < n:
         ci = n_full_chunks
@@ -796,6 +843,9 @@ def export_compressed_ply(
         vert_table[s0:s1, 0] = _pack111011(p_norm[:, 0], p_norm[:, 1], p_norm[:, 2])
         vert_table[s0:s1, 2] = _pack111011(sc_norm[:, 0], sc_norm[:, 1], sc_norm[:, 2])
         vert_table[s0:s1, 3] = _pack8888(c_norm[:, 0], c_norm[:, 1], c_norm[:, 2], alpha[s0:s1])
+
+    del means, log_scales, rgb, alpha
+    gc.collect()
 
     chunk_prop_names = [
         "min_x", "min_y", "min_z", "max_x", "max_y", "max_z",

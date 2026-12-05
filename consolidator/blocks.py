@@ -1,4 +1,5 @@
 """SpatialBlockConsolidator: out-of-core spatial block sharding, halo overlap consolidation, and PLY merger."""
+import gc
 import json
 import math
 import os
@@ -146,11 +147,22 @@ class SpatialBlockConsolidator:
 
         poses_cpu = {vid: field.view_pose_w2c(vid).detach().cpu() for vid in admitted_views}
         means_cpu = coarse_baked["means"] if coarse_baked is not None else field.means.detach().cpu()
+        K_part = field.view_K(images.width, images.height).detach().cpu()
         blocks = partition_scene_blocks(
             means_cpu,
             poses_cpu,
             num_blocks=n_blocks,
             halo_ratio=self.cfg.block_halo_ratio,
+            K=K_part,
+            image_size=(images.width, images.height),
+        )
+        blk_int_cnts = [
+            int(((means_cpu >= b.interior_min.view(1, 3)) & (means_cpu < b.interior_max.view(1, 3))).all(dim=-1).sum().item())
+            for b in blocks
+        ]
+        print(
+            f"[Stage 3/3 BlockPartition] {len(blocks)} blocks | int_pts={blk_int_cnts} | views={[len(b.view_ids) for b in blocks]}",
+            flush=True,
         )
 
         manifest_path = shards_dir / "manifest.json"
@@ -435,6 +447,7 @@ class SpatialBlockConsolidator:
             os.replace(mf_tmp, manifest_path)
 
             del ctx_gpu, local_field, baked_int
+            gc.collect()
             if dev.type == "cuda":
                 torch.cuda.empty_cache()
 

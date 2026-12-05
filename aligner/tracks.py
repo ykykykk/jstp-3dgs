@@ -1,6 +1,8 @@
 """Indexed multi-view 3D TrackBank, graph partitioning, multi-view DLT retriangulation & cross-world merging."""
 from dataclasses import dataclass, field
+import gc
 import math
+import sys
 from typing import Callable
 
 import torch
@@ -10,6 +12,16 @@ from torch.nn import functional as F
 from ..geometry import RelativePoseBeam
 from ..renderer import C0
 from ..spatial import apply_sim3_to_points
+
+
+def _trim_linux_heap() -> None:
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
 
 
 @dataclass
@@ -82,12 +94,16 @@ class TrackBank:
             self.kp_to_track[(int(vid), int(kp_idx))] = tid
         if vid not in tr.obs:
             n_old = len(tr.obs)
-            tr.obs[vid] = px.detach()
+            tr.obs[vid] = px.detach().to(tr.xyz.device)
             self.view_to_tracks.setdefault(vid, set()).add(tid)
             if pt_w is not None and n_old > 0:
                 tr.xyz = ((float(n_old) * tr.xyz + pt_w.to(tr.xyz.device)) / float(n_old + 1)).detach()
             if feat_u is not None and 0 < n_old < 2 and feat_u.numel() == tr.feat.numel():
-                tr.feat = F.normalize(float(n_old) * tr.feat + feat_u.to(tr.feat.device), dim=0).detach()
+                tr.feat = (
+                    F.normalize(float(n_old) * tr.feat.float() + feat_u.to(tr.feat.device, dtype=torch.float32), dim=0)
+                    .to(tr.feat.dtype)
+                    .detach()
+                )
             self._all_active_cache = None
             for v_obs in tr.obs:
                 self._view_obs_cache.pop(v_obs, None)
@@ -122,9 +138,13 @@ class TrackBank:
         nk = max(1, len(tr_k.obs))
         nd = max(1, len(tr_d.obs))
         tr_k.xyz = ((float(nk) * tr_k.xyz + float(nd) * tr_d.xyz.to(tr_k.xyz.device)) / float(nk + nd)).detach()
-        tr_k.feat = F.normalize(
-            float(nk) * tr_k.feat + float(nd) * tr_d.feat.to(tr_k.feat.device), dim=0
-        ).detach()
+        tr_k.feat = (
+            F.normalize(
+                float(nk) * tr_k.feat.float() + float(nd) * tr_d.feat.to(tr_k.feat.device, dtype=torch.float32), dim=0
+            )
+            .to(tr_k.feat.dtype)
+            .detach()
+        )
         for vid, px in tr_d.obs.items():
             if vid not in tr_k.obs:
                 tr_k.obs[vid] = px.detach().to(tr_k.xyz.device)
@@ -172,18 +192,22 @@ class TrackBank:
     def update_xyz_batch(self, tids: list[int], new_xyz: Tensor) -> None:
         if not tids:
             return
+        first_tr = next((self.tracks[t] for t in tids if self.tracks[t] is not None), None)
+        if first_tr is None:
+            return
+        new_xyz_dst = new_xyz.detach().to(first_tr.xyz.device)
         self._all_active_cache = None
         if len(tids) > 64:
             self._view_obs_cache.clear()
             for i, tid in enumerate(tids):
                 tr = self.tracks[tid]
                 if tr is not None:
-                    tr.xyz = new_xyz[i].detach()
+                    tr.xyz = new_xyz_dst[i]
         else:
             for i, tid in enumerate(tids):
                 tr = self.tracks[tid]
                 if tr is not None:
-                    tr.xyz = new_xyz[i].detach()
+                    tr.xyz = new_xyz_dst[i]
                     for v_obs in tr.obs:
                         self._view_obs_cache.pop(v_obs, None)
 
@@ -467,10 +491,12 @@ def retriangulate_tracks(
     min_surviving_tracks: int = 6,
 ) -> int:
     """Vectorized float64 multi-view DLT retriangulation + observation/parallax pruning."""
-    tids_all, _, _ = track_bank.all_active(device=device)
-    if not tids_all:
+    if len(track_bank) == 0:
         return 0
-    dev = device or track_bank.tracks[tids_all[0]].xyz.device
+    first_tr = next((tr for tr in track_bank.tracks if tr is not None), None)
+    if first_tr is None:
+        return 0
+    dev = device or first_tr.xyz.device
 
     valid_vids = sorted(poses_w2c.keys())
     if len(valid_vids) < 2:
@@ -489,70 +515,92 @@ def retriangulate_tracks(
         return 0
     t_cnt = len(cand_tids)
     obs_px = obs_px_f32.to(dev, dtype=torch.float64)  # [M, 2]
-
-    xn = (obs_px[:, 0] - cx_v[obs_v]) / fx_v[obs_v]
-    yn = (obs_px[:, 1] - cy_v[obs_v]) / fy_v[obs_v]
-    P_obs = P_all[obs_v]  # [M, 3, 4]
-    r0 = xn.unsqueeze(-1) * P_obs[:, 2, :] - P_obs[:, 0, :]
-    r1 = yn.unsqueeze(-1) * P_obs[:, 2, :] - P_obs[:, 1, :]
-    # Normalize rows for conditioning before squaring
-    r0 = r0 / r0.norm(dim=-1, keepdim=True).clamp_min(1e-8)
-    r1 = r1 / r1.norm(dim=-1, keepdim=True).clamp_min(1e-8)
-    M_obs = torch.bmm(r0.unsqueeze(-1), r0.unsqueeze(1)) + torch.bmm(r1.unsqueeze(-1), r1.unsqueeze(1))
+    m_tot = int(obs_px.size(0))
+    chunk_m = 262_144
 
     ATA = torch.zeros((t_cnt, 4, 4), device=dev, dtype=torch.float64)
-    ATA.index_add_(0, obs_t, M_obs)
+    for m0 in range(0, m_tot, chunk_m):
+        m1 = min(m_tot, m0 + chunk_m)
+        ov_c = obs_v[m0:m1]
+        ot_c = obs_t[m0:m1]
+        px_c = obs_px[m0:m1]
+        xn = (px_c[:, 0] - cx_v[ov_c]) / fx_v[ov_c]
+        yn = (px_c[:, 1] - cy_v[ov_c]) / fy_v[ov_c]
+        P_c = P_all[ov_c]  # [Mc, 3, 4]
+        r0 = xn.unsqueeze(-1) * P_c[:, 2, :] - P_c[:, 0, :]
+        r1 = yn.unsqueeze(-1) * P_c[:, 2, :] - P_c[:, 1, :]
+        # Normalize rows for conditioning before squaring
+        r0 = r0 / r0.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        r1 = r1 / r1.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        M_c = torch.bmm(r0.unsqueeze(-1), r0.unsqueeze(1)) + torch.bmm(r1.unsqueeze(-1), r1.unsqueeze(1))
+        ATA.index_add_(0, ot_c, M_c)
+        del ov_c, ot_c, px_c, xn, yn, P_c, r0, r1, M_c
+
     # Chunk CUDA batched eigh to prevent PyTorch/cuSOLVER syevjBatched ~550KB/matrix workspace OOM
-    if dev.type == "cuda" and t_cnt > 512:
+    if dev.type == "cuda" and t_cnt > 2048:
         xh_parts: list[Tensor] = []
-        for s0 in range(0, t_cnt, 512):
-            _, ev_c = torch.linalg.eigh(ATA[s0 : s0 + 512])
+        for s0 in range(0, t_cnt, 2048):
+            _, ev_c = torch.linalg.eigh(ATA[s0 : s0 + 2048])
             xh_parts.append(ev_c[:, :, 0])
         Xh = torch.cat(xh_parts, dim=0)
     else:
         _, eigvecs = torch.linalg.eigh(ATA)
         Xh = eigvecs[:, :, 0]  # [T, 4]
+    del ATA
     w_sign = torch.where(Xh[:, 3:4] < 0, -1.0, 1.0)
     Xh = Xh * w_sign
     w_safe = Xh[:, 3:4].clamp_min(1e-9)
     X_new = Xh[:, :3] / w_safe  # [T, 3]
 
-    # Check reprojection + depth + parallax across all observations
-    X_obs = X_new[obs_t]
-    p_cam = torch.bmm(P_obs[:, :3, :3], X_obs.unsqueeze(-1)).squeeze(-1) + P_obs[:, :3, 3]
-    z_obs = p_cam[:, 2]
-    uv_px = torch.stack(
-        (
-            fx_v[obs_v] * (p_cam[:, 0] / z_obs.clamp_min(1e-6)) + cx_v[obs_v],
-            fy_v[obs_v] * (p_cam[:, 1] / z_obs.clamp_min(1e-6)) + cy_v[obs_v],
-        ),
-        dim=-1,
-    )
-    reproj_err = (uv_px - obs_px).norm(dim=-1)
-    obs_finite = torch.isfinite(p_cam).all(dim=-1)
-    obs_ok = obs_finite & (z_obs > 0.05) & (reproj_err <= max_reproj_px)
-
-    # Compute ray vectors to verify multi-view parallax
-    C_obs = C_all[obs_v]
-    rays = F.normalize(X_obs - C_obs, dim=-1)
-    rays_good = torch.where(obs_ok.unsqueeze(-1), rays, torch.zeros_like(rays))
+    # Check reprojection + depth + parallax across all observations in bounded chunks
+    obs_ok = torch.empty(m_tot, device=dev, dtype=torch.bool)
     sum_rays = torch.zeros((t_cnt, 3), device=dev, dtype=torch.float64)
-    sum_rays.index_add_(0, obs_t, rays_good)
-    mean_ray = F.normalize(sum_rays, dim=-1)
-    cos_to_mean = (rays * mean_ray[obs_t]).sum(dim=-1).clamp(-1.0, 1.0)
-    cos_to_mean_ok = torch.where(obs_ok, cos_to_mean, torch.ones_like(cos_to_mean))
-
     ok_cnt = torch.zeros(t_cnt, device=dev, dtype=torch.long)
-    ok_cnt.index_add_(0, obs_t, obs_ok.long())
+    for m0 in range(0, m_tot, chunk_m):
+        m1 = min(m_tot, m0 + chunk_m)
+        ov_c = obs_v[m0:m1]
+        ot_c = obs_t[m0:m1]
+        px_c = obs_px[m0:m1]
+        X_c = X_new[ot_c]
+        P_c = P_all[ov_c]
+        p_cam = torch.bmm(P_c[:, :3, :3], X_c.unsqueeze(-1)).squeeze(-1) + P_c[:, :3, 3]
+        z_obs = p_cam[:, 2]
+        uv_px = torch.stack(
+            (
+                fx_v[ov_c] * (p_cam[:, 0] / z_obs.clamp_min(1e-6)) + cx_v[ov_c],
+                fy_v[ov_c] * (p_cam[:, 1] / z_obs.clamp_min(1e-6)) + cy_v[ov_c],
+            ),
+            dim=-1,
+        )
+        reproj_err = (uv_px - px_c).norm(dim=-1)
+        obs_finite = torch.isfinite(p_cam).all(dim=-1)
+        obs_ok_c = obs_finite & (z_obs > 0.05) & (reproj_err <= max_reproj_px)
+        obs_ok[m0:m1] = obs_ok_c
+
+        rays_c = F.normalize(X_c - C_all[ov_c], dim=-1)
+        rays_good = torch.where(obs_ok_c.unsqueeze(-1), rays_c, torch.zeros_like(rays_c))
+        sum_rays.index_add_(0, ot_c, rays_good)
+        ok_cnt.index_add_(0, ot_c, obs_ok_c.long())
+        del ov_c, ot_c, px_c, X_c, P_c, p_cam, z_obs, uv_px, reproj_err, obs_finite, obs_ok_c, rays_c, rays_good
+
+    mean_ray = F.normalize(sum_rays, dim=-1)
     min_cos = torch.ones(t_cnt, device=dev, dtype=torch.float64)
-    if hasattr(min_cos, "scatter_reduce_"):
-        min_cos.scatter_reduce_(0, obs_t, cos_to_mean_ok, reduce="amin", include_self=True)
-    else:
-        for k_i in range(obs_t.numel()):
-            tl = int(obs_t[k_i].item())
-            cv = float(cos_to_mean_ok[k_i].item())
-            if cv < float(min_cos[tl].item()):
-                min_cos[tl] = cv
+    for m0 in range(0, m_tot, chunk_m):
+        m1 = min(m_tot, m0 + chunk_m)
+        ov_c = obs_v[m0:m1]
+        ot_c = obs_t[m0:m1]
+        rays_c = F.normalize(X_new[ot_c] - C_all[ov_c], dim=-1)
+        cos_to_mean = (rays_c * mean_ray[ot_c]).sum(dim=-1).clamp(-1.0, 1.0)
+        cos_to_mean_ok = torch.where(obs_ok[m0:m1], cos_to_mean, torch.ones_like(cos_to_mean))
+        if hasattr(min_cos, "scatter_reduce_"):
+            min_cos.scatter_reduce_(0, ot_c, cos_to_mean_ok, reduce="amin", include_self=True)
+        else:
+            for k_i in range(ot_c.numel()):
+                tl = int(ot_c[k_i].item())
+                cv = float(cos_to_mean_ok[k_i].item())
+                if cv < float(min_cos[tl].item()):
+                    min_cos[tl] = cv
+        del ov_c, ot_c, rays_c, cos_to_mean, cos_to_mean_ok
 
     cos_par_thresh = math.cos(math.radians(max(0.05, 0.5 * min_parallax_deg)))
     rad_ok = torch.isfinite(X_new).all(dim=-1) & (X_new.norm(dim=-1) <= max_rad) & (Xh[:, 3] > 1e-8)
@@ -566,7 +614,7 @@ def retriangulate_tracks(
 
     drop_tids: set[int] = set()
     update_tids: list[int] = []
-    update_xyz: list[Tensor] = []
+    update_locs: list[int] = []
 
     bad_m_idx = (~obs_ok).nonzero(as_tuple=False).squeeze(-1)
     bad_obs_by_t: dict[int, list[int]] = {}
@@ -585,10 +633,12 @@ def retriangulate_tracks(
             track_bank.remove_observation(tid, vid)
         if track_bank.tracks[tid] is not None and len(track_bank.tracks[tid].obs) >= 2:
             update_tids.append(tid)
-            update_xyz.append(X_new_f32[t_loc])
+            update_locs.append(t_loc)
 
     if update_tids:
-        track_bank.update_xyz_batch(update_tids, torch.stack(update_xyz, dim=0))
+        track_bank.update_xyz_batch(
+            update_tids, X_new_f32[torch.tensor(update_locs, device=dev, dtype=torch.long)]
+        )
     if drop_tids and (len(track_bank) - len(drop_tids)) >= min_surviving_tracks:
         track_bank.remove_batch(drop_tids)
     return len(drop_tids)
@@ -596,7 +646,7 @@ def retriangulate_tracks(
 
 @torch.no_grad()
 def merge_cross_world_tracks(
-    world_tracks_list: list[TrackBank],
+    world_tracks_list: list[TrackBank] | None,
     sim3_transforms: list[tuple[float, Tensor, Tensor]],
     connected_worlds: list[int],
     global_poses: dict[int, Tensor],
@@ -606,38 +656,87 @@ def merge_cross_world_tracks(
     max_rad: float = 15.0,
     retri_reproj_px: float | None = None,
     device: torch.device | None = None,
+    world_track_loader: Callable[[int], TrackBank] | None = None,
+    consume_inputs: bool = False,
+    track_storage_device: torch.device | None = None,
+    feat_dtype: torch.dtype | None = None,
 ) -> TrackBank:
-    """Merge local world TrackBanks into global coordinates by unifying shared view/keypoint observations."""
+    """Merge local world TrackBanks into global coordinates (streaming/out-of-core when loader is given)."""
     dev = device or (next(iter(global_poses.values())).device if global_poses else torch.device("cpu"))
+    store_dev = track_storage_device or dev
+    consume = bool(consume_inputs or (world_track_loader is not None))
     merged = TrackBank()
     if not connected_worlds:
         return merged
+    if world_track_loader is None and world_tracks_list is None:
+        return merged
 
     admitted_set = set(global_poses.keys())
-    all_raw_tracks: list[_Track] = []
+    all_raw_tracks: list[_Track | None] = []
     track_world: list[int] = []
-    for wi in connected_worlds:
-        tb_w = world_tracks_list[wi]
+    for idx_w, wi in enumerate(connected_worlds):
+        tb_w = world_track_loader(wi) if world_track_loader is not None else world_tracks_list[wi]
         sw, Rw, tw = sim3_transforms[wi]
         active_trs = [tr for tr in tb_w.tracks if tr is not None]
-        if not active_trs:
-            continue
-        xyz_g = apply_sim3_to_points(
-            torch.stack([tr.xyz for tr in active_trs], dim=0).to(dev), sw, Rw, tw
-        )
-        for idx_tr, tr in enumerate(active_trs):
-            obs_filt = {v: px.to(dev).detach() for v, px in tr.obs.items() if v in admitted_set}
-            kp_filt = {v: kp for v, kp in tr.obs_kp.items() if v in obs_filt}
-            if len(obs_filt) >= 2:
-                all_raw_tracks.append(
-                    _Track(
-                        xyz=xyz_g[idx_tr].detach(),
-                        feat=tr.feat.to(dev).detach(),
-                        obs=obs_filt,
-                        obs_kp=kp_filt,
-                    )
+        if active_trs:
+            xyz_g = (
+                apply_sim3_to_points(
+                    torch.stack([tr.xyz for tr in active_trs], dim=0).to(dev, dtype=torch.float32), sw, Rw, tw
                 )
-                track_world.append(wi)
+                .to(store_dev)
+                .detach()
+            )
+            f0_shape = active_trs[0].feat.shape
+            same_f_shape = all(tr.feat.shape == f0_shape for tr in active_trs)
+            if same_f_shape:
+                f_dt = feat_dtype or active_trs[0].feat.dtype
+                feats_g = torch.stack([tr.feat for tr in active_trs], dim=0).to(device=store_dev, dtype=f_dt).detach()
+            else:
+                feats_g = None
+            for idx_tr, tr in enumerate(active_trs):
+                feat_i = (
+                    feats_g[idx_tr]
+                    if feats_g is not None
+                    else tr.feat.to(device=store_dev, dtype=(feat_dtype or tr.feat.dtype)).detach()
+                )
+                if consume:
+                    if len(tr.obs) != sum(1 for v in tr.obs if v in admitted_set):
+                        for v_drop in [v for v in tr.obs if v not in admitted_set]:
+                            tr.obs.pop(v_drop, None)
+                    for v_kp_drop in [v for v in tr.obs_kp if v not in tr.obs]:
+                        tr.obs_kp.pop(v_kp_drop, None)
+                    if len(tr.obs) >= 2:
+                        for v_obs, px in tr.obs.items():
+                            if px.device != store_dev:
+                                tr.obs[v_obs] = px.to(store_dev).detach()
+                        tr.xyz = xyz_g[idx_tr]
+                        tr.feat = feat_i
+                        all_raw_tracks.append(tr)
+                        track_world.append(wi)
+                else:
+                    obs_filt = {v: px.to(store_dev).detach() for v, px in tr.obs.items() if v in admitted_set}
+                    kp_filt = {v: kp for v, kp in tr.obs_kp.items() if v in obs_filt}
+                    if len(obs_filt) >= 2:
+                        all_raw_tracks.append(
+                            _Track(
+                                xyz=xyz_g[idx_tr],
+                                feat=feat_i,
+                                obs=obs_filt,
+                                obs_kp=kp_filt,
+                            )
+                        )
+                        track_world.append(wi)
+            del xyz_g, feats_g
+        if world_track_loader is not None:
+            tb_w.tracks.clear()
+            tb_w.view_to_tracks.clear()
+            tb_w.kp_to_track.clear()
+            tb_w._view_obs_cache.clear()
+            tb_w._all_active_cache = None
+            del tb_w, active_trs
+            if (idx_w + 1) % 4 == 0:
+                gc.collect()
+                _trim_linux_heap()
 
     n_tot = len(all_raw_tracks)
     if n_tot == 0:
@@ -663,6 +762,8 @@ def merge_cross_world_tracks(
     kp_owner: dict[tuple[int, int], int] = {}
     view_entries: dict[int, list[int]] = {}
     for tid_r, tr in enumerate(all_raw_tracks):
+        if tr is None:
+            continue
         for vid in tr.obs:
             view_entries.setdefault(vid, []).append(tid_r)
             kp = tr.obs_kp.get(vid, -1)
@@ -690,9 +791,9 @@ def merge_cross_world_tracks(
         )
         if bool(has_kp.all().item()):
             continue
-        pxs = torch.stack([all_raw_tracks[t].obs[vid] for t in t_list], dim=0)
-        xyzs = torch.stack([all_raw_tracks[t].xyz for t in t_list], dim=0)
-        feats = F.normalize(torch.stack([all_raw_tracks[t].feat for t in t_list], dim=0), dim=-1)
+        pxs = torch.stack([all_raw_tracks[t].obs[vid] for t in t_list], dim=0).to(dev, dtype=torch.float32)
+        xyzs = torch.stack([all_raw_tracks[t].xyz for t in t_list], dim=0).to(dev, dtype=torch.float32)
+        feats = F.normalize(torch.stack([all_raw_tracks[t].feat for t in t_list], dim=0).to(dev, dtype=torch.float32), dim=-1)
         scale_v = float((xyzs - xyzs.mean(dim=0)).norm(dim=-1).median().clamp_min(0.5).item())
         xyz_thr = 0.5 * scale_v
         chunk = 512
@@ -710,47 +811,73 @@ def merge_cross_world_tracks(
                 if lj > gi:
                     _union(t_list[gi], t_list[lj])
 
+    kp_owner.clear()
+    view_entries.clear()
+    track_world.clear()
+
     groups: dict[int, list[int]] = {}
     for tid_r in range(n_tot):
         groups.setdefault(_find(tid_r), []).append(tid_r)
 
     for grp in groups.values():
         if len(grp) == 1:
-            tr0 = all_raw_tracks[grp[0]]
-            merged.add_track(
-                _Track(
-                    xyz=tr0.xyz.detach(),
-                    feat=tr0.feat.detach(),
-                    obs=dict(tr0.obs),
-                    obs_kp=dict(tr0.obs_kp),
+            ti0 = grp[0]
+            tr0 = all_raw_tracks[ti0]
+            if tr0 is None:
+                continue
+            if consume:
+                all_raw_tracks[ti0] = None
+                merged.add_track(tr0)
+            else:
+                merged.add_track(
+                    _Track(
+                        xyz=tr0.xyz.detach(),
+                        feat=tr0.feat.detach(),
+                        obs=dict(tr0.obs),
+                        obs_kp=dict(tr0.obs_kp),
+                    )
                 )
-            )
         else:
-            xyz_acc = torch.zeros(3, device=dev, dtype=torch.float32)
-            feat_acc = torch.zeros_like(all_raw_tracks[grp[0]].feat)
+            tr_first = all_raw_tracks[grp[0]]
+            if tr_first is None:
+                continue
+            out_f_dtype = feat_dtype or tr_first.feat.dtype
+            xyz_acc = torch.zeros(3, device=store_dev, dtype=torch.float32)
+            feat_acc = torch.zeros(tr_first.feat.shape, device=store_dev, dtype=torch.float32)
             w_tot = 0.0
-            obs_m: dict[int, Tensor] = {}
-            kp_m: dict[int, int] = {}
-            for ti in grp:
+            obs_m: dict[int, Tensor] = tr_first.obs if consume else {}
+            kp_m: dict[int, int] = tr_first.obs_kp if consume else {}
+            for pos_g, ti in enumerate(grp):
                 tr = all_raw_tracks[ti]
+                if tr is None:
+                    continue
                 w_i = float(len(tr.obs))
-                xyz_acc = xyz_acc + w_i * tr.xyz
-                feat_acc = feat_acc + w_i * tr.feat
+                xyz_acc = xyz_acc + w_i * tr.xyz.to(store_dev, dtype=torch.float32)
+                feat_acc = feat_acc + w_i * tr.feat.to(store_dev, dtype=torch.float32)
                 w_tot += w_i
-                for vid, px in tr.obs.items():
-                    if vid not in obs_m:
-                        obs_m[vid] = px
-                        if vid in tr.obs_kp:
-                            kp_m[vid] = tr.obs_kp[vid]
+                if not (consume and pos_g == 0):
+                    for vid, px in tr.obs.items():
+                        if vid not in obs_m:
+                            obs_m[vid] = px
+                            if vid in tr.obs_kp:
+                                kp_m[vid] = tr.obs_kp[vid]
+                if consume:
+                    all_raw_tracks[ti] = None
             if len(obs_m) >= 2:
                 merged.add_track(
                     _Track(
                         xyz=(xyz_acc / max(1.0, w_tot)).detach(),
-                        feat=F.normalize(feat_acc, dim=0).detach(),
+                        feat=F.normalize(feat_acc, dim=0).to(out_f_dtype).detach(),
                         obs=obs_m,
                         obs_kp=kp_m,
                     )
                 )
+
+    all_raw_tracks.clear()
+    groups.clear()
+    parent.clear()
+    gc.collect()
+    _trim_linux_heap()
 
     retriangulate_tracks(
         merged,

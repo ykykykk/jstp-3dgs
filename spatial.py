@@ -423,8 +423,11 @@ def partition_scene_blocks(
     num_blocks: int,
     halo_ratio: float = 0.20,
     min_views_per_block: int = 4,
+    K: Tensor | None = None,
+    image_size: tuple[int, int] | None = None,
+    min_vis_frac: float = 0.02,
 ) -> list[SpatialBlock]:
-    """Partition 3D space into disjoint interior cells with overlapping halos and assigned camera views."""
+    """Partition 3D space via recursive local-median KD-tree and assign frustum-visible camera views."""
     all_vids = sorted(poses_w2c.keys())
     if num_blocks <= 1 or pts3d.size(0) < 16:
         inf_min = torch.full((3,), -1e9, dtype=torch.float32)
@@ -446,101 +449,237 @@ def partition_scene_blocks(
         pts_q = pts[::stride][:65_536]
     else:
         pts_q = pts
-    q_low = torch.quantile(pts_q, 0.02, dim=0)
-    q_high = torch.quantile(pts_q, 0.98, dim=0)
-    spans = (q_high - q_low).clamp_min(0.25)
-    grid = _factor_grid(num_blocks, [float(spans[i].item()) for i in range(3)])
 
-    cuts_per_axis: list[list[tuple[float, float, float, float]]] = []
-    for ax in range(3):
-        g = grid[ax]
-        lo_f = float(q_low[ax].item())
-        hi_f = float(q_high[ax].item())
-        if g <= 1:
-            cuts_per_axis.append([(-1e9, 1e9, -1e9, 1e9)])
-            continue
+    q_low_glob = torch.quantile(pts_q, 0.02, dim=0)
+    q_high_glob = torch.quantile(pts_q, 0.98, dim=0)
+    spans_glob = (q_high_glob - q_low_glob).clamp_min(0.25)
+    scene_rad = float(spans_glob.norm().item())
 
-        q_probs = torch.linspace(0.0, 1.0, g + 1)
-        q_edges = torch.quantile(pts_q[:, ax], q_probs).tolist()
-        lin_edges = torch.linspace(lo_f, hi_f, g + 1).tolist()
+    leaves: list[tuple[list[float], list[float], list[float], list[float], Tensor]] = []
 
-        # Use quantile interior cuts for density balance in unbounded scenes, falling back
-        # to uniform linear cuts if cuts collapse or fail strict ordering.
-        bounded_edges = [lo_f] + q_edges[1:-1] + [hi_f]
-        use_quantile = all((bounded_edges[k + 1] - bounded_edges[k]) >= 1e-4 for k in range(g))
-        edges = bounded_edges if use_quantile else lin_edges
+    def _choose_cut(col: Tensor, frac: float, lo_b: float, hi_b: float) -> float | None:
+        n_c = int(col.numel())
+        if n_c < 2:
+            return None
+        c_min = float(col.min().item())
+        c_max = float(col.max().item())
+        if (c_max - c_min) <= 1e-6:
+            return None
+        q_val = float(torch.quantile(col, frac).item())
+        mid_val = float(col.mean().item())
+        box_mid = 0.5 * (c_min + c_max)
+        # Try exact quantile first; fall back to mean/box_mid if quantile pins all points to one side
+        for cand in (q_val, mid_val, box_mid):
+            if (lo_b + 1e-6) < cand < (hi_b - 1e-6):
+                n_l = int((col < cand).sum().item())
+                n_r = n_c - n_l
+                if n_l > 0 and n_r > 0:
+                    return cand
+        # If ties stacked on c_min or c_max, split cleanly right above c_min / below c_max
+        above_min = col[col > (c_min + 1e-7)]
+        if above_min.numel() > 0:
+            cand = 0.5 * (c_min + float(above_min.min().item()))
+            if (lo_b + 1e-6) < cand < (hi_b - 1e-6) and 0 < int((col < cand).sum().item()) < n_c:
+                return cand
+        return None
 
-        cell_spans = [max(0.25, float(edges[i + 1]) - float(edges[i])) for i in range(g)]
-        axis_cells: list[tuple[float, float, float, float]] = []
-        for idx in range(g):
-            int_lo = -1e9 if idx == 0 else float(edges[idx])
-            int_hi = 1e9 if idx == g - 1 else float(edges[idx + 1])
-            left_pad = 0.0 if idx == 0 else float(halo_ratio) * min(cell_spans[idx], cell_spans[idx - 1])
-            right_pad = 0.0 if idx == g - 1 else float(halo_ratio) * min(cell_spans[idx], cell_spans[idx + 1])
-            hal_lo = -1e9 if idx == 0 else (int_lo - left_pad)
-            hal_hi = 1e9 if idx == g - 1 else (int_hi + right_pad)
-            axis_cells.append((int_lo, int_hi, hal_lo, hal_hi))
-        cuts_per_axis.append(axis_cells)
+    def _split_node(
+        k: int,
+        pts_node: Tensor,
+        int_min: list[float],
+        int_max: list[float],
+        hal_min: list[float],
+        hal_max: list[float],
+        axis_splits: list[int],
+    ) -> None:
+        if k <= 1:
+            leaves.append((int_min, int_max, hal_min, hal_max, pts_node))
+            return
 
-    cam_centers = (
-        torch.stack(
-            [-(poses_w2c[v][:3, :3].t() @ poses_w2c[v][:3, 3]).detach().cpu().float() for v in all_vids],
-            dim=0,
+        k_left = k // 2
+        k_right = k - k_left
+        frac = float(k_left) / float(k)
+
+        if pts_node.size(0) >= 4:
+            q05 = torch.quantile(pts_node, 0.05, dim=0)
+            q95 = torch.quantile(pts_node, 0.95, dim=0)
+            local_spans = (q95 - q05).clamp_min(0.0).tolist()
+        elif pts_node.size(0) >= 2:
+            q05 = pts_node.min(dim=0).values
+            q95 = pts_node.max(dim=0).values
+            local_spans = (q95 - q05).clamp_min(0.0).tolist()
+        else:
+            q05 = q_low_glob
+            q95 = q_high_glob
+            local_spans = [
+                max(
+                    0.0,
+                    (float(q_high_glob[ax].item()) if int_max[ax] > 1e8 else int_max[ax])
+                    - (float(q_low_glob[ax].item()) if int_min[ax] < -1e8 else int_min[ax]),
+                )
+                for ax in range(3)
+            ]
+
+        # Prioritize balanced 3D subdivision while adapting to tilted/elongated geometry
+        ax_order = sorted(
+            range(3),
+            key=lambda ax: float(local_spans[ax]) / (1.0 + 0.50 * float(axis_splits[ax])),
+            reverse=True,
         )
-        if all_vids
-        else torch.zeros((0, 3), dtype=torch.float32)
+
+        chosen_ax: int | None = None
+        chosen_cut: float | None = None
+        for ax in ax_order:
+            cut = _choose_cut(pts_node[:, ax], frac, int_min[ax], int_max[ax])
+            if cut is not None:
+                chosen_ax = ax
+                chosen_cut = cut
+                break
+
+        if chosen_ax is None or chosen_cut is None:
+            # Geometric fallback when subtree has <2 distinct points: split widest bounded span
+            best_span = -1.0
+            for ax in range(3):
+                lo_f = float(q_low_glob[ax].item()) if int_min[ax] < -1e8 else int_min[ax]
+                hi_f = float(q_high_glob[ax].item()) if int_max[ax] > 1e8 else int_max[ax]
+                sp = (hi_f - lo_f) / (1.0 + 0.50 * float(axis_splits[ax]))
+                if (hi_f - lo_f) > 2e-5 and sp > best_span:
+                    best_span = sp
+                    chosen_ax = ax
+                    chosen_cut = 0.5 * (lo_f + hi_f)
+            if chosen_ax is None or chosen_cut is None:
+                chosen_ax = 0
+                lo_f = -1.0 if int_min[0] < -1e8 else int_min[0]
+                hi_f = 1.0 if int_max[0] > 1e8 else int_max[0]
+                chosen_cut = 0.5 * (lo_f + hi_f)
+
+        ref_lo = float(q05[chosen_ax].item()) if int_min[chosen_ax] < -1e8 else int_min[chosen_ax]
+        ref_hi = float(q95[chosen_ax].item()) if int_max[chosen_ax] > 1e8 else int_max[chosen_ax]
+        span_left = max(0.05, chosen_cut - ref_lo)
+        span_right = max(0.05, ref_hi - chosen_cut)
+        pad = float(halo_ratio) * min(span_left, span_right)
+
+        imin_l, imax_l = list(int_min), list(int_max)
+        hmin_l, hmax_l = list(hal_min), list(hal_max)
+        imax_l[chosen_ax] = chosen_cut
+        hmax_l[chosen_ax] = min(hal_max[chosen_ax], chosen_cut + pad)
+
+        imin_r, imax_r = list(int_min), list(int_max)
+        hmin_r, hmax_r = list(hal_min), list(hal_max)
+        imin_r[chosen_ax] = chosen_cut
+        hmin_r[chosen_ax] = max(hal_min[chosen_ax], chosen_cut - pad)
+
+        mask_left = pts_node[:, chosen_ax] < chosen_cut if pts_node.numel() > 0 else torch.zeros(0, dtype=torch.bool)
+        pts_left = pts_node[mask_left]
+        pts_right = pts_node[~mask_left]
+        sp_l = list(axis_splits)
+        sp_l[chosen_ax] += 1
+        sp_r = list(axis_splits)
+        sp_r[chosen_ax] += 1
+
+        _split_node(k_left, pts_left, imin_l, imax_l, hmin_l, hmax_l, sp_l)
+        _split_node(k_right, pts_right, imin_r, imax_r, hmin_r, hmax_r, sp_r)
+
+    _split_node(
+        int(num_blocks),
+        pts_q,
+        [-1e9, -1e9, -1e9],
+        [1e9, 1e9, 1e9],
+        [-1e9, -1e9, -1e9],
+        [1e9, 1e9, 1e9],
+        [0, 0, 0],
     )
-    cam_fwds = (
-        torch.stack(
-            [poses_w2c[v][2, :3].detach().cpu().float() for v in all_vids],
-            dim=0,
-        )
-        if all_vids
-        else torch.zeros((0, 3), dtype=torch.float32)
-    )
+
+    if all_vids:
+        R_all = torch.stack([poses_w2c[v][:3, :3].detach().cpu().float() for v in all_vids], dim=0)
+        t_all = torch.stack([poses_w2c[v][:3, 3].detach().cpu().float() for v in all_vids], dim=0)
+        cam_centers = -torch.einsum("vij,vi->vj", R_all, t_all)
+        cam_fwds = R_all[:, 2, :]
+    else:
+        R_all = torch.zeros((0, 3, 3), dtype=torch.float32)
+        t_all = torch.zeros((0, 3), dtype=torch.float32)
+        cam_centers = torch.zeros((0, 3), dtype=torch.float32)
+        cam_fwds = torch.zeros((0, 3), dtype=torch.float32)
+
+    use_frustum = (K is not None) and (image_size is not None) and (len(all_vids) > 0)
+    if use_frustum and K is not None and image_size is not None:
+        K_cpu = K.detach().cpu().float()
+        fx = float(K_cpu[0, 0].item())
+        fy = float(K_cpu[1, 1].item())
+        cx = float(K_cpu[0, 2].item())
+        cy = float(K_cpu[1, 2].item())
+        img_w, img_h = float(image_size[0]), float(image_size[1])
+    else:
+        fx = fy = cx = cy = img_w = img_h = 0.0
 
     blocks: list[SpatialBlock] = []
-    bid = 0
-    scene_rad = float(spans.norm().item())
-    for ix, cx_bounds in enumerate(cuts_per_axis[0]):
-        for iy, cy_bounds in enumerate(cuts_per_axis[1]):
-            for iz, cz_bounds in enumerate(cuts_per_axis[2]):
-                int_min = torch.tensor([cx_bounds[0], cy_bounds[0], cz_bounds[0]], dtype=torch.float32)
-                int_max = torch.tensor([cx_bounds[1], cy_bounds[1], cz_bounds[1]], dtype=torch.float32)
-                hal_min = torch.tensor([cx_bounds[2], cy_bounds[2], cz_bounds[2]], dtype=torch.float32)
-                hal_max = torch.tensor([cx_bounds[3], cy_bounds[3], cz_bounds[3]], dtype=torch.float32)
+    for bid, (imin_l, imax_l, hmin_l, hmax_l, pts_leaf) in enumerate(leaves):
+        int_min = torch.tensor(imin_l, dtype=torch.float32)
+        int_max = torch.tensor(imax_l, dtype=torch.float32)
+        hal_min = torch.tensor(hmin_l, dtype=torch.float32)
+        hal_max = torch.tensor(hmax_l, dtype=torch.float32)
 
-                # Finite reference box for camera proximity & look-direction matching
-                ref_min = torch.where(hal_min < -1e8, q_low, hal_min)
-                ref_max = torch.where(hal_max > 1e8, q_high, hal_max)
-                box_center = 0.5 * (ref_min + ref_max)
-                box_span = float((ref_max - ref_min).norm().clamp_min(0.5).item())
+        ref_min = torch.where(hal_min < -1e8, q_low_glob, hal_min)
+        ref_max = torch.where(hal_max > 1e8, q_high_glob, hal_max)
+        box_center = 0.5 * (ref_min + ref_max)
+        box_span = float((ref_max - ref_min).norm().clamp_min(0.5).item())
 
-                if len(all_vids) == 0:
-                    assigned_vids: list[int] = []
-                else:
-                    clamped = torch.max(torch.min(cam_centers, ref_max.unsqueeze(0)), ref_min.unsqueeze(0))
-                    dist_box = (cam_centers - clamped).norm(dim=-1)
-                    to_box = box_center.unsqueeze(0) - cam_centers
-                    to_box_n = to_box / to_box.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-                    in_front = (to_box_n * cam_fwds).sum(dim=-1) > 0.15
-                    near = (dist_box <= max(2.2 * box_span, 0.9 * scene_rad)) & (in_front | (dist_box <= box_span))
-                    picked = near.nonzero(as_tuple=False).squeeze(-1).tolist()
-                    k_min = min(len(all_vids), max(1, min_views_per_block))
+        if len(all_vids) == 0:
+            assigned_vids: list[int] = []
+        else:
+            clamped = torch.max(torch.min(cam_centers, ref_max.unsqueeze(0)), ref_min.unsqueeze(0))
+            dist_box = (cam_centers - clamped).norm(dim=-1)
+            k_min = min(len(all_vids), max(1, min_views_per_block))
+
+            if use_frustum:
+                probe_pts = pts_leaf
+                if probe_pts.size(0) == 0:
+                    m_h = ((pts_q >= hal_min.view(1, 3)) & (pts_q <= hal_max.view(1, 3))).all(dim=-1)
+                    probe_pts = pts_q[m_h]
+                if probe_pts.size(0) > 2048:
+                    st_p = max(1, probe_pts.size(0) // 2048)
+                    probe_pts = probe_pts[::st_p][:2048]
+
+                if probe_pts.size(0) > 0:
+                    pc = torch.einsum("vij,pj->vpi", R_all, probe_pts) + t_all.unsqueeze(1)
+                    z = pc[..., 2]
+                    u = fx * (pc[..., 0] / z.clamp_min(1e-5)) + cx
+                    v = fy * (pc[..., 1] / z.clamp_min(1e-5)) + cy
+                    vis = (z > 0.05) & (u >= 0.0) & (u < img_w) & (v >= 0.0) & (v < img_h)
+                    vis_frac = vis.float().mean(dim=1)
+                    picked = (vis_frac >= float(min_vis_frac)).nonzero(as_tuple=False).squeeze(-1).tolist()
                     if len(picked) < k_min:
-                        picked = torch.topk(dist_box, k=k_min, largest=False).indices.tolist()
+                        vis_vals = vis_frac.tolist()
+                        dist_vals = dist_box.tolist()
+                        ranked = sorted(
+                            range(len(all_vids)),
+                            key=lambda vi: (vis_vals[vi] > 0.0, vis_vals[vi], -dist_vals[vi]),
+                            reverse=True,
+                        )
+                        picked = ranked[:k_min]
                     assigned_vids = sorted({all_vids[pi] for pi in picked})
+                else:
+                    picked = torch.topk(dist_box, k=k_min, largest=False).indices.tolist()
+                    assigned_vids = sorted({all_vids[pi] for pi in picked})
+            else:
+                to_box = box_center.unsqueeze(0) - cam_centers
+                to_box_n = to_box / to_box.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+                in_front = (to_box_n * cam_fwds).sum(dim=-1) > 0.15
+                near = (dist_box <= max(2.2 * box_span, 0.9 * scene_rad)) & (in_front | (dist_box <= box_span))
+                picked = near.nonzero(as_tuple=False).squeeze(-1).tolist()
+                if len(picked) < k_min:
+                    picked = torch.topk(dist_box, k=k_min, largest=False).indices.tolist()
+                assigned_vids = sorted({all_vids[pi] for pi in picked})
 
-                blocks.append(
-                    SpatialBlock(
-                        block_id=bid,
-                        interior_min=int_min,
-                        interior_max=int_max,
-                        halo_min=hal_min,
-                        halo_max=hal_max,
-                        view_ids=assigned_vids,
-                    )
-                )
-                bid += 1
+        blocks.append(
+            SpatialBlock(
+                block_id=bid,
+                interior_min=int_min,
+                interior_max=int_max,
+                halo_min=hal_min,
+                halo_max=hal_max,
+                view_ids=assigned_vids,
+            )
+        )
 
     return blocks

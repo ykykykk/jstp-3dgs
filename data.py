@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 import random
+import sys
 import threading
 
 import numpy as np
@@ -193,6 +194,49 @@ class _LazyImageProxy:
         )
 
 
+def _system_available_ram_mb() -> float | None:
+    """Best-effort query of available host RAM (MB) to prevent zero-swap OOM kills."""
+    try:
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            avail_kb: int | None = None
+            total_kb: int | None = None
+            for ln in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ln.startswith("MemAvailable:"):
+                    avail_kb = int(ln.split()[1])
+                    break
+                if ln.startswith("MemTotal:") and total_kb is None:
+                    total_kb = int(ln.split()[1])
+            chosen_kb = avail_kb if avail_kb is not None else total_kb
+            if chosen_kb is not None and chosen_kb > 0:
+                return float(chosen_kb) / 1024.0
+        if sys.platform == "win32":
+            import ctypes
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            ms = _MEMORYSTATUSEX()
+            ms.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                avail = ms.ullAvailPhys or ms.ullTotalPhys
+                if avail > 0:
+                    return float(avail) / (1024.0 * 1024.0)
+    except Exception:
+        return None
+    return None
+
+
 def _decode_resized_u8(path: str, width: int, height: int) -> Tensor:
     with Image.open(path) as raw_im:
         im = ImageOps.exif_transpose(raw_im).convert("RGB")
@@ -221,7 +265,14 @@ class StreamingImageStore:
         self.half_h = max(16, height // 2)
         self.q_w = max(16, width // 4)
         self.q_h = max(16, height // 4)
-        self.max_cache_bytes = max(width * height * 3, int(cache_ram_mb) * 1024 * 1024)
+        eff_ram_mb = int(cache_ram_mb)
+        if eff_ram_mb > 256:
+            avail_mb = _system_available_ram_mb()
+            if avail_mb is not None and avail_mb > 0:
+                safe_cap_mb = max(256, int(avail_mb * 0.30))
+                if eff_ram_mb > safe_cap_mb:
+                    eff_ram_mb = safe_cap_mb
+        self.max_cache_bytes = max(width * height * 3, eff_ram_mb * 1024 * 1024)
         self._lru_u8: OrderedDict[int, Tensor] = OrderedDict()
         self.cache_bytes = 0
         self.lru_hits = 0
@@ -322,6 +373,45 @@ class StreamingImageStore:
             if self.device.type == "cuda":
                 torch.cuda.empty_cache()
             return {"cached_on_gpu": False, "reason": "cuda_oom", "bytes_mb": bytes_mb}
+
+    def clear_ram_cache(self) -> int:
+        with self._io_lock:
+            freed = int(self.cache_bytes)
+            self._lru_u8.clear()
+            self.cache_bytes = 0
+        if freed > 0 and sys.platform.startswith("linux"):
+            try:
+                import ctypes
+
+                ctypes.CDLL("libc.so.6").malloc_trim(0)
+            except Exception:
+                pass
+        return freed
+
+    def warm_ram_cache(self, *, io_workers: int = 8) -> dict:
+        budget_mb = round(float(self.max_cache_bytes) / (1024.0 * 1024.0), 1)
+        if self._gpu_full_u8 is not None:
+            return {"cached_in_ram": False, "reason": "already_on_gpu", "bytes_mb": 0.0, "budget_mb": budget_mb}
+        n = len(self.metas)
+        if not self.metas:
+            return {"cached_in_ram": False, "reason": "empty", "bytes_mb": 0.0, "budget_mb": budget_mb}
+        full_bytes = n * self.height * self.width * 3
+        bytes_mb = round(float(full_bytes) / (1024.0 * 1024.0), 2)
+        if full_bytes > self.max_cache_bytes:
+            return {"cached_in_ram": False, "reason": "exceeds_ram_budget", "bytes_mb": bytes_mb, "budget_mb": budget_mb}
+
+        paths = [m.path for m in self.metas]
+        workers = max(1, min(int(io_workers), n))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            frames = list(ex.map(lambda p: _decode_resized_u8(p, self.width, self.height), paths))
+        with self._io_lock:
+            self._lru_u8.clear()
+            tot_b = 0
+            for idx, fr in enumerate(frames):
+                self._lru_u8[idx] = fr
+                tot_b += int(fr.numel() * fr.element_size())
+            self.cache_bytes = tot_b
+        return {"cached_in_ram": True, "num_images": n, "bytes_mb": round(float(tot_b) / (1024.0 * 1024.0), 2), "budget_mb": budget_mb}
 
     def get_rgb(self, idx: int, scale: str = "full", device: torch.device | None = None) -> Tensor:
         dev = self.device if device is None else device

@@ -486,6 +486,7 @@ def extract_rootsift_keypoints_batch(
         auto_bs = max(1, min(auto_bs, 4))
 
     compact = n > 32
+    log_every = max(100, n // 10) if n >= 200 else 0
     out: list[tuple[Tensor, Tensor, Tensor, Tensor]] = []
     for i0 in range(0, n, auto_bs):
         i1 = min(n, i0 + auto_bs)
@@ -508,6 +509,8 @@ def extract_rootsift_keypoints_batch(
                 out.append((xy.detach().cpu().float(), desc.detach().cpu(), sc.detach().cpu().float(), g_desc.detach().to(dev)))
             else:
                 out.append((xy.detach(), desc.detach(), sc.detach(), g_desc.detach()))
+        if log_every > 0 and ((i1 == n) or (i0 // log_every) < (i1 // log_every)):
+            print(f"[Stage 1/3 RootSIFT] extracted {i1}/{n} views", flush=True)
     return out
 
 
@@ -548,6 +551,8 @@ def match_rootsift_pairs_gpu(
     rev_ratio_sq = float(min(0.92, ratio_thresh + 0.08)) ** 2
     eff_bs = max(1, min(batch_size, 16 if (dev.type != "cuda" and k_max > 512) else (24 if k_max >= 3000 else batch_size)))
 
+    keep_cpu = len(pairs) > 2000
+    log_every = max(500, len(pairs) // 10) if len(pairs) >= 2000 else 0
     out: dict[tuple[int, int], tuple[Tensor, Tensor, Tensor, Tensor, Tensor]] = {}
     for s0 in range(0, len(pairs), eff_bs):
         chunk = pairs[s0 : s0 + eff_bs]
@@ -602,7 +607,14 @@ def match_rootsift_pairs_gpu(
             idx_j = mb[top_idx]
             pts_i = xy_pad[vi, idx_i].clone()
             pts_j = xy_pad[vj, idx_j].clone()
-            out[(vi, vj)] = (idx_i, idx_j, pts_i, pts_j, scores[top_idx].clamp_min(1e-3))
+            sc_out = scores[top_idx].clamp_min(1e-3)
+            if keep_cpu:
+                out[(vi, vj)] = (idx_i.cpu(), idx_j.cpu(), pts_i.cpu(), pts_j.cpu(), sc_out.cpu())
+            else:
+                out[(vi, vj)] = (idx_i, idx_j, pts_i, pts_j, sc_out)
+        done = min(len(pairs), s0 + b)
+        if log_every > 0 and ((done == len(pairs)) or (s0 // log_every) < (done // log_every)):
+            print(f"[Stage 1/3 PairMatch] {done}/{len(pairs)} pairs (matched={len(out)})", flush=True)
     return out
 
 
@@ -798,7 +810,7 @@ def estimate_focal_from_fundamental_edges(
     *,
     dev: torch.device,
 ) -> tuple[float, float]:
-    """Self-calibrate focal length from multi-pair Fundamental matrices via Mendonca-Cipolla Kruppa singular-value test."""
+    """Self-calibrate focal length via Kruppa singular-value test across stratified informative F-edges."""
     cx, cy = 0.5 * float(width), 0.5 * float(height)
     max_wh = float(max(width, height))
     default_f = 0.95 * max_wh
@@ -810,14 +822,68 @@ def estimate_focal_from_fundamental_edges(
     if not cands:
         return default_f, 1.0
 
-    # Prefer strongly non-planar pairs (low homography_ratio) with many F-inliers
+    # Deterministic stratified edge sampling (up to 2048 edges):
+    # (a) up to 512 explicitly non-planar edges (homography_ratio < 0.78)
+    # (b) up to 512 highest-inlier edges overall
+    # (c) uniformly strided fill from remaining num_inliers >= 25 (then >= 20) edges
     non_planar = [e for e in cands if float(getattr(e, "homography_ratio", 1.0)) < 0.78]
-    pool = non_planar if len(non_planar) >= 6 else cands
-    pool.sort(
-        key=lambda e: float(e.num_inliers) * max(0.05, 1.15 - float(getattr(e, "homography_ratio", 0.5))),
+    non_planar.sort(
+        key=lambda e: (
+            float(e.num_inliers) * max(0.05, 1.15 - float(getattr(e, "homography_ratio", 0.5))),
+            int(getattr(e, "i", 0)),
+            int(getattr(e, "j", 0)),
+        ),
         reverse=True,
     )
-    pool = pool[:48]
+    all_by_inl = sorted(
+        cands,
+        key=lambda e: (int(e.num_inliers), -int(getattr(e, "i", 0)), -int(getattr(e, "j", 0))),
+        reverse=True,
+    )
+
+    pool: list = []
+    seen_ids: set[int] = set()
+    for e in non_planar[:512]:
+        eid = id(e)
+        if eid not in seen_ids:
+            seen_ids.add(eid)
+            pool.append(e)
+    added_top = 0
+    for e in all_by_inl:
+        eid = id(e)
+        if eid not in seen_ids:
+            seen_ids.add(eid)
+            pool.append(e)
+            added_top += 1
+            if added_top >= 512 or len(pool) >= 2048:
+                break
+
+    if len(pool) < 2048:
+        need = 2048 - len(pool)
+        rem_ge25 = [e for e in all_by_inl if id(e) not in seen_ids and int(e.num_inliers) >= 25]
+        if len(rem_ge25) <= need:
+            for e in rem_ge25:
+                seen_ids.add(id(e))
+                pool.append(e)
+        else:
+            step = len(rem_ge25) / float(need)
+            for idx_s in range(need):
+                e = rem_ge25[min(len(rem_ge25) - 1, int(idx_s * step))]
+                eid = id(e)
+                if eid not in seen_ids:
+                    seen_ids.add(eid)
+                    pool.append(e)
+        if len(pool) < 2048:
+            rem_ge20 = [e for e in all_by_inl if id(e) not in seen_ids]
+            need2 = 2048 - len(pool)
+            step2 = max(1.0, len(rem_ge20) / float(max(1, need2)))
+            for idx_s in range(min(need2, len(rem_ge20))):
+                e = rem_ge20[min(len(rem_ge20) - 1, int(idx_s * step2))]
+                eid = id(e)
+                if eid not in seen_ids:
+                    seen_ids.add(eid)
+                    pool.append(e)
+
     if len(pool) < 4:
         return default_f, 1.0
 
@@ -828,30 +894,50 @@ def estimate_focal_from_fundamental_edges(
     )
     F_mats = torch.stack([e.F_mat.to(dev, dtype=torch.float64) for e in pool], dim=0)
     F_centered = T_c.t().unsqueeze(0) @ F_mats @ T_c.unsqueeze(0)  # [E, 3, 3]
-    weights = torch.tensor(
-        [math.sqrt(max(1, e.num_inliers)) * max(0.15, 1.05 - float(e.homography_ratio)) for e in pool],
-        device=dev,
-        dtype=torch.float64,
-    )
-    weights = weights / weights.sum()
+    ni_t = torch.tensor([float(max(1, int(e.num_inliers))) for e in pool], device=dev, dtype=torch.float64)
+    hr_t = torch.tensor([float(getattr(e, "homography_ratio", 0.5)) for e in pool], device=dev, dtype=torch.float64)
 
-    ratios = torch.exp(torch.linspace(math.log(0.55), math.log(1.50), 49, device=dev, dtype=torch.float64))
-    fs = ratios * max_wh  # [49]
-    K_diag = torch.stack((fs, fs, torch.ones_like(fs)), dim=-1)  # [49, 3]
+    ratios = torch.exp(torch.linspace(math.log(0.45), math.log(1.50), 61, device=dev, dtype=torch.float64))
+    fs = ratios * max_wh  # [61]
+    K_diag = torch.stack((fs, fs, torch.ones_like(fs)), dim=-1)  # [61, 3]
     # E[r, e] = diag(f, f, 1) @ F_centered[e] @ diag(f, f, 1)
-    E_grid = K_diag[:, None, :, None] * F_centered.unsqueeze(0) * K_diag[:, None, None, :]  # [49, E, 3, 3]
-    svals = torch.linalg.svdvals(E_grid)  # [49, E, 3], sorted descending
+    E_grid = K_diag[:, None, :, None] * F_centered.unsqueeze(0) * K_diag[:, None, None, :]  # [61, E, 3, 3]
+    svals = torch.linalg.svdvals(E_grid)  # [61, E, 3], sorted descending
     s1 = svals[..., 0]
     s2 = svals[..., 1]
-    cost_edge = (s1 - s2) / (s1 + s2 + 1e-12)  # [49, E]
-    # Robust Huber weighting + gentle focal prior around 0.95 * max_wh
-    huber_c = torch.where(cost_edge < 0.2, cost_edge, 0.2 * (1.0 + torch.log((cost_edge / 0.2).clamp_min(1.0))))
-    prior = 0.025 * torch.log(ratios / 0.95).square()
+    cost_edge = (s1 - s2) / (s1 + s2 + 1e-12)  # [61, E]
+
+    # Filter out flat planar/critical-motion pairs where Kruppa singular values lack focal sensitivity
+    c_min = cost_edge.min(dim=0).values
+    c_rng = cost_edge.max(dim=0).values - c_min
+    m_tier1 = (c_rng > 0.05) & (c_min < 0.15)
+    m_tier2 = (c_rng > 0.02) & (c_min < 0.20)
+    used_informative = True
+    if int(m_tier1.sum().item()) >= 6:
+        m_inf = m_tier1
+    elif int(m_tier2.sum().item()) >= 4:
+        m_inf = m_tier2
+    else:
+        m_inf = None
+        used_informative = False
+
+    if used_informative and m_inf is not None:
+        cost_sel = cost_edge[:, m_inf]
+        weights = ni_t[m_inf].sqrt() * c_rng[m_inf] * (1.05 - hr_t[m_inf]).clamp_min(0.25)
+        prior_w = 0.002
+    else:
+        cost_sel = cost_edge
+        weights = ni_t.sqrt() * (1.05 - hr_t).clamp_min(0.15)
+        prior_w = 0.025
+
+    weights = weights / weights.sum().clamp_min(1e-12)
+    huber_c = torch.where(cost_sel < 0.2, cost_sel, 0.2 * (1.0 + torch.log((cost_sel / 0.2).clamp_min(1.0))))
+    prior = prior_w * torch.log(ratios / 0.95).square()
     total_cost = (huber_c * weights.unsqueeze(0)).sum(dim=-1) + prior
     best_idx = int(total_cost.argmin().item())
-    best_cost = float(cost_edge[best_idx].median().item())
+    best_cost = float(cost_sel[best_idx].median().item())
     best_f = float(fs[best_idx].item())
-    if best_cost > 0.28 and len(non_planar) < 6:
+    if best_cost > 0.28 and (not used_informative) and len(non_planar) < 6:
         return default_f, best_cost
     return best_f, best_cost
 
@@ -950,10 +1036,16 @@ def build_scene_bow_tfidf_sim(
     if len(nonempty_parts) < 2 or total_desc < 128:
         return None
 
-    cat_d = torch.cat(nonempty_parts, dim=0)
-    step_s = max(1, total_desc // 65536)
-    samp = cat_d[::step_s][:65536].to(dev)
-    del cat_d
+    per_v = max(8, math.ceil(65536 / max(1, len(nonempty_parts))))
+    samp_parts: list[Tensor] = []
+    for dn in nonempty_parts:
+        if dn.size(0) > per_v:
+            st = max(1, dn.size(0) // per_v)
+            samp_parts.append(dn[::st][:per_v])
+        else:
+            samp_parts.append(dn)
+    samp = torch.cat(samp_parts, dim=0)[:65536].to(dev)
+    del samp_parts
 
     k_words = min(int(num_words), int(samp.size(0)), max(64, int(samp.size(0)) // 16))
     k_words = max(2, k_words)

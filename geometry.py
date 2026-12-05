@@ -1,5 +1,6 @@
 """Pure-PyTorch differentiable SE(3)/SO(3), multi-mode Essential/PnP RANSAC, and rigid flow."""
 from dataclasses import dataclass
+import heapq
 import math
 
 import torch
@@ -740,18 +741,24 @@ def optimize_sim3_pose_graph(
         adj[w].sort(key=lambda item: item[4], reverse=True)
 
     init_T: dict[int, tuple[float, Tensor, Tensor]] = {anchor_world: (1.0, eye3.clone(), zero3.clone())}
-    queue = [anchor_world]
-    while queue:
-        cur = queue.pop(0)
+    pq: list[tuple[float, int, int, int, float, Tensor, Tensor]] = []
+    seq_id = 0
+    for nbr, s_cn, R_cn, t_cn, w_cn in adj[anchor_world]:
+        seq_id += 1
+        heapq.heappush(pq, (-w_cn, seq_id, anchor_world, nbr, s_cn, R_cn, t_cn))
+    while pq:
+        _, _, cur, nbr, s_cn, R_cn, t_cn = heapq.heappop(pq)
+        if nbr in init_T:
+            continue
         s_c, R_c, t_c = init_T[cur]
-        for nbr, s_cn, R_cn, t_cn, _ in adj[cur]:
-            if nbr in init_T:
-                continue
-            s_n = max(1e-4, s_c * s_cn)
-            R_n = R_c @ R_cn
-            t_n = s_c * (R_c @ t_cn) + t_c
-            init_T[nbr] = (s_n, R_n, t_n)
-            queue.append(nbr)
+        s_n = max(1e-4, s_c * s_cn)
+        R_n = R_c @ R_cn
+        t_n = s_c * (R_c @ t_cn) + t_c
+        init_T[nbr] = (s_n, R_n, t_n)
+        for nxt, s_nx, R_nx, t_nx, w_nx in adj[nbr]:
+            if nxt not in init_T:
+                seq_id += 1
+                heapq.heappush(pq, (-w_nx, seq_id, nbr, nxt, s_nx, R_nx, t_nx))
 
     for w in range(num_worlds):
         if w not in init_T:
@@ -814,7 +821,7 @@ def optimize_sim3_pose_graph(
         err_s = (ls_pred - e_l_ab).square()
         err_t = ((t_pred - e_t_ab) / e_t_scale).square().sum(dim=-1)
         e_tot = err_r + err_s + err_t
-        loss = (e_w * F.huber_loss(e_tot, torch.zeros_like(e_tot), reduction="none", delta=0.1)).mean()
+        loss = (e_w * (0.05 * torch.log1p(e_tot / 0.05))).mean()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(opt_params, 2.0)
         opt.step()

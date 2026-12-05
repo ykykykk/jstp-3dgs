@@ -1,6 +1,7 @@
 """Cloud interactive 3DGS viewer (viser + nerfview), orbit video renderer, and VRAM safety guard."""
 import atexit
 from datetime import datetime
+import gc
 import inspect
 import json
 import math
@@ -481,19 +482,39 @@ def _prepare_resident_splats(ply_path: str | Path, device: torch.device, max_spl
         }
 
     stride_m = max(1, int(data["means"].size(0)) // 200_000)
-    means_np = data["means"][::stride_m].detach().cpu().numpy().astype(np.float64)
-    sh_coeffs = _ply_sh_coeffs_from_dict(data).float().contiguous().to(device)
-    quats_raw = data["quats"].float()
-    quats = (quats_raw / torch.sqrt((quats_raw * quats_raw).sum(dim=-1, keepdim=True) + 1e-12)).contiguous().to(device)
+    means_cpu = data.pop("means")
+    means_np = means_cpu[::stride_m].detach().cpu().numpy().astype(np.float64)
+    means_g = means_cpu.float().contiguous().to(device)
+    del means_cpu
+
+    quats_raw = data.pop("quats").float()
+    quats_g = (quats_raw / torch.sqrt((quats_raw * quats_raw).sum(dim=-1, keepdim=True) + 1e-12)).contiguous().to(device)
+    del quats_raw
+
+    log_scales_g = data.pop("log_scales").float().contiguous().to(device)
+    opacity_logits_g = data.pop("opacity_logits").float().contiguous().to(device)
+
+    sh_dc = data.pop("sh_dc")
+    if sh_dc.dim() == 2:
+        sh_dc = sh_dc.unsqueeze(1)
+    sh_rest = data.pop("sh_rest")
+    if sh_rest.numel() > 0:
+        if sh_rest.dim() == 2:
+            sh_rest = sh_rest.view(int(means_g.size(0)), -1, 3)
+        sh_coeffs = torch.cat((sh_dc.to(device=device, dtype=torch.float32), sh_rest.to(device=device, dtype=torch.float32)), dim=1).contiguous()
+    else:
+        sh_coeffs = sh_dc.to(device=device, dtype=torch.float32).contiguous()
+    del sh_dc, sh_rest, data
+    gc.collect()
 
     return {
-        "means": data["means"].float().contiguous().to(device),
-        "quats": quats,
-        "log_scales": data["log_scales"].float().contiguous().to(device),
-        "opacity_logits": data["opacity_logits"].float().contiguous().to(device),
+        "means": means_g,
+        "quats": quats_g,
+        "log_scales": log_scales_g,
+        "opacity_logits": opacity_logits_g,
         "sh_coeffs": sh_coeffs,
         "means_np": means_np,
-        "num_gaussians": int(data["means"].size(0)),
+        "num_gaussians": int(means_g.size(0)),
         "total_ply_gaussians": int(n_raw),
         "max_sh_degree": _sh_degree_from_coeffs(int(sh_coeffs.size(1))),
         "device": device,

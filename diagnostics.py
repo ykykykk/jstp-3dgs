@@ -1,15 +1,17 @@
 """Built-in post-run diagnostics for JSTP-3DGS (pose/focal drift, Gaussian stats, held-out attribution, GPU efficiency)."""
+import gc
 import json
 import math
 from pathlib import Path
 from time import perf_counter
 
+import numpy as np
 import torch
 from torch import Tensor
 
 from .data import load_image_set
 from .geometry import se3_exp
-from .ply_io import load_standard_ply
+from .ply_io import _read_ply_header, load_ply_frustum_subset, load_standard_ply
 from .renderer import photometric_loss_batch, psnr_from_rgb, render_gaussians_batch
 
 
@@ -180,63 +182,137 @@ def run_diagnostics(
             if rots_ho:
                 pose_and_focal["heldout_rot_deg_max"] = round(max(rots_ho), 4)
                 pose_and_focal["heldout_trans_max"] = round(max(trans_ho), 5)
+        del st2, field2
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
 
     # 2. Gaussian distribution health
     ply_path = run_p / "scene.ply"
     ply_data: dict[str, Tensor] | None = None
+    stream_large_ply = False
+    n_hdr = 0
     gauss_health: dict = {
         "mean_alpha": (rep.get("consolidation") or {}).get("mean_alpha"),
     }
     if ply_path.is_file():
-        ply_data = load_standard_ply(ply_path, device=dev)
-        n_g = int(ply_data["means"].size(0))
-        all_fin = bool(
-            torch.isfinite(ply_data["means"]).all().item()
-            and torch.isfinite(ply_data["quats"]).all().item()
-            and torch.isfinite(ply_data["log_scales"]).all().item()
-            and torch.isfinite(ply_data["opacity_logits"]).all().item()
-            and torch.isfinite(ply_data["sh_dc"]).all().item()
-            and (ply_data["sh_rest"].numel() == 0 or torch.isfinite(ply_data["sh_rest"]).all().item())
-        )
-        gauss_health["num_gaussians"] = n_g
-        gauss_health["all_finite"] = all_fin
-        if n_g > 0:
-            op = torch.sigmoid(ply_data["opacity_logits"].reshape(-1).float())
-            sc = torch.exp(ply_data["log_scales"].float().clamp(-15.0, 10.0))
-            s_max = sc.max(dim=-1).values
-            s_min = sc.min(dim=-1).values.clamp_min(1e-8)
-            ar = s_max / s_min
-            if n_g > 250_000:
-                stride_q = max(1, n_g // 250_000)
-                op_s = op[::stride_q]
-                smax_s = s_max[::stride_q]
-                ar_s = ar[::stride_q]
-            else:
-                op_s, smax_s, ar_s = op, s_max, ar
-            q_probs = torch.tensor([0.10, 0.50, 0.90, 0.99], device=dev, dtype=torch.float32)
-            op_q = torch.quantile(op_s, q_probs[:3])
-            sc_q = torch.quantile(smax_s, q_probs)
-            ar_p90 = float(torch.quantile(ar_s, q_probs[2:3]).item())
-            sc_med = float(sc_q[1].item())
-            gauss_health.update(
-                {
-                    "opacity_mean": round(float(op.mean().item()), 4),
-                    "opacity_p10": round(float(op_q[0].item()), 4),
-                    "opacity_p50": round(float(op_q[1].item()), 4),
-                    "opacity_p90": round(float(op_q[2].item()), 4),
-                    "dead_frac_lt_0_02": round(float((op < 0.02).float().mean().item()), 4),
-                    "culled_frac_lt_1_255": round(float((op < (1.0 / 255.0)).float().mean().item()), 4),
-                    "scale_max_p10": round(float(sc_q[0].item()), 5),
-                    "scale_max_p50": round(sc_med, 5),
-                    "scale_max_p90": round(float(sc_q[2].item()), 5),
-                    "scale_max_p99": round(float(sc_q[3].item()), 5),
-                    "aspect_ratio_p90": round(ar_p90, 2),
-                    "needle_frac_gt_12": round(float((ar > 12.0).float().mean().item()), 4),
-                    "giant_frac_gt_20x_med": round(
-                        float((s_max > max(1e-6, 20.0 * sc_med)).float().mean().item()), 4
-                    ),
-                }
+        n_hdr, props_hdr, off_hdr = _read_ply_header(ply_path)
+        stream_large_ply = n_hdr > 3_000_000
+        if stream_large_ply:
+            dtype_h = np.dtype([(p, "<f4") for p in props_hdr])
+            all_fin = True
+            op_sum = 0.0
+            dead_cnt = 0
+            cull_cnt = 0
+            needle_cnt = 0
+            smax_parts: list[np.ndarray] = []
+            op_subs: list[np.ndarray] = []
+            ar_subs: list[np.ndarray] = []
+            stride_q = max(1, n_hdr // 250_000)
+            read_cnt = 0
+            with open(ply_path, "rb") as fh:
+                fh.seek(off_hdr)
+                while read_cnt < n_hdr:
+                    take = min(200_000, n_hdr - read_cnt)
+                    arr = np.fromfile(fh, dtype=dtype_h, count=take)
+                    if len(arr) == 0:
+                        break
+                    read_cnt += len(arr)
+                    raw_v = arr.view("<f4").reshape(len(arr), len(props_hdr))
+                    if not np.isfinite(raw_v).all():
+                        all_fin = False
+                    op_c = (1.0 / (1.0 + np.exp(-np.clip(arr["opacity"].astype(np.float64), -30.0, 30.0)))).astype(np.float32)
+                    sc_c = np.exp(np.clip(np.stack((arr["scale_0"], arr["scale_1"], arr["scale_2"]), axis=1).astype(np.float32), -15.0, 10.0))
+                    smax_c = sc_c.max(axis=1)
+                    smin_c = np.maximum(sc_c.min(axis=1), 1e-8)
+                    ar_c = smax_c / smin_c
+                    op_sum += float(op_c.astype(np.float64).sum())
+                    dead_cnt += int((op_c < 0.02).sum())
+                    cull_cnt += int((op_c < (1.0 / 255.0)).sum())
+                    needle_cnt += int((ar_c > 12.0).sum())
+                    smax_parts.append(smax_c)
+                    op_subs.append(op_c[::stride_q])
+                    ar_subs.append(ar_c[::stride_q])
+            n_g = read_cnt
+            gauss_health["num_gaussians"] = n_g
+            gauss_health["all_finite"] = all_fin
+            if n_g > 0:
+                op_s_np = np.concatenate(op_subs, axis=0)
+                smax_all = np.concatenate(smax_parts, axis=0)
+                smax_s_np = smax_all[::stride_q]
+                ar_s_np = np.concatenate(ar_subs, axis=0)
+                op_q = np.quantile(op_s_np, [0.10, 0.50, 0.90])
+                sc_q = np.quantile(smax_s_np, [0.10, 0.50, 0.90, 0.99])
+                ar_p90 = float(np.quantile(ar_s_np, 0.90))
+                sc_med = float(sc_q[1])
+                gauss_health.update(
+                    {
+                        "opacity_mean": round(op_sum / float(n_g), 4),
+                        "opacity_p10": round(float(op_q[0]), 4),
+                        "opacity_p50": round(float(op_q[1]), 4),
+                        "opacity_p90": round(float(op_q[2]), 4),
+                        "dead_frac_lt_0_02": round(dead_cnt / float(n_g), 4),
+                        "culled_frac_lt_1_255": round(cull_cnt / float(n_g), 4),
+                        "scale_max_p10": round(float(sc_q[0]), 5),
+                        "scale_max_p50": round(sc_med, 5),
+                        "scale_max_p90": round(float(sc_q[2]), 5),
+                        "scale_max_p99": round(float(sc_q[3]), 5),
+                        "aspect_ratio_p90": round(ar_p90, 2),
+                        "needle_frac_gt_12": round(needle_cnt / float(n_g), 4),
+                        "giant_frac_gt_20x_med": round(float((smax_all > max(1e-6, 20.0 * sc_med)).mean()), 4),
+                    }
+                )
+                del op_subs, smax_parts, ar_subs, op_s_np, smax_all, smax_s_np, ar_s_np
+                gc.collect()
+        else:
+            ply_data = load_standard_ply(ply_path, device=dev)
+            n_g = int(ply_data["means"].size(0))
+            all_fin = bool(
+                torch.isfinite(ply_data["means"]).all().item()
+                and torch.isfinite(ply_data["quats"]).all().item()
+                and torch.isfinite(ply_data["log_scales"]).all().item()
+                and torch.isfinite(ply_data["opacity_logits"]).all().item()
+                and torch.isfinite(ply_data["sh_dc"]).all().item()
+                and (ply_data["sh_rest"].numel() == 0 or torch.isfinite(ply_data["sh_rest"]).all().item())
             )
+            gauss_health["num_gaussians"] = n_g
+            gauss_health["all_finite"] = all_fin
+            if n_g > 0:
+                op = torch.sigmoid(ply_data["opacity_logits"].reshape(-1).float())
+                sc = torch.exp(ply_data["log_scales"].float().clamp(-15.0, 10.0))
+                s_max = sc.max(dim=-1).values
+                s_min = sc.min(dim=-1).values.clamp_min(1e-8)
+                ar = s_max / s_min
+                if n_g > 250_000:
+                    stride_q = max(1, n_g // 250_000)
+                    op_s = op[::stride_q]
+                    smax_s = s_max[::stride_q]
+                    ar_s = ar[::stride_q]
+                else:
+                    op_s, smax_s, ar_s = op, s_max, ar
+                q_probs = torch.tensor([0.10, 0.50, 0.90, 0.99], device=dev, dtype=torch.float32)
+                op_q = torch.quantile(op_s, q_probs[:3])
+                sc_q = torch.quantile(smax_s, q_probs)
+                ar_p90 = float(torch.quantile(ar_s, q_probs[2:3]).item())
+                sc_med = float(sc_q[1].item())
+                gauss_health.update(
+                    {
+                        "opacity_mean": round(float(op.mean().item()), 4),
+                        "opacity_p10": round(float(op_q[0].item()), 4),
+                        "opacity_p50": round(float(op_q[1].item()), 4),
+                        "opacity_p90": round(float(op_q[2].item()), 4),
+                        "dead_frac_lt_0_02": round(float((op < 0.02).float().mean().item()), 4),
+                        "culled_frac_lt_1_255": round(float((op < (1.0 / 255.0)).float().mean().item()), 4),
+                        "scale_max_p10": round(float(sc_q[0].item()), 5),
+                        "scale_max_p50": round(sc_med, 5),
+                        "scale_max_p90": round(float(sc_q[2].item()), 5),
+                        "scale_max_p99": round(float(sc_q[3].item()), 5),
+                        "aspect_ratio_p90": round(ar_p90, 2),
+                        "needle_frac_gt_12": round(float((ar > 12.0).float().mean().item()), 4),
+                        "giant_frac_gt_20x_med": round(
+                            float((s_max > max(1e-6, 20.0 * sc_med)).float().mean().item()), 4
+                        ),
+                    }
+                )
 
     # 3. Held-out attribution (batched raw vs gentle pose-aligned PSNR)
     heldout_attr: dict = {"evaluated": False}
@@ -244,8 +320,7 @@ def run_diagnostics(
     if (
         img_root is not None
         and img_root.is_dir()
-        and ply_data is not None
-        and int(ply_data["means"].size(0)) > 0
+        and ((ply_data is not None and int(ply_data["means"].size(0)) > 0) or (stream_large_ply and n_hdr > 0))
         and tf.get("frames")
         and width > 0
         and height > 0
@@ -291,23 +366,42 @@ def run_diagnostics(
             cy = float(tf.get("cy") or 0.5 * height)
             K_f = torch.tensor([[fl_x, 0.0, cx], [0.0, fl_y, cy], [0.0, 0.0, 1.0]], device=dev, dtype=torch.float32)
 
-            means_f = ply_data["means"].detach()
-            quats_f = ply_data["quats"].detach()
-            ls_f = ply_data["log_scales"].detach()
-            op_f = ply_data["opacity_logits"].detach()
-            sh_f = (
-                torch.cat((ply_data["sh_dc"], ply_data["sh_rest"]), dim=1).detach()
-                if ply_data["sh_rest"].numel() > 0
-                else ply_data["sh_dc"].detach()
-            )
-            sh_deg = int(round(math.sqrt(max(1, sh_f.size(1)))) - 1)
-            chunk_h = 1 if n_g > 3_000_000 else (2 if n_g > 400_000 else len(eval_held))
+            if not stream_large_ply and ply_data is not None:
+                means_f = ply_data.pop("means").detach()
+                quats_f = ply_data.pop("quats").detach()
+                ls_f = ply_data.pop("log_scales").detach()
+                op_f = ply_data.pop("opacity_logits").detach()
+                sh_dc_t = ply_data.pop("sh_dc").detach()
+                sh_rest_t = ply_data.pop("sh_rest").detach()
+                sh_f = torch.cat((sh_dc_t, sh_rest_t), dim=1).detach() if sh_rest_t.numel() > 0 else sh_dc_t
+                del ply_data, sh_dc_t, sh_rest_t
+                ply_data = None
+                sh_deg = int(round(math.sqrt(max(1, sh_f.size(1)))) - 1)
+                chunk_h = 2 if int(means_f.size(0)) > 400_000 else len(eval_held)
+            else:
+                chunk_h = 1
             per_view: list[dict] = []
 
             for h0 in range(0, len(eval_held), chunk_h):
                 sub_held = eval_held[h0 : h0 + chunk_h]
                 c_eval = len(sub_held)
                 T_sub = T_init_b[h0 : h0 + chunk_h]
+                if stream_large_ply:
+                    sub_ply = load_ply_frustum_subset(
+                        ply_path, T_sub[0], K_f, width, height, device=dev, margin=0.35, max_gaussians=2_500_000
+                    )
+                    if int(sub_ply["means"].size(0)) == 0:
+                        del sub_ply
+                        continue
+                    means_f = sub_ply.pop("means").detach()
+                    quats_f = sub_ply.pop("quats").detach()
+                    ls_f = sub_ply.pop("log_scales").detach()
+                    op_f = sub_ply.pop("opacity_logits").detach()
+                    sh_dc_s = sub_ply.pop("sh_dc").detach()
+                    sh_rest_s = sub_ply.pop("sh_rest").detach()
+                    sh_f = torch.cat((sh_dc_s, sh_rest_s), dim=1).detach() if sh_rest_s.numel() > 0 else sh_dc_s
+                    del sub_ply, sh_dc_s, sh_rest_s
+                    sh_deg = int(round(math.sqrt(max(1, sh_f.size(1)))) - 1)
                 h_imgs = images.sample_rgb_batch(sub_held, "half", dev)
                 f_imgs = images.sample_rgb_batch(sub_held, "full", dev)
                 hh, hw = h_imgs.shape[1], h_imgs.shape[2]
@@ -429,30 +523,39 @@ def run_diagnostics(
                             }
                         )
                 del opt1, opt2, d_xi, gain_h, bias_h, h_imgs, f_imgs
+                if stream_large_ply:
+                    del means_f, quats_f, ls_f, op_f, sh_f
+                    if dev.type == "cuda":
+                        torch.cuda.empty_cache()
 
-            mean_raw = round(sum(r["raw_psnr"] for r in per_view) / len(per_view), 2)
-            mean_al = round(sum(r["aligned_psnr"] for r in per_view) / len(per_view), 2)
-            mean_gain = round(mean_al - mean_raw, 2)
-            worst_top4 = sorted(per_view, key=lambda r: r["raw_psnr"])[:4]
-            op_mean = gauss_health.get("opacity_mean")
-            if op_mean is not None and op_mean < 0.08:
-                hint = "opacity_collapse"
-            elif mean_gain >= 1.0:
-                hint = "pose_drift"
-            elif mean_raw < 17.5:
-                hint = "focal_or_underfit"
-            else:
-                hint = "healthy"
-            heldout_attr = {
-                "evaluated": True,
-                "num_heldout_eval": len(per_view),
-                "mean_raw_psnr": mean_raw,
-                "mean_aligned_psnr": mean_al,
-                "mean_psnr_gain": mean_gain,
-                "diagnosis_hint": hint,
-                "worst_top4_views": worst_top4,
-                "per_view": per_view,
-            }
+            if hasattr(images, "clear_ram_cache"):
+                images.clear_ram_cache()
+            del images
+            gc.collect()
+            if per_view:
+                mean_raw = round(sum(r["raw_psnr"] for r in per_view) / len(per_view), 2)
+                mean_al = round(sum(r["aligned_psnr"] for r in per_view) / len(per_view), 2)
+                mean_gain = round(mean_al - mean_raw, 2)
+                worst_top4 = sorted(per_view, key=lambda r: r["raw_psnr"])[:4]
+                op_mean = gauss_health.get("opacity_mean")
+                if op_mean is not None and op_mean < 0.08:
+                    hint = "opacity_collapse"
+                elif mean_gain >= 1.0:
+                    hint = "pose_drift"
+                elif mean_raw < 17.5:
+                    hint = "focal_or_underfit"
+                else:
+                    hint = "healthy"
+                heldout_attr = {
+                    "evaluated": True,
+                    "num_heldout_eval": len(per_view),
+                    "mean_raw_psnr": mean_raw,
+                    "mean_aligned_psnr": mean_al,
+                    "mean_psnr_gain": mean_gain,
+                    "diagnosis_hint": hint,
+                    "worst_top4_views": worst_top4,
+                    "per_view": per_view,
+                }
 
     # 4. Hardware efficiency
     cons = rep.get("consolidation") or {}

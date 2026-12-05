@@ -1,4 +1,5 @@
 """Scalable JSTP pose-free aligner: TrackBank, Windowed/Global 2nd-Order LM BA & HierarchicalWorldAligner."""
+import gc
 import math
 import os
 from pathlib import Path
@@ -48,6 +49,7 @@ from .tracks import (
     _Track,
     _rgb_to_sh_dc,
     _sample_rgb_at_px,
+    _trim_linux_heap,
     fuse_cross_world_edges,
     merge_cross_world_tracks,
     retriangulate_tracks,
@@ -289,7 +291,11 @@ class LocalWorldAligner:
             sift_dict: dict[tuple[int, int], tuple[Tensor, Tensor, Tensor, Tensor, Tensor]],
             jstp_dict: dict[tuple[int, int], tuple[Tensor, Tensor, Tensor]],
         ) -> None:
-            for i, j in batch_pairs:
+            n_bp = len(batch_pairs)
+            log_bp = max(1000, n_bp // 10) if n_bp >= 2000 else 0
+            for idx_p, (i, j) in enumerate(batch_pairs):
+                if log_bp > 0 and ((idx_p + 1) % log_bp == 0 or (idx_p + 1) == n_bp):
+                    print(f"[Stage 1/3 F-RANSAC] {idx_p + 1}/{n_bp} pairs (verified={len(edges)})", flush=True)
                 idx_i: Tensor | None = None
                 idx_j: Tensor | None = None
                 used_sift_pair = False
@@ -322,8 +328,8 @@ class LocalWorldAligner:
                     pi_in = pts_i_d[inl_f]
                     pj_in = pts_j_d[inl_f]
                     w_in = w_d[inl_f]
-                    idx_i_in = idx_i[inl_f] if (used_sift_pair and idx_i is not None) else None
-                    idx_j_in = idx_j[inl_f] if (used_sift_pair and idx_j is not None) else None
+                    idx_i_in = idx_i[inl_f.to(idx_i.device)] if (used_sift_pair and idx_i is not None) else None
+                    idx_j_in = idx_j[inl_f.to(idx_j.device)] if (used_sift_pair and idx_j is not None) else None
                     pi_n = pixel_to_norm(pi_in, k_cache[i])
                     pj_n = pixel_to_norm(pj_in, k_cache[j])
                     beams = [
@@ -572,6 +578,7 @@ class LocalWorldAligner:
         images,
         dev: torch.device,
         adj_edges: list[tuple[int, _PairEdge]] | None = None,
+        edge_kp_cache: dict[tuple[int, int], tuple[list[int], list[int], list[float], list[int], list[int]]] | None = None,
     ) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
         """Gather deduplicated 3D-2D matches for candidate view u via O(1) kp_to_track + spatial fallback."""
         seen_pairs: dict[tuple[int, int], tuple[float, Tensor, Tensor, int]] = {}
@@ -591,15 +598,19 @@ class LocalWorldAligner:
 
             pa_px = (edge.pts_i_px if edge.i == a else edge.pts_j_px).to(dev)
             pu_px = (edge.pts_j_px if edge.i == a else edge.pts_i_px).to(dev)
-            ew = edge.weights.to(dev)
             idx_a = (edge.idx_i if edge.i == a else edge.idx_j)
             idx_u = (edge.idx_j if edge.i == a else edge.idx_i)
 
             matched_via_kp = False
-            if idx_a is not None and idx_u is not None:
-                idx_a_list = idx_a.tolist()
-                idx_u_list = idx_u.tolist()
-                ew_list = ew.tolist()
+            cached_kp = edge_kp_cache.get((edge.i, edge.j)) if edge_kp_cache is not None else None
+            if cached_kp is not None or (idx_a is not None and idx_u is not None):
+                if cached_kp is not None:
+                    c_idx_i, c_idx_j, ew_list, _, _ = cached_kp
+                    idx_a_list, idx_u_list = (c_idx_i, c_idx_j) if edge.i == a else (c_idx_j, c_idx_i)
+                else:
+                    idx_a_list = idx_a.tolist()
+                    idx_u_list = idx_u.tolist()
+                    ew_list = edge.weights.tolist()
                 for m_i in range(len(idx_a_list)):
                     tid = track_bank.kp_to_track.get((a, int(idx_a_list[m_i])))
                     if tid is None:
@@ -618,6 +629,7 @@ class LocalWorldAligner:
                         seen_tids_best[tid] = (w_m, tr.xyz, pu_px[m_i], ku)
 
             if not matched_via_kp or idx_a is None:
+                ew = edge.weights.to(dev)
                 tids_a, t_pxs_a, t_xyzs_a = track_bank.get_view_obs(a, device=dev)
                 if t_pxs_a is not None and t_xyzs_a is not None and t_pxs_a.numel() > 0:
                     dists = torch.cdist(pa_px, t_pxs_a)
@@ -853,6 +865,19 @@ class LocalWorldAligner:
         for (ei, ej), edge_ij in sub_edges.items():
             view_adj.setdefault(ei, []).append((ej, edge_ij))
             view_adj.setdefault(ej, []).append((ei, edge_ij))
+        edge_kp_cache: dict[tuple[int, int], tuple[list[int], list[int], list[float], list[int], list[int]]] = {}
+        inv_w8 = 8.0 / max(1.0, float(w))
+        inv_h8 = 8.0 / max(1.0, float(h))
+        for k_e, edge_e in sub_edges.items():
+            if edge_e.idx_i is not None and edge_e.idx_j is not None:
+                idx_i_l = edge_e.idx_i.tolist()
+                idx_j_l = edge_e.idx_j.tolist()
+                ew_l = edge_e.weights.tolist()
+                pi_l = edge_e.pts_i_px.tolist()
+                pj_l = edge_e.pts_j_px.tolist()
+                grid_i = [min(7, max(0, int(y * inv_h8))) * 8 + min(7, max(0, int(x * inv_w8))) for x, y in pi_l]
+                grid_j = [min(7, max(0, int(y * inv_h8))) * 8 + min(7, max(0, int(x * inv_w8))) for x, y in pj_l]
+                edge_kp_cache[k_e] = (idx_i_l, idx_j_l, ew_l, grid_i, grid_j)
         sift_desc_norm_cache: dict[int, Tensor | None] = {}
 
         def _get_sift_desc_norm(vid: int) -> Tensor | None:
@@ -996,7 +1021,7 @@ class LocalWorldAligner:
 
         def _try_admit_view(u: int, *, retry_mode: bool = False) -> tuple[str, Tensor, float, int, int] | None:
             pts3d_t, pts2d_t, wt, _, _ = self._gather_pnp_correspondences(
-                u, admitted, sub_edges, track_bank, encoded, images, dev, adj_edges=view_adj.get(u, ())
+                u, admitted, sub_edges, track_bank, encoded, images, dev, adj_edges=view_adj.get(u, ()), edge_kp_cache=edge_kp_cache
             )
             eff_f = f_cur if f_cur is not None else float(_focal_for_view(images, u, None, dev)[0, 0].item())
             Ku = _focal_for_view(images, u, f_cur, dev)
@@ -1020,7 +1045,7 @@ class LocalWorldAligner:
             Ku = _focal_for_view(images, u, f_cur, dev)
             eff_f = float(Ku[0, 0].item())
             pts3d_u, pts2d_u, _, _, _ = self._gather_pnp_correspondences(
-                u, admitted, sub_edges, track_bank, encoded, images, dev, adj_edges=view_adj.get(u, ())
+                u, admitted, sub_edges, track_bank, encoded, images, dev, adj_edges=view_adj.get(u, ()), edge_kp_cache=edge_kp_cache
             )
             best_score = -1.0
             best_pack = None
@@ -1318,19 +1343,30 @@ class LocalWorldAligner:
                     if a not in admitted:
                         continue
                     conn_inl += e.num_inliers
-                    idx_a = e.idx_i if e.i == a else e.idx_j
-                    pu_px = e.pts_j_px if e.i == a else e.pts_i_px
-                    if idx_a is not None:
-                        idx_al = idx_a.tolist()
-                        pu_xy_l = pu_px.tolist()
+                    cached_kp = edge_kp_cache.get((e.i, e.j))
+                    if cached_kp is not None:
+                        idx_i_l, idx_j_l, _, grid_i, grid_j = cached_kp
+                        idx_al = idx_i_l if e.i == a else idx_j_l
+                        grid_u = grid_j if e.i == a else grid_i
                         for pos_k, ka in enumerate(idx_al):
-                            tid = track_bank.kp_to_track.get((a, int(ka)))
+                            tid = track_bank.kp_to_track.get((a, ka))
                             if tid is not None and tid not in tids_u_c:
                                 tids_u_c.add(tid)
-                                px_k, py_k = pu_xy_l[pos_k]
-                                gx = int(min(7, max(0, float(px_k) * 8.0 / max(1.0, float(w)))))
-                                gy = int(min(7, max(0, float(py_k) * 8.0 / max(1.0, float(h)))))
-                                grid_cells.add(gy * 8 + gx)
+                                grid_cells.add(grid_u[pos_k])
+                    else:
+                        idx_a = e.idx_i if e.i == a else e.idx_j
+                        pu_px = e.pts_j_px if e.i == a else e.pts_i_px
+                        if idx_a is not None:
+                            idx_al = idx_a.tolist()
+                            pu_xy_l = pu_px.tolist()
+                            for pos_k, ka in enumerate(idx_al):
+                                tid = track_bank.kp_to_track.get((a, int(ka)))
+                                if tid is not None and tid not in tids_u_c:
+                                    tids_u_c.add(tid)
+                                    px_k, py_k = pu_xy_l[pos_k]
+                                    gx = int(min(7, max(0, float(px_k) * inv_w8)))
+                                    gy = int(min(7, max(0, float(py_k) * inv_h8)))
+                                    grid_cells.add(gy * 8 + gx)
                 if tids_u_c or conn_inl > 0 or len(track_bank) >= 8:
                     nb_score = float(len(tids_u_c)) * (0.5 + 0.5 * float(len(grid_cells)) / 16.0) + 0.05 * float(conn_inl)
                     frontier_scored.append((nb_score, u))
@@ -1505,7 +1541,7 @@ class LocalWorldAligner:
                 anchor_view=s0,
                 scale_ref_view=s1,
                 focal_override=f_cur,
-                max_iters=20,
+                max_iters=20 if build_field_out else 14,
                 huber_delta_px=max(2.0, 0.003 * float(max(w, h))),
                 loss_type="cauchy",
                 max_rad=12.0 * ext,
@@ -1613,7 +1649,7 @@ class LocalWorldAligner:
                 anchor_view=s0,
                 scale_ref_view=s1,
                 focal_override=f_cur,
-                max_iters=30,
+                max_iters=30 if build_field_out else 18,
                 huber_delta_px=max(1.2, 0.002 * float(max(w, h))),
                 loss_type="huber",
                 max_rad=12.0 * ext,
@@ -1871,10 +1907,15 @@ def _serialize_encoded_views(encoded: list[EncodedView]) -> list[dict]:
     ]
 
 
-def _deserialize_encoded_views(items: list[dict], *, dev: torch.device, compact: bool) -> list[EncodedView]:
+def _deserialize_encoded_views(
+    items: list[dict], *, dev: torch.device, compact: bool, consume: bool = False
+) -> list[EncodedView]:
     map_dev = torch.device("cpu") if compact else dev
     out: list[EncodedView] = []
-    for d in items:
+    for idx in range(len(items)):
+        d = items[idx]
+        if consume:
+            items[idx] = {}
         out.append(
             EncodedView(
                 feat4=None if d["feat4"] is None else d["feat4"].to(dev),
@@ -1926,9 +1967,12 @@ def _serialize_edges(edges: dict[tuple[int, int], _PairEdge]) -> dict[tuple[int,
     }
 
 
-def _deserialize_edges(raw: dict[tuple[int, int], dict], *, store_dev: torch.device) -> dict[tuple[int, int], _PairEdge]:
+def _deserialize_edges(
+    raw: dict[tuple[int, int], dict], *, store_dev: torch.device, consume: bool = False
+) -> dict[tuple[int, int], _PairEdge]:
     out: dict[tuple[int, int], _PairEdge] = {}
-    for key, e in raw.items():
+    for key in list(raw.keys()):
+        e = raw.pop(key) if consume else raw[key]
         beams = [
             RelativePoseBeam(
                 T_21=b["T_21"].to(store_dev),
@@ -1955,6 +1999,93 @@ def _deserialize_edges(raw: dict[tuple[int, int], dict], *, store_dev: torch.dev
             homography_ratio=float(e.get("homography_ratio", 1.0)),
         )
     return out
+
+
+def _load_world_track_bank(
+    w_ckpt: Path,
+    storage_dev: torch.device,
+    *,
+    only_views: set[int] | None = None,
+    feat_dtype: torch.dtype | None = None,
+) -> TrackBank:
+    """Load one world's TrackBank with contiguous tensor packing and optional view filtering."""
+    wd = torch.load(w_ckpt, map_location="cpu", weights_only=False)
+    raw_tracks = wd.pop("tracks", [])
+    del wd
+
+    xyz_list: list[Tensor] = []
+    feat_list: list[Tensor] = []
+    px_flat: list[Tensor] = []
+    obs_meta: list[tuple[list[tuple[int, int]], dict[int, int]]] = []
+
+    for entry in raw_tracks:
+        if len(entry) == 4:
+            xyz_c, feat_c, obs_c, obs_kp_c = entry
+        else:
+            xyz_c, feat_c, obs_c = entry
+            obs_kp_c = {}
+        if only_views is not None:
+            view_pairs: list[tuple[int, int]] = []
+            kp_f: dict[int, int] = {}
+            for kv, pxc in obs_c.items():
+                ikv = int(kv)
+                if ikv in only_views:
+                    view_pairs.append((ikv, len(px_flat)))
+                    px_flat.append(pxc)
+                    kp_v = obs_kp_c.get(kv, obs_kp_c.get(ikv))
+                    if kp_v is not None and int(kp_v) >= 0:
+                        kp_f[ikv] = int(kp_v)
+            if not view_pairs:
+                continue
+        else:
+            if not obs_c:
+                continue
+            view_pairs = []
+            for kv, pxc in obs_c.items():
+                ikv = int(kv)
+                view_pairs.append((ikv, len(px_flat)))
+                px_flat.append(pxc)
+            kp_f = {int(kv): int(kpv) for kv, kpv in obs_kp_c.items() if int(kpv) >= 0}
+        xyz_list.append(xyz_c)
+        feat_list.append(feat_c)
+        obs_meta.append((view_pairs, kp_f))
+
+    raw_tracks.clear()
+    del raw_tracks
+
+    tb = TrackBank()
+    if not xyz_list:
+        return tb
+
+    xyz_buf = torch.stack(xyz_list, dim=0).to(device=storage_dev, dtype=torch.float32).contiguous()
+    del xyz_list
+    same_feat = all(f.shape == feat_list[0].shape for f in feat_list)
+    if same_feat:
+        f_dt = feat_dtype or feat_list[0].dtype
+        feat_buf = torch.stack(feat_list, dim=0).to(device=storage_dev, dtype=f_dt).contiguous()
+        feat_items: list[Tensor] | None = None
+    else:
+        feat_buf = None
+        feat_items = [
+            f.to(device=storage_dev, dtype=(feat_dtype or f.dtype)).detach()
+            for f in feat_list
+        ]
+    del feat_list
+    obs_buf = (
+        torch.stack(px_flat, dim=0).to(device=storage_dev, dtype=torch.float32).contiguous()
+        if px_flat
+        else torch.empty((0, 2), device=storage_dev, dtype=torch.float32)
+    )
+    del px_flat
+
+    for idx_t, (view_pairs, kp_f) in enumerate(obs_meta):
+        obs_d = {ikv: obs_buf[pos] for ikv, pos in view_pairs}
+        feat_t = feat_buf[idx_t] if feat_buf is not None else feat_items[idx_t]
+        tb.add_track(_Track(xyz=xyz_buf[idx_t], feat=feat_t, obs=obs_d, obs_kp=kp_f))
+
+    obs_meta.clear()
+    del obs_meta
+    return tb
 
 
 class HierarchicalWorldAligner:
@@ -2006,13 +2137,25 @@ class HierarchicalWorldAligner:
                     encoder = JSTPSensoryEncoder(feat_dim=self.cfg.feat_dim, ema_decay=self.cfg.jepa_ema).to(dev)
                     encoder.load_state_dict({k: val.to(dev) for k, val in s1["encoder_state"].items()})
                     sensory_stats = dict(s1["sensory_stats"])
-                    encoded = _deserialize_encoded_views(s1["encoded"], dev=dev, compact=compact)
-                    edges = _deserialize_edges(s1["edges"], store_dev=store_dev)
+                    raw_enc = s1.pop("encoded")
+                    raw_edges = s1.pop("edges")
+                    del s1
+                    s1 = None
+                    encoded = _deserialize_encoded_views(raw_enc, dev=dev, compact=compact, consume=True)
+                    del raw_enc
+                    edges = _deserialize_edges(raw_edges, store_dev=store_dev, consume=True)
+                    del raw_edges
+                    gc.collect()
+                    _trim_linux_heap()
                     print(
                         f"[Stage 1/3 Sensory] resumed from {stage1_ckpt.name} ({v} views | {len(edges)} pairs)",
                         flush=True,
                     )
+                else:
+                    del s1
+                    s1 = None
             except Exception:
+                s1 = None
                 encoder = None
                 encoded = None
                 edges = None
@@ -2059,6 +2202,10 @@ class HierarchicalWorldAligner:
                     encoded[vi].sift_score = s_sc
                     encoded[vi].sift_global = s_glob
 
+            if v >= 256 and hasattr(images, "clear_ram_cache"):
+                images.clear_ram_cache()
+                gc.collect()
+
             edges = self.local_aligner._build_sparse_edges(images, encoded, profile=profile)
             dt_s1 = perf_counter() - t_s1
             n_kpts_avg = sum(int(ev.sift_xy.size(0)) for ev in encoded if ev.sift_xy is not None) // max(1, v)
@@ -2096,6 +2243,10 @@ class HierarchicalWorldAligner:
                 images, encoder, sensory_stats, encoded, edges, profile=profile, stage1_seconds=dt_s1
             )
 
+        if v >= 256 and hasattr(images, "clear_ram_cache"):
+            images.clear_ram_cache()
+            gc.collect()
+
         world_subsets = partition_view_graph_into_worlds(
             v, edges, world_size=self.cfg.local_world_size, overlap=self.cfg.local_world_overlap
         )
@@ -2118,6 +2269,7 @@ class HierarchicalWorldAligner:
 
         world_results: list[dict] = []
         worlds_dir = (ckpt_root / "stage2_alignment" / "worlds") if (ckpt_root is not None) else None
+        use_ooc_worlds = bool(v >= 256 and self.cfg.resume and worlds_dir is not None)
         n_worlds = len(world_subsets)
         for wi, subset in enumerate(world_subsets):
             w_ckpt = (worlds_dir / f"world_{wi:03d}.pt") if worlds_dir is not None else None
@@ -2126,24 +2278,29 @@ class HierarchicalWorldAligner:
                 try:
                     wd = torch.load(w_ckpt, map_location="cpu", weights_only=False)
                     if wd.get("subset") == list(subset):
-                        tb = TrackBank()
-                        for entry in wd["tracks"]:
-                            if len(entry) == 4:
-                                xyz_c, feat_c, obs_c, obs_kp_c = entry
-                            else:
-                                xyz_c, feat_c, obs_c = entry
-                                obs_kp_c = {}
-                            tb.add_track(
-                                _Track(
-                                    xyz=xyz_c.to(dev),
-                                    feat=feat_c.to(dev),
-                                    obs={int(kv): pxc.to(dev) for kv, pxc in obs_c.items()},
-                                    obs_kp={int(kv): int(kpv) for kv, kpv in obs_kp_c.items()},
+                        if use_ooc_worlds:
+                            wd.pop("tracks", None)
+                            tb = None
+                        else:
+                            tb = TrackBank()
+                            for entry in wd["tracks"]:
+                                if len(entry) == 4:
+                                    xyz_c, feat_c, obs_c, obs_kp_c = entry
+                                else:
+                                    xyz_c, feat_c, obs_c = entry
+                                    obs_kp_c = {}
+                                tb.add_track(
+                                    _Track(
+                                        xyz=xyz_c.to(dev),
+                                        feat=feat_c.to(dev),
+                                        obs={int(kv): pxc.to(dev) for kv, pxc in obs_c.items()},
+                                        obs_kp={int(kv): int(kpv) for kv, kpv in obs_kp_c.items()},
+                                    )
                                 )
-                            )
                         w_res = {
                             "poses_w2c": {int(kv): tv.to(dev) for kv, tv in wd["poses_w2c"].items()},
                             "track_bank": tb,
+                            "ckpt_path": w_ckpt,
                             "admitted_views": list(wd["admitted_views"]),
                             "rejected_views": list(wd["rejected_views"]),
                             "seed_pair": tuple(wd["seed_pair"]),
@@ -2153,10 +2310,16 @@ class HierarchicalWorldAligner:
                             "focal_sweep_px": float(wd.get("focal_sweep_px", meta0_g.fx_init)),
                             "calibrated_focal_px": float(wd.get("calibrated_focal_px", meta0_g.fx_init)),
                         }
+                        del wd
+                        if use_ooc_worlds and (wi + 1) % 4 == 0:
+                            gc.collect()
+                            _trim_linux_heap()
                         print(
                             f"[Stage 2/3 World {wi + 1}/{n_worlds}] resumed ({len(w_res['admitted_views'])}/{len(subset)} views)",
                             flush=True,
                         )
+                    else:
+                        del wd
                 except Exception:
                     w_res = None
 
@@ -2177,7 +2340,7 @@ class HierarchicalWorldAligner:
                 print(
                     f"[Stage 2/3 World {wi + 1}/{n_worlds}] aligned "
                     f"{len(w_res['admitted_views'])}/{len(subset)} views | "
-                    f"reproj={w_res['ba_reproj']:.4f} ({dt_w:.1f}s)",
+                    f"reproj={w_res['ba_reproj']:.4f} | f={w_res['calibrated_focal_px']:.1f}px ({dt_w:.1f}s)",
                     flush=True,
                 )
                 if self.cfg.resume and w_ckpt is not None:
@@ -2208,7 +2371,42 @@ class HierarchicalWorldAligner:
                         },
                         w_ckpt,
                     )
+                    del tracks_ser
+                    if use_ooc_worlds:
+                        tb_w.tracks.clear()
+                        tb_w.view_to_tracks.clear()
+                        tb_w.kp_to_track.clear()
+                        tb_w._view_obs_cache.clear()
+                        tb_w._all_active_cache = None
+                        w_res["track_bank"] = None
+                        w_res["ckpt_path"] = w_ckpt
+                        gc.collect()
+                        _trim_linux_heap()
             world_results.append(w_res)
+
+        stage1_offloaded = False
+        if use_ooc_worlds and stage1_ckpt is not None and stage1_ckpt.is_file():
+            edges.clear()
+            cpu_empty_xy = torch.empty((0, 2), device=torch.device("cpu"), dtype=torch.float32)
+            cpu_empty_feat = torch.empty((0, 0), device=torch.device("cpu"), dtype=torch.float32)
+            cpu_empty_sc = torch.empty((0,), device=torch.device("cpu"), dtype=torch.float32)
+            for ev in encoded:
+                ev.feat4 = None
+                ev.feat2 = None
+                ev.scope4 = None
+                ev.kpts_xy = cpu_empty_xy
+                ev.kpts_feat = cpu_empty_feat
+                ev.kpts_scope = cpu_empty_sc
+                ev.kpts_xy_lo = None
+                ev.kpts_feat_lo = None
+                ev.kpts_scope_lo = None
+                ev.sift_xy = None
+                ev.sift_desc = None
+                ev.sift_score = None
+                ev.sift_global = None
+            stage1_offloaded = True
+            gc.collect()
+            _trim_linux_heap()
 
         anchor_w = max(range(len(world_results)), key=lambda wi: len(world_results[wi]["admitted_views"]))
         meta_anc = images.get_meta(world_results[anchor_w]["seed_pair"][0]) if hasattr(images, "get_meta") else images.items[world_results[anchor_w]["seed_pair"][0]]
@@ -2227,15 +2425,32 @@ class HierarchicalWorldAligner:
                 for ib in range(ia + 1, len(w_list)):
                     pair_common.setdefault((wa, w_list[ib]), []).append(vid)
 
+        ov_banks: dict[int, TrackBank] = {}
+        if use_ooc_worlds:
+            needed_ov_views: dict[int, set[int]] = {}
+            for (wa, wb), common_views in pair_common.items():
+                if len(common_views) < 2:
+                    continue
+                cv16 = common_views[:16]
+                needed_ov_views.setdefault(wa, set()).update(cv16)
+                needed_ov_views.setdefault(wb, set()).update(cv16)
+            for wi, vset in needed_ov_views.items():
+                ov_banks[wi] = _load_world_track_bank(
+                    world_results[wi]["ckpt_path"],
+                    torch.device("cpu"),
+                    only_views=vset,
+                    feat_dtype=torch.float16,
+                )
+
         bridge_edges: list[tuple[int, int, float, Tensor, Tensor, float]] = []
         for (wa, wb) in sorted(pair_common):
             common_views = pair_common[(wa, wb)]
             if len(common_views) < 2:
                 continue
             poses_a = world_results[wa]["poses_w2c"]
-            tb_a: TrackBank = world_results[wa]["track_bank"]
+            tb_a: TrackBank = ov_banks[wa] if use_ooc_worlds else world_results[wa]["track_bank"]
             poses_b = world_results[wb]["poses_w2c"]
-            tb_b: TrackBank = world_results[wb]["track_bank"]
+            tb_b: TrackBank = ov_banks[wb] if use_ooc_worlds else world_results[wb]["track_bank"]
 
             pts_b_sh: list[Tensor] = []
             pts_a_sh: list[Tensor] = []
@@ -2294,6 +2509,11 @@ class HierarchicalWorldAligner:
                 bridge_edges.append((wa, wb, s_ab, R_ab, t_ab, float(n_inl)))
             except ValueError:
                 continue
+
+        if ov_banks:
+            ov_banks.clear()
+            gc.collect()
+            _trim_linux_heap()
 
         global_sim3 = optimize_sim3_pose_graph(
             len(world_results), bridge_edges, anchor_world=anchor_w, steps=100, lr=0.03
@@ -2356,17 +2576,71 @@ class HierarchicalWorldAligner:
         anchor_v0, anchor_v1 = world_results[anchor_w]["seed_pair"]
 
         # Merge tracks across stitched worlds & retriangulate cleanly in global coordinates!
-        global_tracks = merge_cross_world_tracks(
-            [wr["track_bank"] for wr in world_results],
-            global_sim3,
-            conn_list,
-            global_poses,
-            lambda vid: _focal_for_view(images, vid, use_f_override, dev),
-            px_thresh=max(2.5, 0.004 * float(images.width)),
-            max_rad=50.0,
-            retri_reproj_px=max(8.0, 0.010 * float(images.width)),
-            device=dev,
-        )
+        num_local_worlds = len(world_results)
+        focal_sweep_px_anc = float(world_results[anchor_w].get("focal_sweep_px", meta_anc.fx_init))
+        tr_store_dev = torch.device("cpu") if v >= 256 else dev
+        tr_feat_dtype = torch.float16 if v >= 256 else None
+        if use_ooc_worlds:
+            world_ckpts = [wr["ckpt_path"] for wr in world_results]
+            world_results.clear()
+            gc.collect()
+            _trim_linux_heap()
+            global_tracks = merge_cross_world_tracks(
+                None,
+                global_sim3,
+                conn_list,
+                global_poses,
+                lambda vid: _focal_for_view(images, vid, use_f_override, dev),
+                px_thresh=max(2.5, 0.004 * float(images.width)),
+                max_rad=50.0,
+                retri_reproj_px=max(8.0, 0.010 * float(images.width)),
+                device=dev,
+                world_track_loader=lambda wi: _load_world_track_bank(
+                    world_ckpts[wi], tr_store_dev, feat_dtype=tr_feat_dtype
+                ),
+                consume_inputs=True,
+                track_storage_device=tr_store_dev,
+                feat_dtype=tr_feat_dtype,
+            )
+        else:
+            global_tracks = merge_cross_world_tracks(
+                [wr["track_bank"] for wr in world_results],
+                global_sim3,
+                conn_list,
+                global_poses,
+                lambda vid: _focal_for_view(images, vid, use_f_override, dev),
+                px_thresh=max(2.5, 0.004 * float(images.width)),
+                max_rad=50.0,
+                retri_reproj_px=max(8.0, 0.010 * float(images.width)),
+                device=dev,
+                consume_inputs=(v >= 256),
+                track_storage_device=tr_store_dev,
+                feat_dtype=tr_feat_dtype,
+            )
+            world_results.clear()
+            gc.collect()
+            _trim_linux_heap()
+
+        if stage1_offloaded and stage1_ckpt is not None and stage1_ckpt.is_file():
+            missing_views = [u for u in range(v) if u not in admitted_set]
+            s1_re = torch.load(stage1_ckpt, map_location="cpu", weights_only=False)
+            raw_edges = s1_re.pop("edges")
+            if missing_views:
+                raw_enc_re = s1_re.pop("encoded")
+                sub_raw_enc = [raw_enc_re[u] for u in missing_views]
+                del raw_enc_re
+                restored_enc = _deserialize_encoded_views(sub_raw_enc, dev=dev, compact=compact, consume=True)
+                del sub_raw_enc
+                for u_m, ev_m in zip(missing_views, restored_enc):
+                    encoded[u_m] = ev_m
+            del s1_re
+            gc.collect()
+            _trim_linux_heap()
+            edges = _deserialize_edges(raw_edges, store_dev=store_dev, consume=True)
+            del raw_edges
+            gc.collect()
+            _trim_linux_heap()
+
         n_em, n_eo = fuse_cross_world_edges(
             global_tracks,
             edges,
@@ -2382,7 +2656,12 @@ class HierarchicalWorldAligner:
         )
 
         # Canonical scale calibration on stitched global world
-        _, all_xyz_g, _ = global_tracks.all_active(device=dev)
+        tids_norm = [tid for tid, tr in enumerate(global_tracks.tracks) if tr is not None]
+        all_xyz_g = (
+            torch.stack([global_tracks.tracks[t].xyz for t in tids_norm], dim=0).to(dev, dtype=torch.float32)
+            if tids_norm
+            else torch.zeros((0, 3), device=dev, dtype=torch.float32)
+        )
         cam_centers = torch.stack(
             [-(global_poses[vid][:3, :3].t() @ global_poses[vid][:3, 3]) for vid in admitted_sorted], dim=0
         )
@@ -2393,9 +2672,13 @@ class HierarchicalWorldAligner:
             Rg = Tg[:3, :3]
             tg = (Tg[:3, 3] + Rg @ center) / base_u
             global_poses[vid] = se3_from_rt(Rg, tg)
-        for tr in global_tracks.tracks:
-            if tr is not None:
-                tr.xyz = ((tr.xyz - center) / base_u).detach()
+        if tids_norm:
+            global_tracks.update_xyz_batch(tids_norm, ((all_xyz_g - center) / base_u).detach())
+        del all_xyz_g, tids_norm
+        global_tracks._view_obs_cache.clear()
+        global_tracks._all_active_cache = None
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
 
         ext = max(1.0, float(cal.extent_unit.item()) / base_u)
         if len(admitted_sorted) >= 2:
@@ -2406,6 +2689,8 @@ class HierarchicalWorldAligner:
         do_focal_ba = getattr(meta_anc, "focal_source", "default") == "default" and len(admitted_sorted) >= 12 and min_dot <= 0.707
 
         f_scale_box: list[float] = []
+        t_ba1 = perf_counter()
+        f_before_ba1 = use_f_override if use_f_override is not None else float(meta_anc.fx_init)
         ba_reproj = self.local_aligner._run_sparse_ba(
             global_poses,
             images,
@@ -2427,6 +2712,11 @@ class HierarchicalWorldAligner:
             calibrated_focal = max(0.45 * float(images.width), min(2.0 * float(images.width), calibrated_focal * float(f_scale_box[0])))
             if use_f_override is not None:
                 use_f_override = calibrated_focal
+        print(
+            f"[Stage 2/3 GlobalBA1] views={len(admitted_set)} | reproj_px={ba_reproj * f_before_ba1:.2f} | "
+            f"f={calibrated_focal:.1f}px ({perf_counter() - t_ba1:.1f}s)",
+            flush=True,
+        )
 
         n_em2, n_eo2 = fuse_cross_world_edges(
             global_tracks,
@@ -2543,9 +2833,12 @@ class HierarchicalWorldAligner:
                                     obs_kp_n[u_rec] = ku_i
                                 global_tracks.add_track(
                                     _Track(
-                                        xyz=pts_tri[mi].detach(),
-                                        feat=feat_t.detach(),
-                                        obs={a_rec: pa_r[mi].detach(), u_rec: pu_r[mi].detach()},
+                                        xyz=pts_tri[mi].to(tr_store_dev).detach(),
+                                        feat=feat_t.to(device=tr_store_dev, dtype=(tr_feat_dtype or feat_t.dtype)).detach(),
+                                        obs={
+                                            a_rec: pa_r[mi].to(tr_store_dev).detach(),
+                                            u_rec: pu_r[mi].to(tr_store_dev).detach(),
+                                        },
                                         obs_kp=obs_kp_n,
                                     )
                                 )
@@ -2556,6 +2849,26 @@ class HierarchicalWorldAligner:
             if n_rec_tot > 0:
                 print(f"[Stage 2/3 GlobalRecovery] recovered={n_rec_tot}", flush=True)
 
+        if v >= 256:
+            edges.clear()
+            for ev in encoded:
+                ev.sift_xy = None
+                ev.sift_desc = None
+                ev.sift_score = None
+                ev.sift_global = None
+                ev.feat4 = None
+                ev.feat2 = None
+                ev.scope4 = None
+                ev.kpts_xy_lo = None
+                ev.kpts_feat_lo = None
+                ev.kpts_scope_lo = None
+            global_tracks._view_obs_cache.clear()
+            global_tracks._all_active_cache = None
+            gc.collect()
+            _trim_linux_heap()
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
+
         retriangulate_tracks(
             global_tracks,
             global_poses,
@@ -2565,8 +2878,14 @@ class HierarchicalWorldAligner:
             max_rad=12.0 * ext,
             device=dev,
         )
+        global_tracks._view_obs_cache.clear()
+        global_tracks._all_active_cache = None
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
 
         f_scale_box2: list[float] = []
+        t_ba2 = perf_counter()
+        f_before_ba2 = use_f_override if use_f_override is not None else calibrated_focal
         ba_reproj = self.local_aligner._run_sparse_ba(
             global_poses,
             images,
@@ -2586,10 +2905,16 @@ class HierarchicalWorldAligner:
         )
         if do_focal_ba and f_scale_box2:
             calibrated_focal = max(0.45 * float(images.width), min(2.0 * float(images.width), calibrated_focal * float(f_scale_box2[0])))
+        print(
+            f"[Stage 2/3 GlobalBA2] views={len(admitted_set)} | reproj_px={ba_reproj * f_before_ba2:.2f} | "
+            f"f={calibrated_focal:.1f}px ({perf_counter() - t_ba2:.1f}s)",
+            flush=True,
+        )
 
         # Build unified global JSTPLatentGaussianField from refined tracks
-        tr_tids_all, tr_xyz_fin, _ = global_tracks.all_active(device=dev)
-        if tr_xyz_fin.size(0) == 0:
+        num_global_tracks = len(global_tracks)
+        tr_tids_all = [tid for tid, tr in enumerate(global_tracks.tracks) if tr is not None]
+        if not tr_tids_all:
             tr_xyz_fin = torch.zeros((64, 3), device=dev, dtype=torch.float32)
             tr_active_ids = []
         else:
@@ -2603,12 +2928,14 @@ class HierarchicalWorldAligner:
                 self.cfg.max_gaussians // 2 if self.cfg.max_gaussians >= 128 else self.cfg.max_gaussians,
                 seed_cap,
             )
-            if tr_xyz_fin.size(0) > max_seed_g:
-                stride_g = max(1, tr_xyz_fin.size(0) // max_seed_g)
-                tr_xyz_fin = tr_xyz_fin[::stride_g][:max_seed_g]
+            if len(tr_tids_all) > max_seed_g:
+                stride_g = max(1, len(tr_tids_all) // max_seed_g)
                 tr_active_ids = tr_tids_all[::stride_g][:max_seed_g]
             else:
                 tr_active_ids = tr_tids_all
+            tr_xyz_fin = torch.stack([global_tracks.tracks[tid].xyz for tid in tr_active_ids], dim=0).to(
+                dev, dtype=torch.float32
+            )
 
         seed_cols = torch.full((tr_xyz_fin.size(0), 3), 0.5, device=dev, dtype=torch.float32)
         if tr_active_ids:
@@ -2618,12 +2945,26 @@ class HierarchicalWorldAligner:
                 if tr is not None and tr.obs:
                     v_obs = next(iter(tr.obs.keys()))
                     by_view.setdefault(v_obs, []).append((out_idx, tr.obs[v_obs]))
-            for v_obs, reqs in by_view.items():
+            for idx_cv, (v_obs, reqs) in enumerate(by_view.items()):
                 img_v = images.get_rgb(v_obs, "full", dev)
                 pxs = torch.stack([px for _, px in reqs], dim=0).to(dev)
                 cols = _sample_rgb_at_px(img_v, pxs)
                 out_indices = torch.tensor([oid for oid, _ in reqs], device=dev, dtype=torch.long)
                 seed_cols[out_indices] = cols
+                if v >= 256 and hasattr(images, "clear_ram_cache") and (idx_cv + 1) % 64 == 0:
+                    images.clear_ram_cache()
+            if v >= 256 and hasattr(images, "clear_ram_cache"):
+                images.clear_ram_cache()
+                gc.collect()
+                _trim_linux_heap()
+        if v >= 256:
+            global_tracks.tracks.clear()
+            global_tracks.view_to_tracks.clear()
+            global_tracks.kp_to_track.clear()
+            global_tracks._view_obs_cache.clear()
+            global_tracks._all_active_cache = None
+            gc.collect()
+            _trim_linux_heap()
 
         gen_cpu = torch.Generator(device="cpu").manual_seed(self.cfg.seed)
         n_shell = min(192, max(64, self.cfg.max_gaussians // 16))
@@ -2690,16 +3031,16 @@ class HierarchicalWorldAligner:
             rejected_views=rejected,
             reserve_events=total_reserve,
             loop_closures=total_loops,
-            num_tracks=len(global_tracks),
+            num_tracks=num_global_tracks,
             seed_pair=(anchor_v0, anchor_v1),
             sensory_stats=sensory_stats,
             per_view_status=per_view_status,
             ba_median_reproj_norm=round(ba_reproj, 5),
-            num_local_worlds=len(world_results),
+            num_local_worlds=num_local_worlds,
             ba_median_reproj_px=round(ba_reproj * calibrated_focal, 3),
             stage1_seconds=round(dt_s1, 2),
             stage2_seconds=round(dt_s2, 2),
             calibrated_focal_px=round(calibrated_focal, 2),
-            focal_sweep_px=round(float(world_results[anchor_w].get("focal_sweep_px", meta_anc.fx_init)), 2),
+            focal_sweep_px=round(focal_sweep_px_anc, 2),
         )
         return field, encoder, cal, tape, report

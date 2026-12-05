@@ -123,10 +123,12 @@ def compute_auto_profile(
     use_amp = cc_major >= 7
     amp_dtype = torch.bfloat16 if cc_major >= 8 else (torch.float16 if use_amp else torch.float32)
     io_workers = min(16, max(2, cpu_count))
+    gpu_cache_cap = 20480.0 if vram_gb >= 70.0 else (10240.0 if vram_gb >= 36.0 else 4096.0)
+    gpu_cache_frac = 0.23 if vram_gb >= 36.0 else 0.18
     gpu_image_cache_mb = (
         int(cfg.gpu_image_cache_mb)
         if cfg.gpu_image_cache_mb > 0
-        else int(min(4096.0, max(256.0, vram_gb * 1024.0 * 0.18)))
+        else int(min(gpu_cache_cap, max(256.0, vram_gb * 1024.0 * gpu_cache_frac)))
     )
 
     sens_cap = 32 if vram_gb >= 36.0 else (24 if vram_gb >= 22.0 else (16 if vram_gb >= 14.0 else 12))
@@ -158,7 +160,10 @@ def compute_auto_profile(
         eff_g = blk_g if (n_blk == 0 or n_blk > 1) else max_g
         g_gb = max(0.0, float(eff_g) / 1_000_000.0)
         sm_cap = max(2, min(16, sm_count // 10))
-        vram_cap = max(2, int((vram_gb * 0.36) / max(0.25, px_mp * 0.9 + 0.45 * g_gb)))
+        est_img_cache_gb = (float(max(1, num_views)) * float(width * height) * 3.0 * 1.625) / (1024.0 ** 3)
+        resident_cache_gb = est_img_cache_gb if (gpu_image_cache_mb > 0 and est_img_cache_gb * 1024.0 <= float(gpu_image_cache_mb)) else 0.0
+        avail_vram_gb = max(4.0, vram_gb - resident_cache_gb)
+        vram_cap = max(2, int((avail_vram_gb * 0.36) / max(0.25, px_mp * 0.9 + 0.45 * g_gb)))
         consolidate_cam_batch = max(2, min(sm_cap, vram_cap))
     else:
         consolidate_cam_batch = 1

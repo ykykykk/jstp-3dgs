@@ -36,7 +36,7 @@ def _to_device_image_set(items: list["ImageItem"], width: int, height: int, dev:
     ]
     return ImageSet(items=moved, width=width, height=height, device=dev)
 
-from ..aligner import LocalWorldAligner
+from ..aligner import LocalWorldAligner, _PairEdge, estimate_focal_from_fundamental_edges
 from ..config import get_preset_config
 from ..consolidator import JointConsolidator, preserve_adam_after_adc
 from ..data import ImageItem, ImageSet
@@ -2382,6 +2382,7 @@ def _check_hardware_auto_profile_batched_render_and_trackbank_equiv() -> None:
     assert p_a100.amp_dtype == torch.bfloat16 and p_h100.amp_dtype == torch.bfloat16
     assert p_h100.consolidate_cam_batch >= p_a100.consolidate_cam_batch >= p_3090.consolidate_cam_batch >= p_t4.consolidate_cam_batch >= 2
     assert p_t4.consolidate_cam_batch >= p_4k.consolidate_cam_batch >= 2
+    assert p_h100.gpu_image_cache_mb >= p_a100.gpu_image_cache_mb > p_3090.gpu_image_cache_mb >= p_t4.gpu_image_cache_mb > 0
 
     # Multi-view batched rendering + SSIM + gradient equivalence against single-view
     rgbs, poses, K_s, scene = _make_textured_orbit_scene(num_valid=4, width=32, height=24, include_junk=False, seed=38)
@@ -4086,6 +4087,374 @@ def _check_cross_world_overlap_fusion_cpu_ckpt_and_rgb_mode() -> None:
             nn_dist = torch.cdist(dec["means"], pts).min(dim=-1).values.max()
             assert float(nn_dist.item()) < 2e-2, f"Max compressed position error {nn_dist.item()} for N={n_cnt}"
 
+        # Also test down-exporting SH3 (15 bands) -> sh_degree=1 (3 bands) channel-major memmap slice
+        sh3_n = 300
+        pts3 = (torch.rand((sh3_n, 3), dtype=torch.float32) - 0.5) * 2.0
+        q3 = F.normalize(torch.randn((sh3_n, 4), dtype=torch.float32), dim=-1)
+        ls3 = torch.rand((sh3_n, 3), dtype=torch.float32) * 2.0 - 3.5
+        op3 = torch.randn((sh3_n, 1), dtype=torch.float32)
+        dc3 = torch.randn((sh3_n, 1, 3), dtype=torch.float32) * 0.4
+        rest3 = torch.randn((sh3_n, 15, 3), dtype=torch.float32) * 0.25
+        src3_p = Path(tmp) / "src_sh3.ply"
+        dst1_p = Path(tmp) / "dst_sh1.compressed.ply"
+        save_standard_ply(src3_p, {"means": pts3, "quats": q3, "log_scales": ls3, "opacity_logits": op3, "sh_dc": dc3, "sh_rest": rest3})
+        export_compressed_ply(src3_p, dst1_p, chunk_size=256, sh_degree=1)
+        dec1 = load_compressed_ply(dst1_p, device=torch.device("cpu"))
+        assert dec1["sh_rest"].shape == (sh3_n, 3, 3)
+        nn_idx = torch.cdist(dec1["means"], pts3).argmin(dim=-1)
+        sh_diff = float((dec1["sh_rest"] - rest3[nn_idx, :3, :]).abs().max().item())
+        assert sh_diff < 0.05, f"SH3->SH1 memmap compressed export mismatch: max_err={sh_diff}"
+
+
+def _check_giga_sparse_ba_pcg_prim_sim3_and_ram_cache() -> None:
+    import tempfile
+    from pathlib import Path
+    import numpy as np
+    from PIL import Image
+
+    from ..aligner.ba_lm import _solve_schur_spd, lm_bundle_adjustment
+    from ..config import get_preset_config
+    from ..data import load_image_set
+    from ..geometry import optimize_sim3_pose_graph, se3_from_rt
+
+    dev = _verify_device()
+
+    # 1. Verify _solve_schur_spd 6x6 block-Jacobi PCG matches exact Cholesky solve
+    torch.manual_seed(123)
+    c_free = 12
+    n_intr = 1
+    k_cam = 6 * c_free + n_intr
+    A_rand = torch.randn((k_cam, k_cam), device=dev, dtype=torch.float64) * 0.05
+    S_mat = A_rand @ A_rand.t() + torch.eye(k_cam, device=dev, dtype=torch.float64) * 2.0
+    g_rhs = torch.randn((k_cam,), device=dev, dtype=torch.float64)
+    ar6 = torch.arange(6, device=dev, dtype=torch.long)
+    dofs6 = torch.arange(c_free, device=dev, dtype=torch.long).unsqueeze(1) * 6 + ar6.unsqueeze(0)
+    x_pcg = _solve_schur_spd(S_mat, g_rhs, c_free, dofs6, pcg_thresh=0, max_pcg_iters=250)
+    x_exact = torch.linalg.solve(S_mat, g_rhs)
+    assert float((x_pcg - x_exact).abs().max().item()) < 1e-5, "Block-Jacobi PCG diverged from exact SPD solve"
+
+    # Verify lm_bundle_adjustment with camera-locality point permutation + sparse-chunk Schur converges cleanly
+    n_cams = 10
+    poses_gt = {
+        i: se3_from_rt(torch.eye(3, device=dev), torch.tensor([-0.25 * i, 0.05 * ((i % 3) - 1), 0.0], device=dev))
+        for i in range(n_cams)
+    }
+    pts_gt = torch.cat(
+        (
+            torch.rand((80, 2), device=dev) * 2.0 - 1.0,
+            torch.rand((80, 1), device=dev) * 1.5 + 3.0,
+        ),
+        dim=-1,
+    )
+    obs_v: list[int] = []
+    obs_p: list[int] = []
+    obs_uv: list[Tensor] = []
+    for p_i in range(80):
+        c_start = (p_i * n_cams) // 80
+        for ci in range(max(0, c_start - 1), min(n_cams, c_start + 3)):
+            Tp = poses_gt[ci]
+            pc = Tp[:3, :3] @ pts_gt[p_i] + Tp[:3, 3]
+            if float(pc[2].item()) > 0.5:
+                obs_v.append(ci)
+                obs_p.append(p_i)
+                obs_uv.append(pc[:2] / pc[2])
+    poses_noisy = {
+        i: (
+            poses_gt[i]
+            if i == 0
+            else se3_from_rt(
+                poses_gt[i][:3, :3],
+                poses_gt[i][:3, 3] + torch.tensor([0.04 * ((i % 2) * 2 - 1), -0.02, 0.02], device=dev),
+            )
+        )
+        for i in range(n_cams)
+    }
+    pts_noisy = pts_gt + 0.04 * torch.randn_like(pts_gt)
+    poses_ref, pts_ref, med_rep = lm_bundle_adjustment(
+        poses_noisy,
+        pts_noisy,
+        obs_v,
+        torch.tensor(obs_p, device=dev, dtype=torch.long),
+        torch.stack(obs_uv, dim=0),
+        anchor_view=0,
+        scale_ref_view=1,
+        max_iters=15,
+        optimize_focal=False,
+        optimize_distortion=False,
+    )
+    assert med_rep < 1e-4 and len(poses_ref) == n_cams and pts_ref.shape == pts_gt.shape, f"BA reproj too high: {med_rep}"
+
+    # 2. Prim's max-weight spanning tree in optimize_sim3_pose_graph ignores weak corrupted shortcut (w=1)
+    R_id = torch.eye(3, device=dev, dtype=torch.float32)
+    ang = math.radians(25.0)
+    R_bad = torch.tensor(
+        [[math.cos(ang), -math.sin(ang), 0.0], [math.sin(ang), math.cos(ang), 0.0], [0.0, 0.0, 1.0]],
+        device=dev,
+        dtype=torch.float32,
+    )
+    # Chain 0 <- 1 <- 2 <- 3 with high weight=500 and ground-truth translations along +x (scale=1, R=I)
+    edges_sim3 = [
+        (0, 1, 1.0, R_id, torch.tensor([1.0, 0.0, 0.0], device=dev), 500.0),
+        (1, 2, 1.0, R_id, torch.tensor([1.0, 0.0, 0.0], device=dev), 500.0),
+        (2, 3, 1.0, R_id, torch.tensor([1.0, 0.0, 0.0], device=dev), 500.0),
+        # Corrupted weak edge between 0 and 3: Prim avoids initializing from it, Huber ignores residual!
+        (0, 3, 2.2, R_bad, torch.tensor([-4.0, 3.0, 2.0], device=dev), 1.0),
+    ]
+    sim3_out = optimize_sim3_pose_graph(4, edges_sim3, anchor_world=0, steps=60, lr=0.03)
+    s3, R3, t3 = sim3_out[3]
+    assert abs(s3 - 1.0) < 0.03, f"Prim Sim3 scale corrupted by weak edge: {s3}"
+    assert float((R3 - R_id).abs().max().item()) < 0.04, f"Prim Sim3 rotation corrupted: {R3}"
+    assert float((t3 - torch.tensor([3.0, 0.0, 0.0], device=dev)).norm().item()) < 0.08, f"Prim Sim3 trans corrupted: {t3}"
+
+    # 3. StreamingImageStore.warm_ram_cache populates LRU in RAM with zero misses on sample_rgb_batch
+    with tempfile.TemporaryDirectory() as tmp:
+        img_d = Path(tmp) / "imgs"
+        img_d.mkdir(parents=True, exist_ok=True)
+        for k in range(4):
+            arr = np.full((32, 48, 3), 40 * (k + 1), dtype=np.uint8)
+            Image.fromarray(arr).save(img_d / f"im_{k:02d}.jpg", quality=95)
+        store = load_image_set(img_d, width=48, height=32, device=dev, streaming=True, cache_ram_mb=32)
+        ram_info = store.warm_ram_cache(io_workers=2)
+        assert ram_info["cached_in_ram"] is True and ram_info["num_images"] == 4
+        misses_before = int(store.lru_misses)
+        batch_t = store.sample_rgb_batch([0, 1, 2, 3], scale="full", device=dev)
+        assert batch_t.shape == (4, 32, 48, 3)
+        assert int(store.lru_misses) == misses_before, f"Expected 0 extra LRU misses after warm_ram_cache, got {store.lru_misses - misses_before}"
+        freed_bytes = store.clear_ram_cache()
+        assert freed_bytes > 0 and store.cache_bytes == 0, f"clear_ram_cache failed: freed={freed_bytes}, cache_bytes={store.cache_bytes}"
+
+    # 4. PRESETS["giga"] contract
+    giga = get_preset_config("giga")
+    assert giga.num_spatial_blocks == 8
+    assert giga.block_max_gaussians == 1_400_000
+    assert giga.max_gaussians == 11_200_000
+    assert giga.cache_ram_mb == 16384
+    assert giga.sh_degree == 3
+    assert giga.mcmc_relocate is True
+
+    # 5. Out-of-core checkpoint world loader + streaming merge_cross_world_tracks parity
+    from ..aligner.local_world import _load_world_track_bank
+    from ..aligner.tracks import TrackBank, _Track, merge_cross_world_tracks
+
+    K_m = torch.tensor([[80.0, 0.0, 40.0], [0.0, 80.0, 30.0], [0.0, 0.0, 1.0]], device=dev, dtype=torch.float32)
+
+    def _proj_m(T_m: Tensor, X_m: Tensor) -> Tensor:
+        pc = T_m[:3, :3] @ X_m + T_m[:3, 3]
+        return torch.stack((80.0 * pc[0] / pc[2] + 40.0, 80.0 * pc[1] / pc[2] + 30.0))
+
+    Tm0 = torch.eye(4, device=dev, dtype=torch.float32)
+    Tm1 = se3_from_rt(torch.eye(3, device=dev, dtype=torch.float32), torch.tensor([-0.6, 0.0, 0.0], device=dev))
+    Tm2 = se3_from_rt(torch.eye(3, device=dev, dtype=torch.float32), torch.tensor([-1.2, 0.05, 0.0], device=dev))
+    Xa = torch.tensor([0.1, -0.05, 3.2], device=dev, dtype=torch.float32)
+    Xb = torch.tensor([-0.2, 0.15, 3.6], device=dev, dtype=torch.float32)
+    Xc = torch.tensor([0.35, 0.2, 3.4], device=dev, dtype=torch.float32)
+    fa = F.normalize(torch.tensor([1.0, 0.2, 0.0, 0.0], device=dev), dim=0)
+    fb = F.normalize(torch.tensor([0.0, 1.0, 0.3, 0.0], device=dev), dim=0)
+    fc = F.normalize(torch.tensor([0.0, 0.0, 1.0, 0.2], device=dev), dim=0)
+
+    tb_a = TrackBank()
+    tb_a.add_track(_Track(xyz=Xa.clone(), feat=fa.clone(), obs={0: _proj_m(Tm0, Xa), 1: _proj_m(Tm1, Xa)}, obs_kp={0: 10, 1: 20}))
+    tb_a.add_track(_Track(xyz=Xb.clone(), feat=fb.clone(), obs={0: _proj_m(Tm0, Xb), 1: _proj_m(Tm1, Xb)}, obs_kp={0: 11, 1: 21}))
+    tb_b = TrackBank()
+    tb_b.add_track(_Track(xyz=Xa.clone(), feat=fa.clone(), obs={1: _proj_m(Tm1, Xa), 2: _proj_m(Tm2, Xa)}, obs_kp={1: 20, 2: 30}))
+    tb_b.add_track(_Track(xyz=Xc.clone(), feat=fc.clone(), obs={1: _proj_m(Tm1, Xc), 2: _proj_m(Tm2, Xc)}, obs_kp={1: 22, 2: 32}))
+
+    ident_s = (1.0, torch.eye(3, device=dev, dtype=torch.float32), torch.zeros(3, device=dev, dtype=torch.float32))
+    g_poses = {0: Tm0, 1: Tm1, 2: Tm2}
+    ref_merged = merge_cross_world_tracks(
+        [tb_a, tb_b],
+        [ident_s, ident_s],
+        [0, 1],
+        g_poses,
+        lambda _v: K_m,
+        px_thresh=2.5,
+        max_rad=50.0,
+        device=dev,
+    )
+    with tempfile.TemporaryDirectory() as tmp_w:
+        ckpts: list[Path] = []
+        for wi_c, tb_c in enumerate((tb_a, tb_b)):
+            cp = Path(tmp_w) / f"world_{wi_c:03d}.pt"
+            torch.save(
+                {
+                    "subset": [0, 1] if wi_c == 0 else [1, 2],
+                    "tracks": [
+                        (tr.xyz.cpu(), tr.feat.cpu(), {int(k): px.cpu() for k, px in tr.obs.items()}, dict(tr.obs_kp))
+                        for tr in tb_c.tracks
+                        if tr is not None
+                    ],
+                },
+                cp,
+            )
+            ckpts.append(cp)
+        tb_ov = _load_world_track_bank(ckpts[0], torch.device("cpu"), only_views={1}, feat_dtype=torch.float16)
+        assert len(tb_ov) == 2 and all(set(tr.obs.keys()) == {1} for tr in tb_ov.tracks if tr is not None)
+        ooc_merged = merge_cross_world_tracks(
+            None,
+            [ident_s, ident_s],
+            [0, 1],
+            g_poses,
+            lambda _v: K_m,
+            px_thresh=2.5,
+            max_rad=50.0,
+            device=dev,
+            world_track_loader=lambda wi: _load_world_track_bank(ckpts[wi], torch.device("cpu"), feat_dtype=torch.float16),
+            consume_inputs=True,
+            track_storage_device=torch.device("cpu"),
+            feat_dtype=torch.float16,
+        )
+        assert len(ooc_merged) == len(ref_merged) == 3, f"Track count mismatch: {len(ooc_merged)} vs {len(ref_merged)}"
+        ref_sigs = sorted((tuple(sorted(tr.obs.keys())), tr.xyz.to(dev)) for tr in ref_merged.tracks if tr is not None)
+        ooc_sigs = sorted((tuple(sorted(tr.obs.keys())), tr.xyz.to(dev)) for tr in ooc_merged.tracks if tr is not None)
+        assert [s[0] for s in ref_sigs] == [s[0] for s in ooc_sigs] == [(0, 1), (0, 1, 2), (1, 2)]
+        max_xyz_diff = max(float((rs[1] - os_[1]).abs().max().item()) for rs, os_ in zip(ref_sigs, ooc_sigs))
+        assert max_xyz_diff < 1e-4, f"Streaming merge xyz diff too large: {max_xyz_diff}"
+
+
+def _check_informative_edge_kruppa_focal_calibration() -> None:
+    """Verify Kruppa focal self-calibration ignores degenerate planar edges and locks true focal on tilted pairs."""
+    dev = _verify_device()
+    w, h, f_true = 1200, 900, 775.0
+    cx, cy = 0.5 * float(w), 0.5 * float(h)
+    K = torch.tensor([[f_true, 0.0, cx], [0.0, f_true, cy], [0.0, 0.0, 1.0]], device=dev, dtype=torch.float64)
+    K_inv = torch.linalg.inv(K)
+
+    def _skew(v: Tensor) -> Tensor:
+        return torch.tensor(
+            [[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]],
+            device=dev,
+            dtype=torch.float64,
+        )
+
+    def _make_F(rx: float, ry: float, rz: float, tx: float, ty: float, tz: float) -> Tensor:
+        R = rodrigues_to_mat(torch.tensor([rx, ry, rz], device=dev, dtype=torch.float64)).to(torch.float64)
+        t = torch.tensor([tx, ty, tz], device=dev, dtype=torch.float64)
+        F_mat = K_inv.t() @ _skew(t) @ R @ K_inv
+        return (F_mat / F_mat.norm().clamp_min(1e-12)).float()
+
+    edges: dict[tuple[int, int], _PairEdge] = {}
+    dummy_p = torch.zeros((4, 2), device=dev, dtype=torch.float32)
+    dummy_w = torch.ones((4,), device=dev, dtype=torch.float32)
+
+    # 60 high-inlier critical-motion degenerate edges (XY translation + Z yaw only, homography_ratio=0.98)
+    for idx in range(60):
+        ang_z = 0.15 * math.sin(0.37 * idx)
+        tx = 1.0 + 0.2 * math.cos(0.51 * idx)
+        ty = 0.3 * math.sin(0.73 * idx)
+        Fm = _make_F(0.0, 0.0, ang_z, tx, ty, 0.0)
+        edges[(idx * 2, idx * 2 + 1)] = _PairEdge(
+            i=idx * 2,
+            j=idx * 2 + 1,
+            pts_i_px=dummy_p,
+            pts_j_px=dummy_p,
+            pts_i_norm=dummy_p,
+            pts_j_norm=dummy_p,
+            weights=dummy_w,
+            beams=[],
+            F_mat=Fm,
+            num_inliers=400,
+            homography_ratio=0.98,
+        )
+
+    # 16 informative 3D tilted edges (pitch/roll + non-zero t_z), even with lower inliers and homography_ratio=1.0
+    for k in range(16):
+        rx = 0.35 * math.cos(0.41 * k + 0.2)
+        ry = 0.42 * math.sin(0.59 * k + 0.5)
+        rz = 0.22 * math.sin(0.29 * k)
+        tx = 0.9 * math.cos(0.33 * k)
+        ty = 0.7 * math.sin(0.47 * k)
+        tz = 0.6 + 0.25 * math.cos(0.61 * k)
+        Fm = _make_F(rx, ry, rz, tx, ty, tz)
+        edges[(1000 + k * 2, 1000 + k * 2 + 1)] = _PairEdge(
+            i=1000 + k * 2,
+            j=1000 + k * 2 + 1,
+            pts_i_px=dummy_p,
+            pts_j_px=dummy_p,
+            pts_i_norm=dummy_p,
+            pts_j_norm=dummy_p,
+            weights=dummy_w,
+            beams=[],
+            F_mat=Fm,
+            num_inliers=80,
+            homography_ratio=1.0,
+        )
+
+    f_est, f_cost = estimate_focal_from_fundamental_edges(edges, w, h, dev=dev)
+    rel_err = abs(f_est - f_true) / f_true
+    assert rel_err < 0.025, f"Informative-edge Kruppa failed: est={f_est:.2f} vs true={f_true:.2f} (rel={rel_err:.4f}, cost={f_cost:.4f})"
+
+
+def _check_kdtree_tilted_blocks_and_frustum_view_assign() -> None:
+    """Verify KD-tree partition balances 45-deg tilted slabs & frustum visibility localizes block cameras."""
+    from ..spatial import partition_scene_blocks
+
+    g = torch.Generator(device="cpu").manual_seed(49)
+    n_pts = 4000
+    x = torch.rand(n_pts, 1, generator=g) * 8.0 - 4.0
+    y = torch.rand(n_pts, 1, generator=g) * 7.0 - 3.5
+    z = -y + 0.05 * torch.randn(n_pts, 1, generator=g)
+    pts = torch.cat((x, y, z), dim=-1)
+
+    # 32 cameras distributed over the 45-deg tilted ground plane looking along -normal (0, 1/sqrt(2), 1/sqrt(2))
+    inv_s2 = 1.0 / math.sqrt(2.0)
+    z_axis = F.normalize(torch.tensor([0.0, inv_s2, inv_s2], dtype=torch.float32), dim=0)
+    x_axis = torch.tensor([1.0, 0.0, 0.0], dtype=torch.float32)
+    y_axis = torch.linalg.cross(z_axis, x_axis)
+    R_cam = torch.stack((x_axis, y_axis, z_axis), dim=0)  # rows are world axes in cam coords
+
+    poses: dict[int, Tensor] = {}
+    for ci in range(32):
+        ix = ci % 8
+        iy = ci // 8
+        cx_p = -3.5 + 1.0 * ix
+        cy_p = -3.0 + 2.0 * iy
+        cz_p = -cy_p
+        c_pos = torch.tensor([cx_p, cy_p, cz_p], dtype=torch.float32) - 1.8 * z_axis
+        T = torch.eye(4, dtype=torch.float32)
+        T[:3, :3] = R_cam
+        T[:3, 3] = -(R_cam @ c_pos)
+        poses[ci] = T
+
+    w_i, h_i = 400, 300
+    K = torch.tensor([[260.0, 0.0, 200.0], [0.0, 260.0, 150.0], [0.0, 0.0, 1.0]], dtype=torch.float32)
+    blocks = partition_scene_blocks(
+        pts,
+        poses,
+        num_blocks=8,
+        halo_ratio=0.15,
+        K=K,
+        image_size=(w_i, h_i),
+        min_vis_frac=0.02,
+    )
+    assert len(blocks) == 8
+
+    hit_counts = torch.zeros(n_pts, dtype=torch.long)
+    cnts: list[int] = []
+    view_cnts: list[int] = []
+    for b in blocks:
+        assert bool((b.interior_min < b.interior_max).all()), f"Invalid bounds on block {b.block_id}"
+        in_b = ((pts >= b.interior_min.view(1, 3)) & (pts < b.interior_max.view(1, 3))).all(dim=-1)
+        hit_counts += in_b.long()
+        cnts.append(int(in_b.sum().item()))
+        view_cnts.append(len(b.view_ids))
+
+        blk_pts = pts[in_b]
+        see_ok = 0
+        for vid in b.view_ids:
+            T_v = poses[vid]
+            pc = blk_pts @ T_v[:3, :3].t() + T_v[:3, 3]
+            zv = pc[:, 2]
+            uv = 260.0 * (pc[:, :2] / zv.clamp_min(1e-5).unsqueeze(-1)) + torch.tensor([200.0, 150.0])
+            vis_v = (zv > 0.05) & (uv[:, 0] >= 0.0) & (uv[:, 0] < w_i) & (uv[:, 1] >= 0.0) & (uv[:, 1] < h_i)
+            if float(vis_v.float().mean().item()) >= 0.01:
+                see_ok += 1
+        frac_see = float(see_ok) / float(max(1, len(b.view_ids)))
+        assert frac_see >= 0.90, f"Block {b.block_id} assigned non-seeing views: frac_see={frac_see:.2f}"
+
+    assert bool((hit_counts == 1).all()), "KD-tree partition must cover every point exactly once"
+    assert min(cnts) >= 420 and max(cnts) <= 580, f"Tilted slab counts imbalanced: {cnts}"
+    assert max(view_cnts) < 24 and min(view_cnts) >= 4, f"Frustum camera localization failed: {view_cnts}"
+
 
 _FAST_INVARIANTS = {
     "01_se3_exp_log_rodrigues_fd",
@@ -4114,6 +4483,9 @@ _FAST_INVARIANTS = {
     "44_cloud_viewer_orbit_and_compressed_ply",
     "45_cross_world_merge_and_mega_block_context",
     "46_cross_world_overlap_fusion_cpu_ckpt_and_rgb_mode",
+    "47_giga_sparse_ba_pcg_prim_sim3_and_ram_cache",
+    "48_informative_edge_kruppa_focal_calibration",
+    "49_kdtree_tilted_blocks_and_frustum_view_assign",
 }
 
 
@@ -4175,6 +4547,9 @@ def run_all_invariants(*, fast: bool = False, device: str = "cpu", only: str | N
         ("44_cloud_viewer_orbit_and_compressed_ply", _check_cloud_viewer_orbit_and_compressed_ply),
         ("45_cross_world_merge_and_mega_block_context", _check_cross_world_merge_and_mega_block_context),
         ("46_cross_world_overlap_fusion_cpu_ckpt_and_rgb_mode", _check_cross_world_overlap_fusion_cpu_ckpt_and_rgb_mode),
+        ("47_giga_sparse_ba_pcg_prim_sim3_and_ram_cache", _check_giga_sparse_ba_pcg_prim_sim3_and_ram_cache),
+        ("48_informative_edge_kruppa_focal_calibration", _check_informative_edge_kruppa_focal_calibration),
+        ("49_kdtree_tilted_blocks_and_frustum_view_assign", _check_kdtree_tilted_blocks_and_frustum_view_assign),
     ]
     tokens = [t.strip().lower() for t in only.split(",") if t.strip()] if only else []
     if fast and tokens:

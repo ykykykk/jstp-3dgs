@@ -1,6 +1,7 @@
 """Command-line interface for jstp_3dgs (verify, reconstruct, diagnose, view, render-orbit, compress-ply)."""
 import argparse
 from dataclasses import asdict
+import gc
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ from time import perf_counter
 import torch
 
 from .aligner import HierarchicalWorldAligner
+from .aligner.tracks import _trim_linux_heap
 from .config import PRESETS, get_preset_config
 from .consolidator import SpatialBlockConsolidator
 from .data import StreamingImageStore, load_image_set
@@ -135,9 +137,13 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
     configure_torch_backends(profile)
     print(format_profile_summary(profile), flush=True)
     gpu_cache_info = {"cached_on_gpu": False, "reason": "not_streaming", "bytes_mb": 0.0}
-    if isinstance(images, StreamingImageStore) and profile.gpu_image_cache_mb > 0:
-        gpu_cache_info = images.warm_gpu_cache(profile.gpu_image_cache_mb, io_workers=profile.io_workers)
-        print(f"[Data] warm_gpu_cache: {gpu_cache_info}", flush=True)
+    if isinstance(images, StreamingImageStore):
+        if profile.gpu_image_cache_mb > 0:
+            gpu_cache_info = images.warm_gpu_cache(profile.gpu_image_cache_mb, io_workers=profile.io_workers)
+            print(f"[Data] warm_gpu_cache: {gpu_cache_info}", flush=True)
+        if not gpu_cache_info.get("cached_on_gpu"):
+            ram_cache_info = images.warm_ram_cache(io_workers=profile.io_workers)
+            print(f"[Data] warm_ram_cache: {ram_cache_info}", flush=True)
 
     stage2_dir = out_dir / "stage2_alignment"
     stage2_ckpt = stage2_dir / "state.pt"
@@ -384,7 +390,11 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
     img_w = images.width
     img_h = images.height
     store_name = type(images).__name__
+    if hasattr(images, "clear_ram_cache"):
+        images.clear_ram_cache()
     del field, images
+    gc.collect()
+    _trim_linux_heap()
     if dev.type == "cuda":
         torch.cuda.empty_cache()
 
