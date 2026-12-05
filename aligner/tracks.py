@@ -604,6 +604,7 @@ def merge_cross_world_tracks(
     *,
     px_thresh: float = 2.5,
     max_rad: float = 15.0,
+    retri_reproj_px: float | None = None,
     device: torch.device | None = None,
 ) -> TrackBank:
     """Merge local world TrackBanks into global coordinates by unifying shared view/keypoint observations."""
@@ -614,6 +615,7 @@ def merge_cross_world_tracks(
 
     admitted_set = set(global_poses.keys())
     all_raw_tracks: list[_Track] = []
+    track_world: list[int] = []
     for wi in connected_worlds:
         tb_w = world_tracks_list[wi]
         sw, Rw, tw = sim3_transforms[wi]
@@ -635,6 +637,7 @@ def merge_cross_world_tracks(
                         obs_kp=kp_filt,
                     )
                 )
+                track_world.append(wi)
 
     n_tot = len(all_raw_tracks)
     if n_tot == 0:
@@ -671,23 +674,36 @@ def merge_cross_world_tracks(
                 else:
                     _union(prev, tid_r)
 
-    # 2. Sub-pixel + descriptor match in shared views (catches tracks without kp_idx or across worlds)
+    # 2. Sub-pixel + descriptor fallback ONLY across distinct worlds without exact kp_idx
+    # (never transitively collapse distinct same-world keypoints!)
+    sub_px = min(1.5, float(px_thresh))
     for vid, t_list in view_entries.items():
         if len(t_list) < 2:
+            continue
+        w_ids = torch.tensor([track_world[t] for t in t_list], device=dev, dtype=torch.long)
+        if int(w_ids.min().item()) == int(w_ids.max().item()):
+            continue
+        has_kp = torch.tensor(
+            [all_raw_tracks[t].obs_kp.get(vid, -1) >= 0 for t in t_list],
+            device=dev,
+            dtype=torch.bool,
+        )
+        if bool(has_kp.all().item()):
             continue
         pxs = torch.stack([all_raw_tracks[t].obs[vid] for t in t_list], dim=0)
         xyzs = torch.stack([all_raw_tracks[t].xyz for t in t_list], dim=0)
         feats = F.normalize(torch.stack([all_raw_tracks[t].feat for t in t_list], dim=0), dim=-1)
         scale_v = float((xyzs - xyzs.mean(dim=0)).norm(dim=-1).median().clamp_min(0.5).item())
         xyz_thr = 0.5 * scale_v
-        # Chunked to avoid memory blowup on crowded overlap views
         chunk = 512
         for c0 in range(0, len(t_list), chunk):
             c1 = min(len(t_list), c0 + chunk)
             d_px = torch.cdist(pxs[c0:c1], pxs)
             d_3d = torch.cdist(xyzs[c0:c1], xyzs)
             cos_f = feats[c0:c1] @ feats.t()
-            hits = (d_px < px_thresh) & (d_3d < xyz_thr) & (cos_f > 0.65)
+            cross_w = w_ids[c0:c1, None] != w_ids[None, :]
+            kp_gap = (~has_kp[c0:c1, None]) | (~has_kp[None, :])
+            hits = cross_w & kp_gap & (d_px < sub_px) & (d_3d < xyz_thr) & (cos_f > 0.78)
             ri, ci = hits.nonzero(as_tuple=True)
             for li, lj in zip(ri.tolist(), ci.tolist()):
                 gi = c0 + li
@@ -741,7 +757,7 @@ def merge_cross_world_tracks(
         global_poses,
         K_fn,
         min_parallax_deg=0.5,
-        max_reproj_px=max(4.0, px_thresh * 1.6),
+        max_reproj_px=(float(retri_reproj_px) if retri_reproj_px is not None else max(6.0, px_thresh * 2.0)),
         max_rad=max_rad,
         device=dev,
     )
@@ -759,7 +775,7 @@ def fuse_cross_world_edges(
     max_reproj_px: float = 6.0,
     device: torch.device | None = None,
 ) -> tuple[int, int]:
-    """Fuse disjoint cross-world feature matches into existing TrackBank landmarks."""
+    """Fuse disjoint & overlap-boundary cross-world matches into existing TrackBank landmarks."""
     dev = device or (next(iter(global_poses.values())).device if global_poses else torch.device("cpu"))
     if not global_poses or not edges:
         return 0, 0
@@ -774,7 +790,24 @@ def fuse_cross_world_edges(
             k_cache[vid] = k_m
         return k_m
 
-    def _reproj_ok(xyz: Tensor, vid: int, px: Tensor) -> bool:
+    max_px = float(max_reproj_px)
+    conflict_px = max(1.5, min(6.0, 0.5 * max_px))
+
+    def _batch_reproj_ok(xyzs: list[Tensor], vid: int, pxs: Tensor) -> list[bool]:
+        if not xyzs:
+            return []
+        T = t_cache[vid]
+        K = _get_K(vid)
+        X = torch.stack(xyzs, dim=0).to(dev, dtype=torch.float32)  # [M, 3]
+        p_cam = X @ T[:3, :3].t() + T[:3, 3]
+        z = p_cam[:, 2]
+        z_safe = torch.where(torch.isfinite(z) & (z > 0.05), z, torch.ones_like(z))
+        uv = (p_cam[:, :2] / z_safe.unsqueeze(-1)) @ K[:2, :2].t() + K[:2, 2]
+        err = (uv - pxs.to(dev, dtype=torch.float32)).norm(dim=-1)
+        ok = torch.isfinite(z) & (z > 0.05) & torch.isfinite(err) & (err <= max_px)
+        return ok.cpu().tolist()
+
+    def _reproj_ok_single(xyz: Tensor, vid: int, px: Tensor) -> bool:
         T = t_cache[vid]
         K = _get_K(vid)
         p_cam = T[:3, :3] @ xyz.to(dev, dtype=torch.float32) + T[:3, 3]
@@ -783,19 +816,30 @@ def fuse_cross_world_edges(
             return False
         uv = (K[:2, :2] @ (p_cam[:2] / z)) + K[:2, 2]
         err = float((uv - px.to(dev, dtype=torch.float32)).norm().item())
-        return math.isfinite(err) and err <= max_reproj_px
+        return math.isfinite(err) and err <= max_px
+
+    def _no_shared_view_conflict(tr_a: _Track, tr_b: _Track) -> bool:
+        shared_vs = set(tr_a.obs.keys()) & set(tr_b.obs.keys())
+        for sv in shared_vs:
+            d_sv = float((tr_a.obs[sv].to(dev, dtype=torch.float32) - tr_b.obs[sv].to(dev, dtype=torch.float32)).norm().item())
+            kpa = tr_a.obs_kp.get(sv, -1)
+            kpb = tr_b.obs_kp.get(sv, -1)
+            if kpa >= 0 and kpb >= 0 and kpa != kpb and d_sv > 1.5:
+                return False
+            if d_sv > conflict_px:
+                return False
+        return True
 
     world_sets: dict[int, set[int]] = {vid: set(w_ids) for vid, w_ids in view_to_worlds.items()}
     n_merged = 0
     n_obs_added = 0
-    max_px = float(max_reproj_px)
 
     for (i, j) in sorted(edges):
         if i not in global_poses or j not in global_poses:
             continue
         wi_set = world_sets.get(i)
         wj_set = world_sets.get(j)
-        if wi_set is not None and wj_set is not None and not wi_set.isdisjoint(wj_set):
+        if wi_set is not None and wj_set is not None and wi_set == wj_set and len(wi_set) == 1:
             continue
         edge = edges[(i, j)]
         if edge.idx_i is None or edge.idx_j is None or edge.idx_i.numel() == 0:
@@ -806,6 +850,13 @@ def fuse_cross_world_edges(
         px_i_all = edge.pts_i_px.to(dev, dtype=torch.float32)
         px_j_all = edge.pts_j_px.to(dev, dtype=torch.float32)
         n_m = min(len(ki_list), len(kj_list), int(px_i_all.size(0)), int(px_j_all.size(0)))
+
+        # Pre-filter candidates and batch-check projections in 2 vectorized ops per edge
+        cand_rows: list[tuple[int, int, int, int]] = []  # (m_idx, ki, kj, kind: 0=both, 1=add_j, 2=add_i)
+        xyz_need_j: list[Tensor] = []
+        m_need_j: list[int] = []
+        xyz_need_i: list[Tensor] = []
+        m_need_i: list[int] = []
 
         for m_idx in range(n_m):
             ki = int(ki_list[m_idx])
@@ -820,19 +871,72 @@ def fuse_cross_world_edges(
                 tid_i = None
             if tr_j is None:
                 tid_j = None
+            if tid_i is not None and tid_j is not None:
+                if tid_i != tid_j:
+                    cand_rows.append((m_idx, ki, kj, 0))
+                    xyz_need_j.append(tr_i.xyz)
+                    m_need_j.append(m_idx)
+                    xyz_need_i.append(tr_j.xyz)
+                    m_need_i.append(m_idx)
+            elif tid_i is not None and tr_i is not None:
+                if j not in tr_i.obs:
+                    cand_rows.append((m_idx, ki, kj, 1))
+                    xyz_need_j.append(tr_i.xyz)
+                    m_need_j.append(m_idx)
+            elif tid_j is not None and tr_j is not None:
+                if i not in tr_j.obs:
+                    cand_rows.append((m_idx, ki, kj, 2))
+                    xyz_need_i.append(tr_j.xyz)
+                    m_need_i.append(m_idx)
+
+        if not cand_rows:
+            continue
+
+        ok_j_map: dict[int, bool] = {}
+        if xyz_need_j:
+            m_j_t = torch.tensor(m_need_j, device=dev, dtype=torch.long)
+            ok_j_list = _batch_reproj_ok(xyz_need_j, j, px_j_all[m_j_t])
+            ok_j_map = dict(zip(m_need_j, ok_j_list))
+        ok_i_map: dict[int, bool] = {}
+        if xyz_need_i:
+            m_i_t = torch.tensor(m_need_i, device=dev, dtype=torch.long)
+            ok_i_list = _batch_reproj_ok(xyz_need_i, i, px_i_all[m_i_t])
+            ok_i_map = dict(zip(m_need_i, ok_i_list))
+
+        for m_idx, ki, kj, kind in cand_rows:
+            if kind == 0:
+                if not (ok_j_map.get(m_idx, False) and ok_i_map.get(m_idx, False)):
+                    continue
+            elif kind == 1:
+                if not ok_j_map.get(m_idx, False):
+                    continue
+            else:
+                if not ok_i_map.get(m_idx, False):
+                    continue
+
+            # Re-resolve live track IDs since earlier candidates in the same edge may mutate TrackBank
+            tid_i = track_bank.kp_to_track.get((i, ki))
+            tid_j = track_bank.kp_to_track.get((j, kj))
+            tr_i = track_bank.tracks[tid_i] if (tid_i is not None and 0 <= tid_i < len(track_bank.tracks)) else None
+            tr_j = track_bank.tracks[tid_j] if (tid_j is not None and 0 <= tid_j < len(track_bank.tracks)) else None
+            if tr_i is None:
+                tid_i = None
+            if tr_j is None:
+                tid_j = None
 
             px_i = px_i_all[m_idx]
             px_j = px_j_all[m_idx]
             if tid_i is not None and tid_j is not None:
-                if tid_i != tid_j and _reproj_ok(tr_i.xyz, j, px_j) and _reproj_ok(tr_j.xyz, i, px_i):
-                    track_bank.merge_tracks(tid_i, tid_j)
-                    n_merged += 1
+                if tid_i != tid_j and _no_shared_view_conflict(tr_i, tr_j):
+                    if _reproj_ok_single(tr_i.xyz, j, px_j) and _reproj_ok_single(tr_j.xyz, i, px_i):
+                        track_bank.merge_tracks(tid_i, tid_j)
+                        n_merged += 1
             elif tid_i is not None and tr_i is not None:
-                if j not in tr_i.obs and _reproj_ok(tr_i.xyz, j, px_j):
+                if j not in tr_i.obs and _reproj_ok_single(tr_i.xyz, j, px_j):
                     track_bank.add_observation(tid_i, j, px_j, kp_idx=kj)
                     n_obs_added += 1
             elif tid_j is not None and tr_j is not None:
-                if i not in tr_j.obs and _reproj_ok(tr_j.xyz, i, px_i):
+                if i not in tr_j.obs and _reproj_ok_single(tr_j.xyz, i, px_i):
                     track_bank.add_observation(tid_j, i, px_i, kp_idx=ki)
                     n_obs_added += 1
 

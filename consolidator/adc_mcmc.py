@@ -26,6 +26,8 @@ def preserve_adam_after_adc(
     new_params: list[torch.nn.Parameter],
     surv_idx: Tensor,
     n_added: int,
+    *,
+    contiguous_prefix: bool = False,
 ) -> None:
     """Migrate Adam moments cleanly after ADC: slice surviving rows, zero-init children, preserve all other params."""
     replace_map = {old_p: new_p for old_p, new_p in zip(old_params, new_params, strict=True)}
@@ -40,9 +42,15 @@ def preserve_adam_after_adc(
         for k in list(old_st.keys()):
             v = old_st.pop(k)
             if torch.is_tensor(v) and v.ndim >= 1 and v.size(0) == old_p.size(0):
-                idx_d = surv_idx.to(v.device)
-                zeros_add = torch.zeros((n_added, *v.shape[1:]), device=v.device, dtype=v.dtype)
-                new_st[k] = torch.cat((v[idx_d], zeros_add), dim=0)
+                n_surv = int(surv_idx.numel())
+                out = torch.empty((n_surv + n_added, *v.shape[1:]), device=v.device, dtype=v.dtype)
+                if contiguous_prefix and n_surv == v.size(0):
+                    out[:n_surv].copy_(v)
+                else:
+                    out[:n_surv].copy_(v.index_select(0, surv_idx.to(v.device)))
+                if n_added > 0:
+                    out[n_surv:].zero_()
+                new_st[k] = out
             elif torch.is_tensor(v):
                 new_st[k] = v.clone()
             else:
@@ -425,7 +433,14 @@ def apply_mcmc_step(
             torch.cat((field.z_raw.data, *add_z), dim=0),
             torch.cat((field.delta_attr.data, *add_d), dim=0) if field.use_sparse_delta else field.delta_attr.data,
         )
-        preserve_adam_after_adc(opt, old_per_g, field.per_gaussian_parameters(), surv_idx, n_added)
+        preserve_adam_after_adc(
+            opt,
+            old_per_g,
+            field.per_gaussian_parameters(),
+            surv_idx,
+            n_added,
+            contiguous_prefix=True,
+        )
 
     return {
         "relocated": n_reloc,

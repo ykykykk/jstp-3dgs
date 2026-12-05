@@ -272,7 +272,10 @@ def run_diagnostics(
                 img_root,
                 width=width,
                 height=height,
-                max_images=int((rep.get("config") or {}).get("max_images", 0) or 0),
+                max_images=int(cfg_rep.get("max_images", 0) or 0),
+                image_indices=(tuple(int(x) for x in cfg_rep["image_indices"]) if cfg_rep.get("image_indices") else None),
+                shuffle_input=bool(cfg_rep.get("shuffle_input", False)),
+                seed=int(cfg_rep.get("seed", 42)),
                 device=dev,
                 streaming=True,
                 cache_ram_mb=2048,
@@ -315,7 +318,7 @@ def run_diagnostics(
                 with torch.no_grad():
                     out_raw = render_gaussians_batch(
                         means_f, quats_f, ls_f, op_f, sh_f, T_sub, K_f, width, height,
-                        sh_degree=sh_deg, bg_color=bg_full, backend=backend,
+                        sh_degree=sh_deg, bg_color=bg_full, need_depth=False, backend=backend,
                     )
                     raw_psnrs = [psnr_from_rgb(out_raw.rgb[ci], f_imgs[ci]) for ci in range(c_eval)]
                     raw_alphas = [float(out_raw.alpha[ci].mean().item()) for ci in range(c_eval)]
@@ -343,7 +346,7 @@ def run_diagnostics(
                     T_h = torch.bmm(se3_exp(d_xi), T_sub)
                     oh = render_gaussians_batch(
                         means_f, quats_f, ls_f, op_f, sh_f, T_h, Kh, hw, hh,
-                        sh_degree=sh_deg, bg_color=bg_half, scale_blur_factor=1.2, backend=backend,
+                        sh_degree=sh_deg, bg_color=bg_half, scale_blur_factor=1.2, need_depth=False, backend=backend,
                     )
                     ph = _apply_exp(oh.rgb)
                     exp_reg_h = (
@@ -360,7 +363,7 @@ def run_diagnostics(
                     T_c = torch.bmm(se3_exp(d_xi), T_sub).detach()
                     out_c = render_gaussians_batch(
                         means_f, quats_f, ls_f, op_f, sh_f, T_c, K_f, width, height,
-                        sh_degree=sh_deg, bg_color=bg_full, backend=backend,
+                        sh_degree=sh_deg, bg_color=bg_full, need_depth=False, backend=backend,
                     )
                     pred_c = _apply_exp(out_c.rgb)
                     for ci in range(c_eval):
@@ -378,7 +381,7 @@ def run_diagnostics(
                     T_h = torch.bmm(se3_exp(d_xi), T_sub)
                     oh = render_gaussians_batch(
                         means_f, quats_f, ls_f, op_f, sh_f, T_h, K_f, width, height,
-                        sh_degree=sh_deg, bg_color=bg_full, scale_blur_factor=1.0, backend=backend,
+                        sh_degree=sh_deg, bg_color=bg_full, scale_blur_factor=1.0, need_depth=False, backend=backend,
                     )
                     ph = _apply_exp(oh.rgb)
                     exp_reg_h = (
@@ -395,7 +398,7 @@ def run_diagnostics(
                     T_fin = torch.bmm(se3_exp(d_xi), T_sub).detach()
                     out_al = render_gaussians_batch(
                         means_f, quats_f, ls_f, op_f, sh_f, T_fin, K_f, width, height,
-                        sh_degree=sh_deg, bg_color=bg_full, backend=backend,
+                        sh_degree=sh_deg, bg_color=bg_full, need_depth=False, backend=backend,
                     )
                     pred_al = _apply_exp(out_al.rgb)
                     for ci, vid in enumerate(sub_held):

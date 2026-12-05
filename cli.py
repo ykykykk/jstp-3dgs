@@ -268,6 +268,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
             bg_color=rgb_gt.mean(dim=(0, 1)),
             tile_size=cfg.tile_size,
             depth_chunk=cfg.depth_chunk,
+            need_depth=False,
             backend=cfg.backend,
         )
         pred = field.apply_view_exposure(out.rgb, vid)

@@ -1,5 +1,6 @@
 """JointConsolidator: sync-free batched joint pose/latent-Gaussian optimization, MCMC relocation, and A-GEM."""
 from dataclasses import dataclass, field
+import copy
 import json
 import math
 import os
@@ -71,6 +72,43 @@ def _atomic_torch_save(payload, path: Path) -> None:
     os.replace(tmp, path)
 
 
+def _opt_state_dict_cpu(opt: torch.optim.Optimizer) -> dict:
+    """Build a PyTorch-compatible optimizer state_dict directly on CPU without cloning moment tensors on GPU."""
+    param_to_id: dict[int, int] = {}
+    next_id = 0
+    packed_groups: list[dict] = []
+    for group in opt.param_groups:
+        p_ids: list[int] = []
+        for p in group["params"]:
+            pid = id(p)
+            if pid not in param_to_id:
+                param_to_id[pid] = next_id
+                next_id += 1
+            p_ids.append(param_to_id[pid])
+        g_out = {
+            k: (v.detach().to("cpu", copy=True) if torch.is_tensor(v) else copy.deepcopy(v))
+            for k, v in group.items()
+            if k != "params"
+        }
+        g_out["params"] = p_ids
+        packed_groups.append(g_out)
+
+    state_cpu: dict[int, dict] = {}
+    for p, st in opt.state.items():
+        pid = param_to_id.get(id(p))
+        if pid is None:
+            continue
+        st_cpu: dict = {}
+        for sk, sv in st.items():
+            if torch.is_tensor(sv):
+                st_cpu[sk] = sv.detach().to("cpu", copy=True)
+            else:
+                st_cpu[sk] = copy.deepcopy(sv)
+        state_cpu[pid] = st_cpu
+
+    return {"state": state_cpu, "param_groups": packed_groups}
+
+
 class JointConsolidator:
     """Jointly consolidates camera poses, view exposures/masks, and latent-coverage Gaussians."""
 
@@ -92,6 +130,7 @@ class JointConsolidator:
         ext_val: float | None = None,
         opacity_reg_scale: float = 1.0,
         context_gaussians: dict[str, Tensor] | None = None,
+        need_depth: bool = True,
     ) -> tuple[Tensor, object, Tensor, Tensor, Tensor, Tensor, Tensor | None]:
         return compute_view_loss(
             self.cfg,
@@ -107,6 +146,7 @@ class JointConsolidator:
             ext_val=ext_val,
             opacity_reg_scale=opacity_reg_scale,
             context_gaussians=context_gaussians,
+            need_depth=need_depth,
         )
 
     def _compute_batch_loss(
@@ -124,6 +164,7 @@ class JointConsolidator:
         ext_val: float | None = None,
         opacity_reg_scale: float = 1.0,
         context_gaussians: dict[str, Tensor] | None = None,
+        need_depth: bool = True,
     ) -> tuple[Tensor, object, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None]:
         return compute_batch_loss(
             self.cfg,
@@ -139,6 +180,7 @@ class JointConsolidator:
             ext_val=ext_val,
             opacity_reg_scale=opacity_reg_scale,
             context_gaussians=context_gaussians,
+            need_depth=need_depth,
         )
 
     @torch.no_grad()
@@ -149,8 +191,18 @@ class JointConsolidator:
         train_views: list[int],
         cal: SceneScaleCalibration,
         rng: torch.Generator,
+        *,
+        context_gaussians: dict[str, Tensor] | None = None,
     ) -> tuple[int, int, int]:
-        return reciprocal_trial_write(self.cfg, field, images, train_views, cal, rng)
+        return reciprocal_trial_write(
+            self.cfg,
+            field,
+            images,
+            train_views,
+            cal,
+            rng,
+            context_gaussians=context_gaussians,
+        )
 
     def consolidate(
         self,
@@ -449,6 +501,7 @@ class JointConsolidator:
 
                 opt.zero_grad(set_to_none=True)
                 if b_views >= 2:
+                    do_rigid_check = not (freeze_cameras or (step % rigid_check_stride != 1) or (self.cfg.mcmc_relocate and t_frac < 0.08))
                     pick_idx = torch.multinomial(w_probs, b_views, replacement=False, generator=rng).tolist()
                     batch_vids = [train_views[pi] for pi in pick_idx]
                     vid = batch_vids[0]
@@ -467,6 +520,7 @@ class JointConsolidator:
                         ext_val=ext_val,
                         opacity_reg_scale=op_reg_scale,
                         context_gaussians=context_gaussians,
+                        need_depth=do_rigid_check,
                     )
                     runtime_backend = out_b.backend_used
                     ema_photo_t = p_loss_det if ema_photo_t is None else (0.9 * ema_photo_t + 0.1 * p_loss_det)
@@ -502,7 +556,7 @@ class JointConsolidator:
                             torch.zeros_like(field.log_focal),
                         )
 
-                    if freeze_cameras or (step % rigid_check_stride != 1) or (self.cfg.mcmc_relocate and t_frac < 0.08):
+                    if not do_rigid_check:
                         rigid_locked = False
                     else:
                         K_cur = field.view_K(images.width, images.height)
@@ -551,6 +605,7 @@ class JointConsolidator:
 
                     pred_eval_t, tgt_eval_t = pred_b, tgt_b
                 else:
+                    do_rigid_check = not (freeze_cameras or (self.cfg.mcmc_relocate and t_frac < 0.08))
                     pick_i = int(torch.multinomial(w_probs, 1, generator=rng).item())
                     vid = train_views[pick_i]
                     g_bg = 0.12 + 0.76 * float(torch.rand(1, generator=rng).item())
@@ -569,6 +624,7 @@ class JointConsolidator:
                         ext_val=ext_val,
                         opacity_reg_scale=op_reg_scale,
                         context_gaussians=context_gaussians,
+                        need_depth=do_rigid_check,
                     )
                     runtime_backend = out.backend_used
                     ema_photo_t = p_loss_det if ema_photo_t is None else (0.9 * ema_photo_t + 0.1 * p_loss_det)
@@ -604,7 +660,7 @@ class JointConsolidator:
                             g_lf.reshape_as(field.log_focal).to(field.log_focal.dtype),
                             torch.zeros_like(field.log_focal),
                         )
-                    if freeze_cameras or (self.cfg.mcmc_relocate and t_frac < 0.08):
+                    if not do_rigid_check:
                         rigid_locked = False
                     else:
                         K_cur = field.view_K(images.width, images.height)
@@ -655,6 +711,8 @@ class JointConsolidator:
                     wit_vid = witness_pool[step % len(witness_pool)]
                     if wit_vid != vid:
                         g_new = [None if p.grad is None else p.grad.detach().clone() for p in gauss_params]
+                        for p in gauss_params:
+                            p.grad = None
                         wit_loss, _, _, _, _, _, _ = self._compute_view_loss(
                             field,
                             images,
@@ -663,22 +721,35 @@ class JointConsolidator:
                             full_res=False,
                             track_2d_grad=False,
                             include_floater_neg=False,
+                            sh_degree_override=cur_sh_deg,
                             ext_val=ext_val,
+                            opacity_reg_scale=op_reg_scale,
+                            context_gaussians=context_gaussians,
+                            need_depth=False,
                         )
                         g_anc = list(torch.autograd.grad(wit_loss, gauss_params, allow_unused=True))
-                        dot_terms = [
-                            (gn * ga).sum()
-                            for gn, ga in zip(g_new, g_anc)
-                            if gn is not None and ga is not None
-                        ]
-                        dot_before = float(torch.stack(dot_terms).sum().item()) if dot_terms else 0.0
-                        g_proj = project_non_interfering(g_new, g_anc)
-                        if dot_before < 0.0:
-                            stats["agem_projections"] += 1
-                        for p, gp in zip(gauss_params, g_proj):
-                            if gp is not None:
-                                p.grad = gp.to(p.dtype)
-                        del g_new, g_anc, g_proj, wit_loss
+                        del wit_loss
+                        dot_acc = None
+                        anc_acc = None
+                        for gn, ga in zip(g_new, g_anc):
+                            if gn is None or ga is None:
+                                continue
+                            d_t = (gn.float() * ga.float()).sum()
+                            a_t = ga.float().square().sum()
+                            dot_acc = d_t if dot_acc is None else dot_acc + d_t
+                            anc_acc = a_t if anc_acc is None else anc_acc + a_t
+                        if dot_acc is not None and anc_acc is not None:
+                            dot_val = float(dot_acc.item())
+                            if dot_val < 0.0:
+                                stats["agem_projections"] += 1
+                                scale_proj = dot_val / (float(anc_acc.item()) + 1e-8)
+                                for gn, ga in zip(g_new, g_anc):
+                                    if gn is not None and ga is not None:
+                                        gn.add_(ga.to(gn.dtype), alpha=-scale_proj)
+                        for p, gn in zip(gauss_params, g_new):
+                            if gn is not None:
+                                p.grad = gn if gn.dtype == p.dtype else gn.to(p.dtype)
+                        del g_new, g_anc
 
                 if freeze_cameras or (self.cfg.mcmc_relocate and t_frac < 0.08):
                     field.cam_rotvec.grad = None
@@ -700,7 +771,9 @@ class JointConsolidator:
                     inject_mcmc_position_noise(field, lr_means_cur, self.cfg.mcmc_noise_scale)
 
                 if step % max(1, self.cfg.reciprocal_interval) == 0:
-                    trials, pulls, pushes = self._reciprocal_trial_write(field, images, train_views, cal, rng)
+                    trials, pulls, pushes = self._reciprocal_trial_write(
+                        field, images, train_views, cal, rng, context_gaussians=context_gaussians
+                    )
                     stats["reciprocal_trials"] += trials
                     stats["reciprocal_mutual_pulls"] += pulls
                     stats["reciprocal_mutual_pushes"] += pushes
@@ -918,7 +991,7 @@ class JointConsolidator:
                                 for k, val in field.state_dict().items()
                                 if k not in _pg_keys
                             },
-                            "opt_state": opt.state_dict(),
+                            "opt_state": _opt_state_dict_cpu(opt),
                             "pos_vec_acc": pos_vec_acc.detach().cpu(),
                             "pos_abs_acc": pos_abs_acc.detach().cpu(),
                             "sh_vec_acc": sh_vec_acc.detach().cpu(),
@@ -951,21 +1024,22 @@ class JointConsolidator:
         if dev.type == "cuda":
             torch.cuda.empty_cache()
 
-        # Final MCMC cleanup of strictly dead (< 0.006 opacity) Gaussians before bake & eval
+        # Final MCMC cleanup of strictly dead (< 0.08 opacity) Gaussians before bake & eval
         if self.cfg.mcmc_relocate and reached_end and field.num_gaussians > 64:
             with torch.no_grad():
-                baked_chk = (
-                    field.bake_to_standard_gaussians(chunk_size=65536)
-                    if field.num_gaussians > 32768
-                    else None
-                )
-                op_fin = torch.sigmoid(
-                    (baked_chk["opacity_logits"] if baked_chk is not None else field.effective_attributes()[3]).reshape(-1)
-                )
-                del baked_chk
+                n_tot_fin = field.num_gaussians
+                if n_tot_fin > 32768:
+                    op_parts: list[Tensor] = []
+                    for s0 in range(0, n_tot_fin, 65536):
+                        idx_c = torch.arange(s0, min(n_tot_fin, s0 + 65536), device=dev, dtype=torch.long)
+                        _, _, _, op_c, _, _, _ = field.effective_attributes_subset(idx_c, include_shared=True)
+                        op_parts.append(op_c.detach().reshape(-1))
+                    op_fin = torch.sigmoid(torch.cat(op_parts, dim=0))
+                    del op_parts
+                else:
+                    op_fin = torch.sigmoid(field.effective_attributes()[3].reshape(-1))
                 keep_fin = op_fin >= 0.08
                 n_keep_fin = int(keep_fin.sum().item())
-                n_tot_fin = field.num_gaussians
                 if 0 < n_tot_fin - n_keep_fin and n_keep_fin >= max(64, int(0.80 * n_tot_fin)):
                     keep_idx_fin = keep_fin.nonzero(as_tuple=False).squeeze(-1)
                     field._replace_gaussian_tensors(
@@ -1028,6 +1102,7 @@ class JointConsolidator:
                         bg_color=item.rgb.mean(dim=(0, 1)),
                         tile_size=self.cfg.tile_size,
                         depth_chunk=self.cfg.depth_chunk,
+                        need_depth=False,
                         backend=self.cfg.backend,
                     )
                     pred = field.apply_view_exposure(out.rgb, ev_vid)
@@ -1083,6 +1158,7 @@ class JointConsolidator:
                         tile_size=self.cfg.tile_size,
                         depth_chunk=self.cfg.depth_chunk,
                         scale_blur_factor=1.0,
+                        need_depth=False,
                         backend=self.cfg.backend,
                     )
                     pred_raw_b = field.apply_views_exposure(out_raw_b.rgb, sub_held)
@@ -1121,6 +1197,7 @@ class JointConsolidator:
                         tile_size=self.cfg.tile_size,
                         depth_chunk=self.cfg.depth_chunk,
                         scale_blur_factor=1.2,
+                        need_depth=False,
                         backend=self.cfg.backend,
                     )
                     pred_h = _apply_local_exp(out_h.rgb)
@@ -1150,6 +1227,7 @@ class JointConsolidator:
                         bg_color=bg_full,
                         tile_size=self.cfg.tile_size,
                         depth_chunk=self.cfg.depth_chunk,
+                        need_depth=False,
                         backend=self.cfg.backend,
                     )
                     pred_c_b = _apply_local_exp(out_c_b.rgb)
@@ -1178,6 +1256,7 @@ class JointConsolidator:
                         tile_size=self.cfg.tile_size,
                         depth_chunk=self.cfg.depth_chunk,
                         scale_blur_factor=1.0,
+                        need_depth=False,
                         backend=self.cfg.backend,
                     )
                     pred_h = _apply_local_exp(out_h.rgb)
@@ -1207,6 +1286,7 @@ class JointConsolidator:
                         bg_color=bg_full,
                         tile_size=self.cfg.tile_size,
                         depth_chunk=self.cfg.depth_chunk,
+                        need_depth=False,
                         backend=self.cfg.backend,
                     )
                     pred_eval_b = _apply_local_exp(out_eval_b.rgb)

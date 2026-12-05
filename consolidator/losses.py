@@ -106,8 +106,14 @@ def _concat_context_gaussians(
     op_logits: Tensor,
     sh_coeffs: Tensor,
     context_gaussians: dict[str, Tensor] | None,
+    *,
+    T_w2c: Tensor | None = None,
+    K: Tensor | None = None,
+    width: int = 0,
+    height: int = 0,
+    margin: float = 0.35,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, int]:
-    """Append frozen exterior context splats (SH-aligned) after active trainable splats."""
+    """Append frustum-culled frozen exterior context splats (SH-aligned) after active trainable splats."""
     n_act = int(means.size(0))
     if context_gaussians is None or context_gaussians["means"].size(0) == 0:
         return means, quats, log_scales, op_logits, sh_coeffs, n_act
@@ -116,6 +122,40 @@ def _concat_context_gaussians(
     ctx_ls = context_gaussians["log_scales"].detach()
     ctx_op = context_gaussians["opacity_logits"].detach()
     ctx_sh = context_gaussians["sh_coeffs"].detach()
+    if T_w2c is not None and K is not None and width > 0 and height > 0:
+        with torch.no_grad():
+            T_b = T_w2c.unsqueeze(0) if T_w2c.ndim == 2 else T_w2c
+            c = T_b.size(0)
+            K_b = K.unsqueeze(0).expand(c, 3, 3) if K.ndim == 2 else K
+            R = T_b[:, :3, :3].float()
+            t = T_b[:, :3, 3].float()
+            p_cam = torch.einsum("cij,nj->cni", R, ctx_m.float()) + t.unsqueeze(1)
+            z_all = p_cam[..., 2]
+            z_safe = z_all.clamp_min(0.05)
+            fx = K_b[:, 0, 0].float().unsqueeze(1)
+            fy = K_b[:, 1, 1].float().unsqueeze(1)
+            cx = K_b[:, 0, 2].float().unsqueeze(1)
+            cy = K_b[:, 1, 2].float().unsqueeze(1)
+            u = fx * (p_cam[..., 0] / z_safe) + cx
+            v = fy * (p_cam[..., 1] / z_safe) + cy
+            near_keep = z_all < 0.8
+            in_box = (
+                (u >= -margin * float(width))
+                & (u <= (1.0 + margin) * float(width))
+                & (v >= -margin * float(height))
+                & (v <= (1.0 + margin) * float(height))
+            )
+            union_mask = ((z_all > 0.05) & (near_keep | in_box)).any(dim=0)
+            ctx_idx = union_mask.nonzero(as_tuple=False).squeeze(-1)
+        if ctx_idx.numel() == 0:
+            return means, quats, log_scales, op_logits, sh_coeffs, n_act
+        if ctx_idx.numel() < ctx_m.size(0):
+            ctx_m = ctx_m[ctx_idx]
+            ctx_q = ctx_q[ctx_idx]
+            ctx_ls = ctx_ls[ctx_idx]
+            ctx_op = ctx_op[ctx_idx]
+            ctx_sh = ctx_sh[ctx_idx]
+
     k_sh = int(sh_coeffs.size(1))
     if ctx_sh.size(1) > k_sh:
         ctx_sh = ctx_sh[:, :k_sh, :]
@@ -147,6 +187,7 @@ def compute_view_loss(
     ext_val: float | None = None,
     opacity_reg_scale: float = 1.0,
     context_gaussians: dict[str, Tensor] | None = None,
+    need_depth: bool = True,
 ) -> tuple[Tensor, object, Tensor, Tensor, Tensor, Tensor, Tensor | None]:
     item = images.items[view_idx]
     tgt = item.rgb if full_res else item.rgb_half
@@ -170,7 +211,8 @@ def compute_view_loss(
     bg = tgt.mean(dim=(0, 1)) if bg_color is None else bg_color.to(device=tgt.device, dtype=torch.float32)
     sh_deg_use = field.sh_degree if sh_degree_override is None else min(field.sh_degree, max(0, int(sh_degree_override)))
     r_means, r_quats, r_ls, r_op, r_sh, n_act = _concat_context_gaussians(
-        means, quats, log_scales, op_logits, sh_coeffs, context_gaussians
+        means, quats, log_scales, op_logits, sh_coeffs, context_gaussians,
+        T_w2c=T_w2c, K=K, width=w, height=h,
     )
     out = render_gaussians(
         r_means,
@@ -187,6 +229,7 @@ def compute_view_loss(
         tile_size=cfg.tile_size,
         depth_chunk=cfg.depth_chunk,
         track_2d_grad=track_2d_grad,
+        need_depth=need_depth,
         backend=cfg.backend,
     )
     pred = field.apply_view_exposure(out.rgb, view_idx)
@@ -237,6 +280,7 @@ def compute_batch_loss(
     ext_val: float | None = None,
     opacity_reg_scale: float = 1.0,
     context_gaussians: dict[str, Tensor] | None = None,
+    need_depth: bool = True,
 ) -> tuple[Tensor, object, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None]:
     dev = field.means.device
     scale = "full" if full_res else "half"
@@ -260,7 +304,8 @@ def compute_batch_loss(
     bg = tgt_b.mean(dim=(1, 2)) if bg_color is None else bg_color.to(device=dev, dtype=torch.float32)
     sh_deg_use = field.sh_degree if sh_degree_override is None else min(field.sh_degree, max(0, int(sh_degree_override)))
     r_means, r_quats, r_ls, r_op, r_sh, n_act = _concat_context_gaussians(
-        means, quats, log_scales, op_logits, sh_coeffs, context_gaussians
+        means, quats, log_scales, op_logits, sh_coeffs, context_gaussians,
+        T_w2c=T_b, K=K, width=w, height=h,
     )
     out_b = render_gaussians_batch(
         r_means,
@@ -277,6 +322,7 @@ def compute_batch_loss(
         tile_size=cfg.tile_size,
         depth_chunk=cfg.depth_chunk,
         track_2d_grad=track_2d_grad,
+        need_depth=need_depth,
         backend=cfg.backend,
     )
     pred_b = field.apply_views_exposure(out_b.rgb, view_indices)
@@ -320,6 +366,8 @@ def reciprocal_trial_write(
     train_views: list[int],
     cal: SceneScaleCalibration,
     rng: torch.Generator,
+    *,
+    context_gaussians: dict[str, Tensor] | None = None,
 ) -> tuple[int, int, int]:
     """§6.6 / §6.6.1: targeted reciprocal trial write over high-activity clusters via shared-delta gradient cosine."""
     n = field.num_gaussians
@@ -351,14 +399,19 @@ def reciprocal_trial_write(
         K = torch.diag(
             torch.tensor([float(tw) / images.width, float(th) / images.height, 1.0], device=dev)
         ) @ field.view_K(images.width, images.height)
+        T_v = field.view_pose_w2c(vid)
         means, quats, log_scales, op_logits, sh_coeffs, _, _ = field.effective_attributes_subset(idx_sub)
+        r_m, r_q, r_ls, r_op, r_sh, _ = _concat_context_gaussians(
+            means, quats, log_scales, op_logits, sh_coeffs, context_gaussians,
+            T_w2c=T_v, K=K, width=tw, height=th,
+        )
         out = render_gaussians(
-            means,
-            quats,
-            log_scales,
-            op_logits,
-            sh_coeffs,
-            field.view_pose_w2c(vid),
+            r_m,
+            r_q,
+            r_ls,
+            r_op,
+            r_sh,
+            T_v,
             K,
             tw,
             th,
@@ -366,6 +419,7 @@ def reciprocal_trial_write(
             bg_color=tgt.mean(dim=(0, 1)),
             tile_size=cfg.tile_size,
             depth_chunk=cfg.depth_chunk,
+            need_depth=False,
             backend=cfg.backend,
         )
         return float(photometric_loss(field.apply_view_exposure(out.rgb, vid), tgt).item())
@@ -384,6 +438,7 @@ def reciprocal_trial_write(
             K = torch.diag(
                 torch.tensor([float(tw) / images.width, float(th) / images.height, 1.0], device=dev)
             ) @ field.view_K(images.width, images.height).detach()
+            T_v = field.view_pose_w2c(vid).detach()
             m_sub = idx_sub.numel()
             shared, _, _ = field.shared_delta(z_override=field.z_raw[idx_sub])
             total_delta = (shared + field.delta_attr[idx_sub].detach()) if field.use_sparse_delta else shared
@@ -400,13 +455,25 @@ def reciprocal_trial_write(
             opacity_logits = (field.base_opacity_logits[idx_sub].detach() + d_op).clamp(-8.0, 8.0)
             sh_coeffs = base_sh + d_sh
 
-            out = render_gaussians(
+            r_m, r_q, r_ls, r_op, r_sh, n_act = _concat_context_gaussians(
                 field.means[idx_sub].detach(),
                 field.quats[idx_sub].detach(),
                 log_scales,
                 opacity_logits,
                 sh_coeffs,
-                field.view_pose_w2c(vid).detach(),
+                context_gaussians,
+                T_w2c=T_v,
+                K=K,
+                width=tw,
+                height=th,
+            )
+            out = render_gaussians(
+                r_m,
+                r_q,
+                r_ls,
+                r_op,
+                r_sh,
+                T_v,
                 K,
                 tw,
                 th,
@@ -414,11 +481,12 @@ def reciprocal_trial_write(
                 bg_color=tgt.mean(dim=(0, 1)),
                 tile_size=cfg.tile_size,
                 depth_chunk=cfg.depth_chunk,
+                need_depth=False,
                 backend=cfg.backend,
             )
             l_v = photometric_loss(field.apply_view_exposure(out.rgb, vid), tgt)
             gv, gs = torch.autograd.grad(l_v, [field.write_V, shared], allow_unused=True)
-            vis_mask = out.visible_mask.clone()
+            vis_mask = out.visible_mask[:n_act].clone()
             if gv is None:
                 gv = torch.zeros_like(field.write_V)
             if gs is None:

@@ -548,6 +548,7 @@ def _render_gsplat_batch(
     tile_size: int = 16,
     scale_blur_factor: float = 1.0,
     track_2d_grad: bool = False,
+    need_depth: bool = True,
 ) -> BatchRenderOutput:
     import gsplat
 
@@ -595,7 +596,7 @@ def _render_gsplat_batch(
         height=height,
         eps2d=eps2d,
         sh_degree=sh_degree,
-        render_mode="RGB+D",
+        render_mode=("RGB+D" if need_depth else "RGB"),
         backgrounds=None,
         tile_size=tile_size,
         packed=False,
@@ -603,7 +604,7 @@ def _render_gsplat_batch(
     )
     alpha = alphas[:, :, :, 0]
     rgb = renders[:, :, :, :3] + (1.0 - alpha.unsqueeze(-1)) * bg
-    depth = renders[:, :, :, 3]
+    depth = renders[:, :, :, 3] if need_depth else torch.zeros((c, height, width), device=dev, dtype=torch.float32)
     m2d = meta.get("means2d")
     if m2d is None:
         m2d = torch.zeros((c, n, 2), device=dev, dtype=torch.float32)
@@ -649,6 +650,7 @@ def _render_gsplat(
     tile_size: int = 16,
     scale_blur_factor: float = 1.0,
     track_2d_grad: bool = False,
+    need_depth: bool = True,
 ) -> RenderOutput:
     out_b = _render_gsplat_batch(
         means,
@@ -665,6 +667,7 @@ def _render_gsplat(
         tile_size=tile_size,
         scale_blur_factor=scale_blur_factor,
         track_2d_grad=track_2d_grad,
+        need_depth=need_depth,
     )
     return RenderOutput(
         rgb=out_b.rgb[0],
@@ -695,6 +698,7 @@ def render_gaussians_batch(
     depth_chunk: int = 48,
     scale_blur_factor: float = 1.0,
     track_2d_grad: bool = False,
+    need_depth: bool = True,
     backend: str = "auto",
     _force_sparse_binning: bool = False,
 ) -> BatchRenderOutput:
@@ -724,6 +728,7 @@ def render_gaussians_batch(
                 tile_size=tile_size,
                 scale_blur_factor=scale_blur_factor,
                 track_2d_grad=track_2d_grad,
+                need_depth=need_depth,
             )
         except Exception as exc:
             if backend == "gsplat":
@@ -796,6 +801,7 @@ def render_gaussians(
     depth_chunk: int = 48,
     scale_blur_factor: float = 1.0,
     track_2d_grad: bool = False,
+    need_depth: bool = True,
     backend: str = "auto",
     _force_sparse_binning: bool = False,
 ) -> RenderOutput:
@@ -821,6 +827,7 @@ def render_gaussians(
                 tile_size=tile_size,
                 scale_blur_factor=scale_blur_factor,
                 track_2d_grad=track_2d_grad,
+                need_depth=need_depth,
             )
         except Exception as exc:
             if backend == "gsplat":

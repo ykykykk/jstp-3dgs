@@ -430,6 +430,7 @@ class JSTPSensoryEncoder(nn.Module):
             x_all = F.interpolate(x_all, size=(sh, sw), mode="area")
 
         gen = torch.Generator(device="cpu").manual_seed(seed)
+        gen_dev = torch.Generator(device=dev).manual_seed(seed) if dev.type == "cuda" else gen
         eff_batch = max(batch_size, profile.sensory_batch_size) if profile is not None else batch_size
         use_fused = profile.use_fused_adam if profile is not None else (dev.type == "cuda")
         amp_dtype = (
@@ -528,7 +529,7 @@ class JSTPSensoryEncoder(nn.Module):
                 take = min(p_samples, len(ys_px))
                 if dev.type == "cuda":
                     probs = t_vals / t_vals.sum()
-                    pick = torch.multinomial(probs, take, replacement=False)
+                    pick = torch.multinomial(probs, take, replacement=False, generator=gen_dev)
                 else:
                     probs = (t_vals / t_vals.sum()).cpu()
                     pick = torch.multinomial(probs, take, replacement=False, generator=gen).to(dev)

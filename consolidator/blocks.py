@@ -163,7 +163,7 @@ class SpatialBlockConsolidator:
                     if not sp.is_file():
                         sp = shards_dir / sp.name
                     if sp.is_file():
-                        completed[int(rec["block_id"])] = {**rec, "shard": str(sp)}
+                        completed[int(rec["block_id"])] = {**rec, "shard": sp.name}
             except Exception:
                 completed = {}
 
@@ -233,6 +233,17 @@ class SpatialBlockConsolidator:
             if blk.block_id in completed and shard_p.is_file():
                 rec = completed[blk.block_id]
                 shard_paths.append(shard_p)
+                agg_stats["rigid_lock_events"] += int(rec.get("rigid_lock_events", 0))
+                agg_stats["adc_events"] += int(rec.get("adc_events", 0))
+                agg_stats["geom_splits"] += int(rec.get("geom_splits", 0))
+                agg_stats["geom_clones"] += int(rec.get("geom_clones", 0))
+                agg_stats["pruned"] += int(rec.get("pruned", 0))
+                agg_stats["mcmc_relocated"] += int(rec.get("mcmc_relocated", 0))
+                agg_stats["app_conflict_boosts"] += int(rec.get("app_conflict_boosts", 0))
+                agg_stats["reciprocal_trials"] += int(rec.get("reciprocal_trials", 0))
+                agg_stats["reciprocal_mutual_pulls"] += int(rec.get("reciprocal_mutual_pulls", 0))
+                agg_stats["reciprocal_mutual_pushes"] += int(rec.get("reciprocal_mutual_pushes", 0))
+                agg_stats["agem_projections"] += int(rec.get("agem_projections", 0))
                 agg_stats["psnr_sum"] += float(rec.get("train_psnr", 0.0))
                 if rec.get("heldout_psnr") is not None:
                     agg_stats["heldout_psnr_list"].append(float(rec["heldout_psnr"]))
@@ -242,11 +253,16 @@ class SpatialBlockConsolidator:
                 agg_stats["neff_sum"] += float(rec.get("n_eff", 1.0))
                 agg_stats["peak_vram"] = max(agg_stats["peak_vram"], float(rec.get("peak_vram_mb", 0.0)))
                 agg_stats["backend_used"] = str(rec.get("backend_used", agg_stats["backend_used"]))
+                agg_stats["batch_views"] = max(agg_stats["batch_views"], int(rec.get("batch_views", 1)))
                 u_rec = rec.get("gpu_util_summary") or {}
                 if u_rec.get("gpu_util_mean_pct") is not None:
                     agg_stats["gpu_util_means"].append(float(u_rec["gpu_util_mean_pct"]))
                 if u_rec.get("gpu_util_max_pct") is not None:
                     agg_stats["gpu_util_maxs"].append(float(u_rec["gpu_util_max_pct"]))
+                if u_rec.get("mem_util_mean_pct") is not None:
+                    agg_stats["mem_util_means"].append(float(u_rec["mem_util_mean_pct"]))
+                if u_rec.get("power_mean_w") is not None:
+                    agg_stats["power_means"].append(float(u_rec["power_mean_w"]))
                 continue
 
             hmin = blk.halo_min.view(1, 3)
@@ -391,6 +407,18 @@ class SpatialBlockConsolidator:
                 "n_eff": b_rep.effective_bundle_count,
                 "peak_vram_mb": b_rep.peak_vram_mb,
                 "backend_used": b_rep.backend_used,
+                "batch_views": b_rep.batch_views,
+                "rigid_lock_events": b_rep.rigid_lock_events,
+                "adc_events": b_rep.adc_events,
+                "geom_splits": b_rep.geom_splits,
+                "geom_clones": b_rep.geom_clones,
+                "pruned": b_rep.pruned,
+                "mcmc_relocated": b_rep.mcmc_relocated,
+                "app_conflict_boosts": b_rep.app_conflict_boosts,
+                "reciprocal_trials": b_rep.reciprocal_trials,
+                "reciprocal_mutual_pulls": b_rep.reciprocal_mutual_pulls,
+                "reciprocal_mutual_pushes": b_rep.reciprocal_mutual_pushes,
+                "agem_projections": b_rep.agem_projections,
                 "gpu_util_summary": b_rep.gpu_util_summary,
             }
             mf_tmp = manifest_path.with_name(manifest_path.name + ".tmp")

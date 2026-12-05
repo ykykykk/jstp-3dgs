@@ -3799,11 +3799,19 @@ def _check_cross_world_merge_and_mega_block_context() -> None:
         assert stats_m["num_gaussians"] > 0 and stats_m["all_finite"] is True
 
         # Simulate mid-run interruption after block 0 by removing block 1 and patching manifest
+        # (also inject an absolute shard path to ensure resume normalizes manifest paths back to relative!)
         b0_bytes = b0.read_bytes()
         coarse_bytes = coarse_ckpt.read_bytes()
         b1.unlink()
         mf_obj = json.loads(manifest.read_text(encoding="utf-8"))
-        mf_obj["blocks"] = [rec for rec in mf_obj["blocks"] if int(rec["block_id"]) == 0]
+        for rec in mf_obj["blocks"]:
+            assert not Path(rec["shard"]).is_absolute(), f"Expected relative shard path, got {rec['shard']}"
+            assert rec["shard"] == f"block_{int(rec['block_id']):03d}.ply"
+        mf_obj["blocks"] = [
+            {**rec, "shard": str((out_dir / "stage3_blocks" / f"block_{int(rec['block_id']):03d}.ply").resolve())}
+            for rec in mf_obj["blocks"]
+            if int(rec["block_id"]) == 0
+        ]
         manifest.write_text(json.dumps(mf_obj, indent=2), encoding="utf-8")
 
         rep2, _ = cons.consolidate_blocks(
@@ -3812,6 +3820,13 @@ def _check_cross_world_merge_and_mega_block_context() -> None:
         assert coarse_ckpt.read_bytes() == coarse_bytes, "Coarse scaffold checkpoint should be reused cleanly"
         assert b0.read_bytes() == b0_bytes, "Completed block_000.ply should be reused untouched on resume"
         assert b1.is_file() and rep2.final_gaussians > 0
+        mf_resumed = json.loads(manifest.read_text(encoding="utf-8"))
+        for rec in mf_resumed["blocks"]:
+            assert not Path(rec["shard"]).is_absolute(), f"Resumed manifest leaked abs path: {rec['shard']}"
+            assert rec["shard"] == f"block_{int(rec['block_id']):03d}.ply"
+        assert rep2.adc_events == rep1.adc_events and rep2.adc_events > 0, (
+            f"Expected resumed adc_events={rep2.adc_events} == rep1={rep1.adc_events}"
+        )
 
     # 4. Verify _pick_available_port skips an already-occupied port
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
@@ -3819,6 +3834,257 @@ def _check_cross_world_merge_and_mega_block_context() -> None:
         occ_port = int(srv.getsockname()[1])
         picked = _pick_available_port("127.0.0.1", occ_port, max_tries=16)
         assert picked > occ_port, f"Expected port > {occ_port}, got {picked}"
+
+
+def _check_cross_world_overlap_fusion_cpu_ckpt_and_rgb_mode() -> None:
+    import tempfile
+    from pathlib import Path
+
+    from ..aligner.tracks import TrackBank, _PairEdge, _Track, fuse_cross_world_edges, merge_cross_world_tracks
+    from ..consolidator.adc_mcmc import preserve_adam_after_adc
+    from ..consolidator.joint import _opt_state_dict_cpu
+    from ..consolidator.losses import _concat_context_gaussians
+    from ..geometry import RelativePoseBeam, se3_from_rt
+    from ..hardware import make_adam
+    from ..ply_io import export_compressed_ply, load_compressed_ply, save_standard_ply
+    from ..renderer import render_gaussians
+
+    dev = _verify_device()
+    K_mat = torch.tensor([[60.0, 0.0, 32.0], [0.0, 60.0, 24.0], [0.0, 0.0, 1.0]], device=dev, dtype=torch.float32)
+
+    def _proj(T: Tensor, X: Tensor) -> Tensor:
+        pc = T[:3, :3] @ X + T[:3, 3]
+        return torch.stack((60.0 * pc[0] / pc[2] + 32.0, 60.0 * pc[1] / pc[2] + 24.0))
+
+    T0 = torch.eye(4, device=dev, dtype=torch.float32)
+    T1 = se3_from_rt(torch.eye(3, device=dev, dtype=torch.float32), torch.tensor([-0.5, 0.0, 0.0], device=dev))
+    T2 = se3_from_rt(torch.eye(3, device=dev, dtype=torch.float32), torch.tensor([-1.0, 0.0, 0.0], device=dev))
+    T4 = se3_from_rt(torch.eye(3, device=dev, dtype=torch.float32), torch.tensor([0.5, 0.0, 0.0], device=dev))
+    ident = (1.0, torch.eye(3, device=dev, dtype=torch.float32), torch.zeros(3, device=dev, dtype=torch.float32))
+
+    # 1. merge_cross_world_tracks must NOT collapse two distinct same-world keypoints within px_thresh
+    X_p = torch.tensor([0.0, 0.0, 3.0], device=dev, dtype=torch.float32)
+    X_q = torch.tensor([0.1, 0.0, 3.0], device=dev, dtype=torch.float32)  # 2.0 px away in T0
+    tb_w0 = TrackBank()
+    tb_w0.add_track(
+        _Track(
+            xyz=X_p.clone(),
+            feat=torch.tensor([1.0, 0.0, 0.0, 0.0], device=dev),
+            obs={0: _proj(T0, X_p), 1: _proj(T1, X_p)},
+            obs_kp={0: 100, 1: 110},
+        )
+    )
+    tb_w0.add_track(
+        _Track(
+            xyz=X_q.clone(),
+            feat=torch.tensor([1.0, 0.0, 0.0, 0.0], device=dev),
+            obs={0: _proj(T0, X_q), 1: _proj(T1, X_q)},
+            obs_kp={0: 101, 1: 111},
+        )
+    )
+    tb_w1 = TrackBank()
+    tb_w1.add_track(
+        _Track(
+            xyz=X_p.clone(),
+            feat=torch.tensor([1.0, 0.0, 0.0, 0.0], device=dev),
+            obs={1: _proj(T1, X_p), 2: _proj(T2, X_p)},
+            obs_kp={1: 110, 2: 200},
+        )
+    )
+    merged_tb = merge_cross_world_tracks(
+        [tb_w0, tb_w1],
+        [ident, ident],
+        [0, 1],
+        {0: T0, 1: T1, 2: T2},
+        lambda _v: K_mat,
+        px_thresh=4.8,
+        max_rad=50.0,
+        device=dev,
+    )
+    assert len(merged_tb) == 2, f"Distinct same-world keypoints collapsed: expected 2 tracks, got {len(merged_tb)}"
+    obs_sizes = sorted(len(tr.obs) for tr in merged_tb.tracks if tr is not None)
+    assert obs_sizes == [2, 3], f"Expected obs counts [2, 3] after exact kp merge, got {obs_sizes}"
+
+    # 2. fuse_cross_world_edges fuses overlap-boundary edges ({0} <-> {0, 1}) AND blocks shared-view conflicts
+    X1 = torch.tensor([0.2, 0.1, 3.0], device=dev, dtype=torch.float32)
+    X2 = torch.tensor([-0.25, 0.05, 3.1], device=dev, dtype=torch.float32)
+    X3 = torch.tensor([0.05, -0.25, 3.2], device=dev, dtype=torch.float32)
+    tb_f = TrackBank()
+    tid_l = tb_f.add_track(
+        _Track(
+            xyz=X1.clone(),
+            feat=torch.tensor([1.0, 0.0, 0.0, 0.0], device=dev),
+            obs={0: _proj(T0, X1), 4: _proj(T4, X1)},
+            obs_kp={0: 10, 4: 14},
+        )
+    )
+    tid_r = tb_f.add_track(
+        _Track(
+            xyz=X1.clone(),
+            feat=torch.tensor([1.0, 0.0, 0.0, 0.0], device=dev),
+            obs={1: _proj(T1, X1), 2: _proj(T2, X1)},
+            obs_kp={1: 11, 2: 12},
+        )
+    )
+    tid_1side = tb_f.add_track(
+        _Track(
+            xyz=X2.clone(),
+            feat=torch.tensor([0.0, 1.0, 0.0, 0.0], device=dev),
+            obs={0: _proj(T0, X2), 4: _proj(T4, X2)},
+            obs_kp={0: 20, 4: 24},
+        )
+    )
+    tid_bad_a = tb_f.add_track(
+        _Track(
+            xyz=X3.clone(),
+            feat=torch.tensor([0.0, 0.0, 1.0, 0.0], device=dev),
+            obs={0: _proj(T0, X3), 2: _proj(T2, X3)},
+            obs_kp={0: 30, 2: 32},
+        )
+    )
+    tid_bad_b = tb_f.add_track(
+        _Track(
+            xyz=X3.clone(),
+            feat=torch.tensor([0.0, 0.0, 1.0, 0.0], device=dev),
+            obs={1: _proj(T1, X3), 2: _proj(T2, X3) + torch.tensor([10.0, 0.0], device=dev)},
+            obs_kp={1: 31, 2: 33},
+        )
+    )
+    edge_ov = _PairEdge(
+        i=0,
+        j=1,
+        pts_i_px=torch.stack((_proj(T0, X1), _proj(T0, X2), _proj(T0, X3)), dim=0),
+        pts_j_px=torch.stack((_proj(T1, X1), _proj(T1, X2), _proj(T1, X3)), dim=0),
+        pts_i_norm=torch.zeros((3, 2), device=dev),
+        pts_j_norm=torch.zeros((3, 2), device=dev),
+        weights=torch.ones(3, device=dev),
+        beams=[
+            RelativePoseBeam(
+                T_21=torch.eye(4, device=dev),
+                inlier_mask=torch.ones(3, dtype=torch.bool, device=dev),
+                inliers=3,
+                score=1.0,
+                parallax_deg=5.0,
+            )
+        ],
+        idx_i=torch.tensor([10, 20, 30], device=dev, dtype=torch.long),
+        idx_j=torch.tensor([11, 21, 31], device=dev, dtype=torch.long),
+    )
+    n_m, n_o = fuse_cross_world_edges(
+        tb_f,
+        {(0, 1): edge_ov},
+        {0: [0], 1: [0, 1], 2: [1], 4: [0]},
+        {0: T0, 1: T1, 2: T2, 4: T4},
+        lambda _v: K_mat,
+        max_reproj_px=3.0,
+        device=dev,
+    )
+    assert n_m == 1 and n_o == 1, f"Expected (1 merge, 1 obs) on overlap boundary, got ({n_m}, {n_o})"
+    assert tb_f.tracks[tid_l] is not None and tb_f.tracks[tid_r] is None
+    assert set(tb_f.tracks[tid_l].obs.keys()) == {0, 1, 2, 4}
+    assert set(tb_f.tracks[tid_1side].obs.keys()) == {0, 1, 4}
+    assert tb_f.tracks[tid_bad_a] is not None and tb_f.tracks[tid_bad_b] is not None, "Conflicting shared-view tracks merged!"
+
+    # 3. _opt_state_dict_cpu round-trips cleanly on standard (and CUDA fused) Adam without GPU cloning
+    fused_modes = [False, True] if dev.type == "cuda" else [False]
+    for use_fused in fused_modes:
+        p1 = torch.nn.Parameter(torch.tensor([[1.0, -2.0], [0.5, 3.0]], device=dev, dtype=torch.float32))
+        p2 = torch.nn.Parameter(p1.detach().clone())
+        opt1 = make_adam([p1], lr=0.05, use_fused=use_fused)
+        opt2 = make_adam([p2], lr=0.05, use_fused=use_fused)
+        for _ in range(2):
+            opt1.zero_grad(set_to_none=True)
+            (p1.pow(2).sum()).backward()
+            opt1.step()
+            opt2.zero_grad(set_to_none=True)
+            (p2.pow(2).sum()).backward()
+            opt2.step()
+        sd_cpu = _opt_state_dict_cpu(opt1)
+        for st_dict in sd_cpu["state"].values():
+            for tv in st_dict.values():
+                if torch.is_tensor(tv):
+                    assert tv.device.type == "cpu", f"Expected CPU tensor in _opt_state_dict_cpu, got {tv.device}"
+        opt2.load_state_dict(sd_cpu)
+        opt1.zero_grad(set_to_none=True)
+        opt2.zero_grad(set_to_none=True)
+        ((p1 * torch.tensor([[1.5, 0.5], [-0.5, 2.0]], device=dev)).pow(2).sum()).backward()
+        ((p2 * torch.tensor([[1.5, 0.5], [-0.5, 2.0]], device=dev)).pow(2).sum()).backward()
+        opt1.step()
+        opt2.step()
+        assert float((p1 - p2).abs().max().item()) < 1e-6, "Optimizer CPU state round-trip mismatch"
+
+    # 4. preserve_adam_after_adc contiguous_prefix=True parity
+    old_a = [torch.nn.Parameter(torch.randn(10, 3, device=dev))]
+    old_b = [torch.nn.Parameter(old_a[0].detach().clone())]
+    opt_a = make_adam(old_a, lr=0.01, use_fused=False)
+    opt_b = make_adam(old_b, lr=0.01, use_fused=False)
+    for opt_x, px in ((opt_a, old_a[0]), (opt_b, old_b[0])):
+        for _ in range(2):
+            opt_x.zero_grad(set_to_none=True)
+            px.pow(2).sum().backward()
+            opt_x.step()
+    new_a = [torch.nn.Parameter(torch.cat((old_a[0].detach(), torch.zeros(4, 3, device=dev)), dim=0))]
+    new_b = [torch.nn.Parameter(torch.cat((old_b[0].detach(), torch.zeros(4, 3, device=dev)), dim=0))]
+    surv = torch.arange(10, device=dev, dtype=torch.long)
+    preserve_adam_after_adc(opt_a, old_a, new_a, surv, 4, contiguous_prefix=False)
+    preserve_adam_after_adc(opt_b, old_b, new_b, surv, 4, contiguous_prefix=True)
+    for key in ("exp_avg", "exp_avg_sq"):
+        diff_m = float((opt_a.state[new_a[0]][key] - opt_b.state[new_b[0]][key]).abs().max().item())
+        assert diff_m == 0.0, f"contiguous_prefix mismatch in {key}: {diff_m}"
+
+    # 5. need_depth=False render parity & _concat_context_gaussians frustum culling
+    torch.manual_seed(99)
+    n_r = 16
+    m_base = torch.randn((n_r, 3), device=dev) * 0.3 + torch.tensor([0.0, 0.0, 3.0], device=dev)
+    q_r = F.normalize(torch.randn((n_r, 4), device=dev), dim=-1)
+    ls_r = torch.full((n_r, 3), -2.2, device=dev)
+    op_r = torch.zeros((n_r, 1), device=dev)
+    sh_r = torch.zeros((n_r, 1, 3), device=dev)
+    m_t = m_base.clone().requires_grad_(True)
+    m_f = m_base.clone().requires_grad_(True)
+    o_d = render_gaussians(m_t, q_r, ls_r, op_r, sh_r, T0, K_mat, 64, 48, sh_degree=0, need_depth=True)
+    o_n = render_gaussians(m_f, q_r, ls_r, op_r, sh_r, T0, K_mat, 64, 48, sh_degree=0, need_depth=False)
+    assert float((o_d.rgb - o_n.rgb).abs().max().item()) < 1e-5
+    assert float((o_d.alpha - o_n.alpha).abs().max().item()) < 1e-5
+    assert float((o_d.depths_cam - o_n.depths_cam).abs().max().item()) < 1e-5
+    o_d.rgb.pow(2).sum().backward()
+    o_n.rgb.pow(2).sum().backward()
+    assert float((m_t.grad - m_f.grad).abs().max().item()) < 1e-5
+
+    ctx_dict = {
+        "means": torch.tensor([[0.0, 0.0, 3.0], [0.2, 0.0, 3.0], [0.0, 0.0, -2.0], [0.0, 0.0, -5.0]], device=dev),
+        "quats": torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 4, device=dev),
+        "log_scales": torch.full((4, 3), -2.0, device=dev),
+        "opacity_logits": torch.zeros((4, 1), device=dev),
+        "sh_coeffs": torch.zeros((4, 1, 3), device=dev),
+    }
+    r_m, _, _, _, _, n_act_c = _concat_context_gaussians(
+        m_base, q_r, ls_r, op_r, sh_r, ctx_dict, T_w2c=T0, K=K_mat, width=64, height=48
+    )
+    assert n_act_c == n_r and int(r_m.size(0)) == n_r + 2, f"Expected 2 culled behind-camera splats, got total={r_m.size(0)}"
+
+    # 6. Vectorized export_compressed_ply round-trip for exact chunk multiple (512) & non-multiple (300)
+    with tempfile.TemporaryDirectory() as tmp:
+        for n_cnt in (512, 300):
+            pts = (torch.rand((n_cnt, 3), dtype=torch.float32) - 0.5) * 2.0
+            q_p = F.normalize(torch.randn((n_cnt, 4), dtype=torch.float32), dim=-1)
+            ls_p = torch.rand((n_cnt, 3), dtype=torch.float32) * 2.0 - 3.5
+            op_p = torch.randn((n_cnt, 1), dtype=torch.float32)
+            dc_p = torch.randn((n_cnt, 1, 3), dtype=torch.float32) * 0.5
+            rest_p = torch.randn((n_cnt, 3, 3), dtype=torch.float32) * 0.2
+            src_p = Path(tmp) / f"src_{n_cnt}.ply"
+            dst_p = Path(tmp) / f"dst_{n_cnt}.compressed.ply"
+            save_standard_ply(
+                src_p,
+                {"means": pts, "quats": q_p, "log_scales": ls_p, "opacity_logits": op_p, "sh_dc": dc_p, "sh_rest": rest_p},
+            )
+            export_compressed_ply(src_p, dst_p, chunk_size=256, sh_degree=1)
+            dec = load_compressed_ply(dst_p, device=torch.device("cpu"))
+            assert int(dec["means"].size(0)) == n_cnt
+            for k in ("means", "quats", "log_scales", "opacity_logits", "sh_dc", "sh_rest"):
+                assert bool(torch.isfinite(dec[k]).all().item()), f"Non-finite {k} for N={n_cnt}"
+            nn_dist = torch.cdist(dec["means"], pts).min(dim=-1).values.max()
+            assert float(nn_dist.item()) < 2e-2, f"Max compressed position error {nn_dist.item()} for N={n_cnt}"
 
 
 _FAST_INVARIANTS = {
@@ -3847,6 +4113,7 @@ _FAST_INVARIANTS = {
     "43_mcmc_relocation_and_ultra_preset",
     "44_cloud_viewer_orbit_and_compressed_ply",
     "45_cross_world_merge_and_mega_block_context",
+    "46_cross_world_overlap_fusion_cpu_ckpt_and_rgb_mode",
 }
 
 
@@ -3907,6 +4174,7 @@ def run_all_invariants(*, fast: bool = False, device: str = "cpu", only: str | N
         ("43_mcmc_relocation_and_ultra_preset", _check_mcmc_relocation_and_ultra_preset),
         ("44_cloud_viewer_orbit_and_compressed_ply", _check_cloud_viewer_orbit_and_compressed_ply),
         ("45_cross_world_merge_and_mega_block_context", _check_cross_world_merge_and_mega_block_context),
+        ("46_cross_world_overlap_fusion_cpu_ckpt_and_rgb_mode", _check_cross_world_overlap_fusion_cpu_ckpt_and_rgb_mode),
     ]
     tokens = [t.strip().lower() for t in only.split(",") if t.strip()] if only else []
     if fast and tokens:

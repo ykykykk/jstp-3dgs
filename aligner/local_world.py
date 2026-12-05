@@ -2364,6 +2364,7 @@ class HierarchicalWorldAligner:
             lambda vid: _focal_for_view(images, vid, use_f_override, dev),
             px_thresh=max(2.5, 0.004 * float(images.width)),
             max_rad=50.0,
+            retri_reproj_px=max(8.0, 0.010 * float(images.width)),
             device=dev,
         )
         n_em, n_eo = fuse_cross_world_edges(
@@ -2372,7 +2373,7 @@ class HierarchicalWorldAligner:
             view_to_worlds,
             global_poses,
             lambda vid: _focal_for_view(images, vid, use_f_override, dev),
-            max_reproj_px=max(6.0, 0.008 * float(images.width)),
+            max_reproj_px=max(12.0, 0.012 * float(images.width)),
             device=dev,
         )
         print(
@@ -2426,6 +2427,21 @@ class HierarchicalWorldAligner:
             calibrated_focal = max(0.45 * float(images.width), min(2.0 * float(images.width), calibrated_focal * float(f_scale_box[0])))
             if use_f_override is not None:
                 use_f_override = calibrated_focal
+
+        n_em2, n_eo2 = fuse_cross_world_edges(
+            global_tracks,
+            edges,
+            view_to_worlds,
+            global_poses,
+            lambda vid: _focal_for_view(images, vid, use_f_override, dev),
+            max_reproj_px=max(4.5, 0.005 * float(images.width)),
+            device=dev,
+        )
+        if n_em2 > 0 or n_eo2 > 0:
+            print(
+                f"[Stage 2/3 CrossWorldMergePostBA] tracks={len(global_tracks)} | edge_merges={n_em2} | edge_obs={n_eo2}",
+                flush=True,
+            )
 
         # Global Post-Stitch PnP recovery pass over remaining unadmitted views
         if len(admitted_set) < v:

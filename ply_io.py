@@ -732,9 +732,41 @@ def export_compressed_ply(
     vert_table = np.zeros((n, 4), dtype="<u4")
     vert_table[:, 1] = _pack_rotations_u32(quats)
 
-    for ci in range(num_chunks):
-        s0 = ci * csize
-        s1 = min(n, s0 + csize)
+    n_full_chunks = n // csize
+    n_full = n_full_chunks * csize
+    if n_full_chunks > 0:
+        p_blk = means[:n_full].reshape(n_full_chunks, csize, 3)
+        p_min = p_blk.min(axis=1)
+        p_max = p_blk.max(axis=1)
+        p_den = np.where((p_max - p_min) > 1e-12, p_max - p_min, 1.0)
+        p_norm = np.clip((p_blk - p_min[:, None, :]) / p_den[:, None, :], 0.0, 1.0).reshape(n_full, 3)
+
+        sc_blk = log_scales[:n_full].reshape(n_full_chunks, csize, 3)
+        sc_min = sc_blk.min(axis=1)
+        sc_max = sc_blk.max(axis=1)
+        sc_den = np.where((sc_max - sc_min) > 1e-12, sc_max - sc_min, 1.0)
+        sc_norm = np.clip((sc_blk - sc_min[:, None, :]) / sc_den[:, None, :], 0.0, 1.0).reshape(n_full, 3)
+
+        c_blk = rgb[:n_full].reshape(n_full_chunks, csize, 3)
+        c_min = c_blk.min(axis=1)
+        c_max = c_blk.max(axis=1)
+        c_den = np.where((c_max - c_min) > 1e-12, c_max - c_min, 1.0)
+        c_norm = np.clip((c_blk - c_min[:, None, :]) / c_den[:, None, :], 0.0, 1.0).reshape(n_full, 3)
+
+        chunk_table[:n_full_chunks, 0:3] = p_min
+        chunk_table[:n_full_chunks, 3:6] = p_max
+        chunk_table[:n_full_chunks, 6:9] = sc_min
+        chunk_table[:n_full_chunks, 9:12] = sc_max
+        chunk_table[:n_full_chunks, 12:15] = c_min
+        chunk_table[:n_full_chunks, 15:18] = c_max
+
+        vert_table[:n_full, 0] = _pack111011(p_norm[:, 0], p_norm[:, 1], p_norm[:, 2])
+        vert_table[:n_full, 2] = _pack111011(sc_norm[:, 0], sc_norm[:, 1], sc_norm[:, 2])
+        vert_table[:n_full, 3] = _pack8888(c_norm[:, 0], c_norm[:, 1], c_norm[:, 2], alpha[:n_full])
+
+    if n_full < n:
+        ci = n_full_chunks
+        s0, s1 = n_full, n
 
         p_sub = means[s0:s1]
         p_min = p_sub.min(axis=0)

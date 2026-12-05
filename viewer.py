@@ -480,7 +480,8 @@ def _prepare_resident_splats(ply_path: str | Path, device: torch.device, max_spl
             for k, v in data.items()
         }
 
-    means_np = data["means"].detach().cpu().numpy().astype(np.float64)
+    stride_m = max(1, int(data["means"].size(0)) // 200_000)
+    means_np = data["means"][::stride_m].detach().cpu().numpy().astype(np.float64)
     sh_coeffs = _ply_sh_coeffs_from_dict(data).float().contiguous().to(device)
     quats_raw = data["quats"].float()
     quats = (quats_raw / torch.sqrt((quats_raw * quats_raw).sum(dim=-1, keepdim=True) + 1e-12)).contiguous().to(device)
@@ -567,6 +568,7 @@ def _render_single_frame(
             int(height),
             sh_degree=max(0, eff_sh),
             bg_color=bg_t,
+            need_depth=(render_mode.upper() == "DEPTH"),
             backend=backend,
         )
         mode_u = render_mode.upper()
