@@ -12,7 +12,7 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from .geometry import quat_to_rotmat
+from ..core.geometry import quat_to_rotmat
 
 
 C0 = 0.28209479177387814
@@ -594,6 +594,7 @@ def _render_gsplat_batch(
         Ks=K_b.float().contiguous(),
         width=width,
         height=height,
+        near_plane=0.05,
         eps2d=eps2d,
         sh_degree=sh_degree,
         render_mode=("RGB+D" if need_depth else "RGB"),
@@ -920,8 +921,8 @@ def get_backend_diagnostics() -> dict:
     gcc_path = shutil.which("gcc")
     gxx_path = shutil.which("g++")
 
-    from .config import JSTP3DGSConfig
-    from .hardware import compute_auto_profile, profile_to_dict
+    from ..config import JSTP3DGSConfig
+    from ..core.hardware import compute_auto_profile, profile_to_dict
 
     auto_profile = compute_auto_profile(
         torch.device("cuda" if cuda_avail else "cpu"),

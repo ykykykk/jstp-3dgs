@@ -22,8 +22,8 @@ from PIL import Image
 import torch
 from torch import Tensor
 
-from .ply_io import inspect_compressed_ply_header, load_any_ply, _read_ply_header
-from .renderer import render_gaussians
+from .field.ply_io import inspect_compressed_ply_header, load_any_ply, _read_ply_header
+from .train.renderer import render_gaussians
 
 
 _CLOUDFLARED_LINUX_URLS = {

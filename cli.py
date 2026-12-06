@@ -9,14 +9,11 @@ from time import perf_counter
 
 import torch
 
-from .aligner import HierarchicalWorldAligner
-from .aligner.tracks import _trim_linux_heap
 from .config import PRESETS, get_preset_config
-from .consolidator import SpatialBlockConsolidator
-from .data import StreamingImageStore, load_image_set
-from .diagnostics import run_diagnostics
-from .hardware import compute_auto_profile, configure_torch_backends, format_profile_summary, profile_to_dict
-from .ply_io import (
+from .core.data import StreamingImageStore, load_image_set
+from .core.hardware import compute_auto_profile, configure_torch_backends, format_profile_summary, profile_to_dict
+from .eval import eval_poses, run_diagnostics
+from .field.ply_io import (
     export_compressed_ply,
     inspect_ply_header_stats,
     load_ply_frustum_subset,
@@ -24,7 +21,15 @@ from .ply_io import (
     save_comparison_grid,
     save_transforms_json,
 )
-from .renderer import _gsplat_available, check_gsplat_parity, get_backend_diagnostics, psnr_from_rgb, render_gaussians
+from .sfm import WorldGraphAligner, _trim_linux_heap
+from .train import (
+    SpatialBlockEngine,
+    _gsplat_available,
+    check_gsplat_parity,
+    get_backend_diagnostics,
+    psnr_from_rgb,
+    render_gaussians,
+)
 from .viewer import launch_cloud_viewer, render_orbit_video
 
 
@@ -97,7 +102,6 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         image_width=args.width,
         image_height=args.height,
         image_indices=img_indices,
-        sensory_steps=args.sensory_steps,
         consolidation_steps=args.consolidation_steps,
         max_gaussians=args.max_gaussians,
         holdout_every=args.holdout_every,
@@ -107,6 +111,9 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         local_world_size=args.local_world_size,
         num_spatial_blocks=args.num_blocks,
         block_max_gaussians=args.block_max_gaussians,
+        field_type=getattr(args, "field_type", None),
+        refine_poses=True if getattr(args, "refine_poses", False) else None,
+        optimize_distortion=True if getattr(args, "optimize_distortion", False) else None,
         resume=True if args.resume else None,
     )
 
@@ -147,19 +154,22 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
 
     stage2_dir = out_dir / "stage2_alignment"
     stage2_ckpt = stage2_dir / "state.pt"
+    track_anchors = None
     if cfg.resume and stage2_ckpt.is_file():
         ckpt = torch.load(stage2_ckpt, map_location=dev, weights_only=False)
         field = ckpt["field"].to(dev)
         cal = _move_tensors_to(ckpt["cal"], dev)
         align_rep = ckpt["align_rep"]
+        track_anchors = ckpt.get("track_anchors", None)
     else:
-        aligner = HierarchicalWorldAligner(cfg)
-        field, _encoder, cal, _tape, align_rep = aligner.align_and_initialize(images, checkpoint_dir=out_dir)
+        aligner = WorldGraphAligner(cfg)
+        field, cal, align_rep = aligner.align_and_initialize(images, checkpoint_dir=out_dir)
+        track_anchors = aligner.last_track_anchors
         if cfg.resume:
             stage2_dir.mkdir(parents=True, exist_ok=True)
             stage2_tmp = stage2_ckpt.with_name(stage2_ckpt.name + ".tmp")
             torch.save(
-                {"field": field, "cal": cal, "align_rep": align_rep},
+                {"field": field, "cal": cal, "align_rep": align_rep, "track_anchors": track_anchors},
                 stage2_tmp,
             )
             os.replace(stage2_tmp, stage2_ckpt)
@@ -167,6 +177,9 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
                 json.dumps(asdict(align_rep), indent=2, ensure_ascii=False),
                 encoding="utf-8",
             )
+
+    k1_val = float(field.distortion[0].item()) if hasattr(field, "distortion") else float(getattr(align_rep, "calibrated_k1", 0.0))
+    k2_val = float(field.distortion[1].item()) if hasattr(field, "distortion") else float(getattr(align_rep, "calibrated_k2", 0.0))
 
     if getattr(args, "stop_after_stage2", False):
         K_full = field.view_K(images.width, images.height)
@@ -181,6 +194,8 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
             admitted_flags,
             images.width,
             images.height,
+            k1=k1_val,
+            k2=k2_val,
         )
         elapsed = round(perf_counter() - t0, 2)
         meta0 = images.get_meta(0)
@@ -221,14 +236,16 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         )
         return
 
-    consolidator = SpatialBlockConsolidator(cfg)
-    cons_rep, ply_path = consolidator.consolidate_blocks(
+    engine = SpatialBlockEngine(cfg)
+    cons_rep, ply_path = engine.consolidate_blocks(
         field,
         images,
         cal,
         admitted_views=align_rep.admitted_views,
         out_dir=out_dir,
         anchor_view=align_rep.seed_pair[0],
+        stage2_reproj_px=align_rep.ba_median_reproj_px,
+        track_anchors=track_anchors,
     )
 
     K_full = field.view_K(images.width, images.height)
@@ -243,6 +260,8 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         admitted_flags,
         images.width,
         images.height,
+        k1=k1_val,
+        k2=k2_val,
     )
 
     # Render up to 6 visual verification previews (target | rendered | 3x error)
@@ -251,6 +270,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
     pred_previews = []
     per_view_psnr = []
     preview_vids = _select_preview_views(align_rep.admitted_views, max_views=16)
+    grid_vids = set(_select_preview_views(preview_vids, max_views=6))
     def _render_preview_view(
         vid: int,
         means: torch.Tensor,
@@ -280,24 +300,16 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         pred = field.apply_view_exposure(out.rgb, vid)
         pv = round(psnr_from_rgb(pred, rgb_gt), 2)
         per_view_psnr.append({"view_idx": vid, "name": images.get_meta(vid).name, "psnr": pv})
-        if len(gt_previews) < 6:
+        if vid in grid_vids and len(gt_previews) < 6:
             gt_previews.append(rgb_gt)
             pred_previews.append(pred)
 
     with torch.no_grad():
         if cons_rep.num_blocks_merged <= 1:
-            use_frustum = cfg.frustum_cull_latent or field.num_gaussians > 4096
-            dense_attrs = None if use_frustum else field.effective_attributes()
-            for vid in preview_vids:
-                if dense_attrs is not None:
-                    means, quats, log_scales, op_logits, sh_coeffs, _, _ = dense_attrs
-                else:
-                    _, means, quats, log_scales, op_logits, sh_coeffs, _, _, _ = (
-                        field.effective_attributes_for_view(poses_list[vid], K_full, images.width, images.height)
-                    )
-                if means.size(0) == 0:
-                    continue
-                _render_preview_view(vid, means, quats, log_scales, op_logits, sh_coeffs)
+            means, quats, log_scales, op_logits, sh_coeffs = field.render_attributes()
+            if means.size(0) > 0:
+                for vid in preview_vids:
+                    _render_preview_view(vid, means, quats, log_scales, op_logits, sh_coeffs)
         elif ply_path.is_file():
             load_full_preview = cons_rep.final_gaussians <= 300_000
             if not load_full_preview and dev.type == "cuda" and cons_rep.final_gaussians <= 8_000_000:
@@ -490,7 +502,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
 
 
 def cmd_verify(args: argparse.Namespace) -> None:
-    from .tests.verify_invariants import run_all_invariants
+    from .tests.runner import run_all_invariants
 
     run_all_invariants(
         fast=bool(getattr(args, "fast", False)),
@@ -511,8 +523,6 @@ def cmd_diagnose(args: argparse.Namespace) -> None:
 
 
 def cmd_eval_poses(args: argparse.Namespace) -> None:
-    from .pose_eval import eval_poses
-
     res = eval_poses(
         args.pred,
         args.ref_colmap,
@@ -591,16 +601,19 @@ def main(argv=None) -> None:
     pr.add_argument("--out", required=True, help="Output directory")
     pr.add_argument(
         "--preset",
-        default="low_gpu",
+        default="standard",
         choices=tuple(PRESETS.keys()),
     )
     pr.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     pr.add_argument("--backend", default=None, choices=("auto", "torch_tile", "gsplat"))
+    pr.add_argument("--field-type", default=None, choices=("explicit", "anchor_latent"), help="Gaussian field representation (default: explicit)")
+    pr.add_argument("--refine-poses", action="store_true", help="Allow Stage 3 camera pose refinement (first 25%% steps with 2D-3D track anchors; default: geometry-locked)")
+    pr.add_argument("--optimize-distortion", action="store_true", help="Jointly optimize Brown-Conrady radial distortion (k1, k2) during Stage 2 BA")
     pr.add_argument("--max-images", type=int, default=None)
     pr.add_argument("--indices", default=None, help="Comma-separated 0-based image indices, e.g. 0,1,2,3")
     pr.add_argument("--width", type=int, default=None)
     pr.add_argument("--height", type=int, default=None)
-    pr.add_argument("--sensory-steps", type=int, default=None)
+    pr.add_argument("--sensory-steps", type=int, default=None, help="Legacy CLI compatibility flag (unused in zero-CNN v1.0)")
     pr.add_argument("--consolidation-steps", type=int, default=None)
     pr.add_argument("--max-gaussians", type=int, default=None)
     pr.add_argument("--holdout-every", type=int, default=None)

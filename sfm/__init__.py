@@ -1,51 +1,50 @@
-"""Modular JSTP pose-free SfM & 2nd-order LM Bundle Adjustment package."""
-from .ba_lm import (
-    lm_bundle_adjustment,
-    lm_compute_analytical_jacobians,
-    lm_refine_pose_single,
-)
-from .local_world import (
-    HierarchicalWorldAligner,
-    LocalWorldAligner,
-    _deserialize_edges,
-    _deserialize_encoded_views,
-    _serialize_edges,
-    _serialize_encoded_views,
-)
-from .matching import (
+"""Unified zero-COLMAP Structure-from-Motion (RootSIFT, BoW, LO-F-RANSAC, Sim(3), float64 LM Schur BA)."""
+from .ba_lm import lm_bundle_adjustment, lm_compute_analytical_jacobians, lm_refine_pose_single
+from .features import (
+    ViewFeatures,
+    build_scene_bow_tfidf_sim,
     decompose_essential_from_F,
+    deserialize_view_features,
     estimate_focal_from_fundamental_edges,
     estimate_fundamental_ransac,
     estimate_homography_inlier_ratio,
     extract_rootsift_keypoints_batch,
+    extract_view_features,
     match_rootsift_pairs_gpu,
+    serialize_view_features,
 )
 from .tracks import (
     AlignmentReport,
     TrackBank,
     _PairEdge,
     _Track,
+    _trim_linux_heap,
+    export_track_anchors,
+    fuse_cross_world_edges,
     merge_cross_world_tracks,
     partition_view_graph_into_worlds,
     retriangulate_tracks,
 )
+from .world_graph import WorldGraphAligner
 
 __all__ = [
     "AlignmentReport",
-    "HierarchicalWorldAligner",
-    "LocalWorldAligner",
     "TrackBank",
+    "ViewFeatures",
+    "WorldGraphAligner",
     "_PairEdge",
     "_Track",
-    "_deserialize_edges",
-    "_deserialize_encoded_views",
-    "_serialize_edges",
-    "_serialize_encoded_views",
+    "_trim_linux_heap",
+    "build_scene_bow_tfidf_sim",
     "decompose_essential_from_F",
+    "deserialize_view_features",
     "estimate_focal_from_fundamental_edges",
     "estimate_fundamental_ransac",
     "estimate_homography_inlier_ratio",
+    "export_track_anchors",
     "extract_rootsift_keypoints_batch",
+    "extract_view_features",
+    "fuse_cross_world_edges",
     "lm_bundle_adjustment",
     "lm_compute_analytical_jacobians",
     "lm_refine_pose_single",
@@ -53,4 +52,5 @@ __all__ = [
     "merge_cross_world_tracks",
     "partition_view_graph_into_worlds",
     "retriangulate_tracks",
+    "serialize_view_features",
 ]

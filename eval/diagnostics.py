@@ -9,10 +9,10 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from .data import load_image_set
-from .geometry import se3_exp
-from .ply_io import _read_ply_header, load_ply_frustum_subset, load_standard_ply
-from .renderer import photometric_loss_batch, psnr_from_rgb, render_gaussians_batch
+from ..core.data import load_image_set
+from ..core.geometry import se3_exp
+from ..field.ply_io import _read_ply_header, load_ply_frustum_subset, load_standard_ply
+from ..train.renderer import photometric_loss_batch, psnr_from_rgb, render_gaussians_batch
 
 
 def _resolve_dev(device: str) -> torch.device:
@@ -139,15 +139,15 @@ def run_diagnostics(
                 int(fr.get("view_index", idx)) for idx, fr in enumerate(tf["frames"]) if fr.get("admitted", True)
             ]
             h_off_s2 = (
-                int((rep.get("config") or {}).get("holdout_offset", eff_holdout - 1)) % eff_holdout
+                int((rep.get("config") or {}).get("holdout_offset", 0)) % eff_holdout
                 if eff_holdout > 0
                 else 0
             )
             ho_vids = (
                 {
                     v
-                    for pos, v in enumerate(admitted_set_order)
-                    if eff_holdout > 0 and len(admitted_set_order) >= 4 and (pos % eff_holdout == h_off_s2)
+                    for v in admitted_set_order
+                    if eff_holdout > 0 and len(admitted_set_order) >= 4 and (v % eff_holdout == h_off_s2)
                 }
                 if eff_holdout > 0
                 else set()
@@ -332,14 +332,14 @@ def run_diagnostics(
         ]
         cfg_rep = rep.get("config") or {}
         h_off = (
-            int(cfg_rep.get("holdout_offset", eff_holdout - 1)) % eff_holdout
+            int(cfg_rep.get("holdout_offset", 0)) % eff_holdout
             if eff_holdout > 0
             else 0
         )
         heldout_vids = [
             v
-            for pos, v in enumerate(admitted_vids)
-            if eff_holdout > 0 and len(admitted_vids) >= 4 and (pos % eff_holdout == h_off)
+            for v in admitted_vids
+            if eff_holdout > 0 and len(admitted_vids) >= 4 and (v % eff_holdout == h_off)
         ]
         if heldout_vids:
             eval_held = _sample_eval_vids(heldout_vids, max_n=max(1, max_heldout_eval))

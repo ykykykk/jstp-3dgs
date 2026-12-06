@@ -124,7 +124,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--cache-extra-scenes", default="garden,bicycle")
     p.add_argument("--drive-dataset-name", default="custom_scene")
     p.add_argument("--run-name", default="mipnerf360_garden_l4_v1")
-    p.add_argument("--preset", default="low_gpu", choices=("cpu_smoke", "low_gpu", "full", "large_scene", "massive_scene"))
+    p.add_argument(
+        "--preset",
+        default="standard",
+        choices=("smoke", "standard", "ultra", "mega", "giga", "cpu_smoke", "low_gpu", "full", "large_scene", "massive_scene"),
+    )
     p.add_argument("--backend", default="auto", choices=("auto", "gsplat", "torch_tile"))
     p.add_argument("--verify-mode", default="fast", choices=("fast", "full", "skip"))
     p.add_argument("--verify-device", default="auto", choices=("auto", "cpu", "cuda"))

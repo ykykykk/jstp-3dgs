@@ -346,6 +346,9 @@ def save_transforms_json(
     admitted: list[bool],
     width: int,
     height: int,
+    *,
+    k1: float = 0.0,
+    k2: float = 0.0,
 ) -> Path:
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -383,6 +386,8 @@ def save_transforms_json(
         "fl_y": fy,
         "cx": cx,
         "cy": cy,
+        "k1": float(k1),
+        "k2": float(k2),
         "camera_angle_x": 2.0 * float(np.arctan(0.5 * width / max(fx, 1e-6))),
         "frames": frames,
     }
