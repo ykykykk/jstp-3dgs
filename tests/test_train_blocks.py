@@ -383,6 +383,42 @@ def test_v2_2dgs_packed_surfel_losses_and_halo_hygiene(dev: torch.device) -> Non
             # 2DGS surfels must have razor-thin normal axis s_z <= 0.05 * min(s_x, s_y)
             assert float((sc2[:, 2] / torch.minimum(sc2[:, 0], sc2[:, 1]).clamp_min(1e-8)).max().item()) < 0.05
 
+    # 4. v2.1 regression guard: aerial-scale surfels (s_max < 0.008*ext) MUST still split when screen-space max_radii_px >= 5px
+    n_ae = 32
+    ef_ae = ExplicitGaussianField(
+        torch.randn((n_ae, 3), device=dev) * 0.5,
+        torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=dev).repeat(n_ae, 1),
+        torch.log(torch.tensor([[0.010, 0.010, 0.0002]], device=dev)).repeat(n_ae, 1),
+        torch.full((n_ae, 1), 1.5, device=dev),
+        torch.zeros((n_ae, 1, 3), device=dev),
+        num_views=4, init_focal=64.0, sh_degree=0,
+    ).to(dev)
+    opt_ae = torch.optim.Adam(ef_ae.per_gaussian_parameters(), lr=1e-3)
+    res_ae = apply_unified_growth_step(
+        ef_ae, opt_ae,
+        pos_vec_acc=torch.full((n_ae, 2), 9e-5, device=dev),
+        pos_abs_acc=torch.full((n_ae,), 9e-5, device=dev),
+        sh_vec_acc=torch.zeros((n_ae, 3), device=dev),
+        sh_abs_acc=torch.zeros((n_ae,), device=dev),
+        vis_counts=torch.ones((n_ae,), device=dev),
+        max_scale_allowed=torch.full((n_ae,), 1.0, device=dev),
+        max_gaussians=128,
+        dead_opacity=0.05,
+        growth_ratio=0.10,
+        needle_split_ratio=8.0,
+        ext=3.1,
+        step=100,
+        adc_interval=100,
+        adc_until_step=1000,
+        pos_grad_thresh=0.00006,
+        is_2dgs=True,
+        adaptive_growth=True,
+        max_radii_px=torch.full((n_ae,), 14.0, device=dev),
+        split_rad_px=5.0,
+    )
+    assert res_ae["split"] > 0, f"Blurry 14px aerial surfels failed to split under v2.1 screen-space rule: {res_ae}"
+    assert float(torch.exp(ef_ae.log_scales.data[:, :2]).min().item()) < 0.008, "Split child surfels did not shrink!"
+
 
 TESTS: list[tuple[str, object, bool]] = [
     ("train_renderer_autograd_chunk_parity", test_renderer_autograd_chunk_and_gsplat_parity, True),

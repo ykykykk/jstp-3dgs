@@ -262,6 +262,8 @@ def apply_unified_growth_step(
     halo_bounds: tuple[Tensor, Tensor] | None = None,
     is_2dgs: bool = False,
     adaptive_growth: bool = True,
+    max_radii_px: Tensor | None = None,
+    split_rad_px: float = 5.0,
 ) -> dict[str, int]:
     """Unified JSTP conflict-attribution + error-driven adaptive 2DGS/3DGS growth, surfel-safe needle split & Adam preservation."""
     signals = classify_conflict_signals(
@@ -271,6 +273,7 @@ def apply_unified_growth_step(
     avg_pos_abs = signals["avg_pos_abs"]
     pos_conflict = signals["pos_conflict"]
     app_only = signals["app_only_mask"]
+    geom_active = signals["geom_conflict_mask"]
     geom_score = avg_pos_abs * (1.0 + 0.5 * pos_conflict) * torch.where(app_only, 0.25, 1.0)
     app_boosts = int(app_only.sum().item())
 
@@ -394,32 +397,42 @@ def apply_unified_growth_step(
                     ex_ax = sc_cur[extreme, :2].argmax(dim=-1) if is_2dgs else sc_cur[extreme].argmax(dim=-1)
                     field.log_scales.data[extreme, ex_ax] = (field.log_scales.data[extreme, ex_ax] + math.log(0.70)).clamp_min(-9.0)
 
-    # 2b. High-gradient large-surface splitting (sharper detail & solid opacity, excluding appearance-only conflict splats)
+    # 2b. High-gradient screen-space & world-scale splitting (scale-invariant across tabletop & 150m aerial scenes!)
     room_blob = max(0, int(max_gaussians) - n_orig - n_split)
-    split_size_thresh = (0.015 if adaptive_growth else 0.05) * float(ext)
-    if room_blob // 2 > 0 and n_orig > 0:
+    split_size_thresh = (0.008 if adaptive_growth else 0.05) * float(ext)
+    min_split_scale = 1.5e-4 * float(ext)
+    use_rad_split = max_radii_px is not None and max_radii_px.numel() == n_orig
+    if room_blob > 0 and n_orig > 0:
+        if use_rad_split:
+            large_for_split = (s_max_cur > split_size_thresh) | ((max_radii_px >= float(split_rad_px)) & (s_max_cur > min_split_scale))
+        else:
+            large_for_split = s_max_cur > split_size_thresh
         blob_idx = (
-            (~already_split) & (~app_only) & vis_ok & (s_max_cur > split_size_thresh) & (avg_pos_abs >= float(pos_grad_thresh)) & (op_work >= float(dead_opacity))
+            (~already_split) & (~app_only) & vis_ok & large_for_split & geom_active & (op_work >= float(dead_opacity))
         ).nonzero(as_tuple=False).squeeze(-1)
         if blob_idx.numel() > 0:
             if blob_idx.numel() > 1:
-                blob_idx = blob_idx[torch.argsort(geom_score[blob_idx] * s_max_cur[blob_idx], descending=True)]
-            bl_cap = max(32, n_orig // (8 if adaptive_growth else 16))
-            bl_idx = blob_idx[: min(int(blob_idx.numel()), room_blob // 2, bl_cap)]
-            n_split += _split_explicit_along_major(
-                field, opt, old_per_g, bl_idx, sc_cur, offset_frac=0.40, scale_mult=0.625, uniform_shrink=True, is_2dgs=is_2dgs, add_lists=add_lists
-            )
-            already_split[bl_idx] = True
+                rad_w = max_radii_px[blob_idx].clamp_min(1.0) if use_rad_split else s_max_cur[blob_idx]
+                blob_idx = blob_idx[torch.argsort(geom_score[blob_idx] * rad_w, descending=True)]
+            bl_cap = max(64, int(math.ceil(float(n_orig) * (0.16 if adaptive_growth else 0.08))))
+            bl_room = max(1, (room_blob * 2) // 3) if adaptive_growth else (room_blob // 2)
+            bl_idx = blob_idx[: min(int(blob_idx.numel()), bl_room, bl_cap)]
+            if bl_idx.numel() > 0:
+                n_split += _split_explicit_along_major(
+                    field, opt, old_per_g, bl_idx, sc_cur, offset_frac=0.40, scale_mult=0.625, uniform_shrink=True, is_2dgs=is_2dgs, add_lists=add_lists
+                )
+                already_split[bl_idx] = True
 
-    # 3. Error/gradient-driven adaptive cloning (no blind r_needed quota flooding -> solid high-opacity surfaces & fast training!)
+    # 3. Error/gradient-driven adaptive cloning (fine-detail growth without blind quota flooding)
     room_grow = max(0, int(max_gaussians) - n_orig - n_split)
     n_grow = 0
     if room_grow > 0 and n_orig > 0:
         if adaptive_growth:
-            hi_grad_mask = (~already_split) & vis_ok & (op_work >= float(dead_opacity)) & (avg_pos_abs >= float(pos_grad_thresh))
+            hi_grad_mask = (~already_split) & (~app_only) & vis_ok & (op_work >= float(dead_opacity)) & geom_active
             elig_idx = hi_grad_mask.nonzero(as_tuple=False).squeeze(-1)
-            step_cap = max(64, int(math.ceil(float(n_orig) * max(0.30, float(growth_ratio)))))
-            if elig_idx.numel() == 0 and n_orig < int(0.25 * float(max_gaussians)):
+            total_step_cap = max(96, int(math.ceil(float(n_orig) * max(0.24, float(growth_ratio)))))
+            step_cap = max(0, total_step_cap - n_split)
+            if elig_idx.numel() == 0 and n_split == 0 and n_orig < int(0.25 * float(max_gaussians)):
                 vis_live_g = ((~already_split) & vis_ok & (op_work >= float(dead_opacity))).nonzero(as_tuple=False).squeeze(-1)
                 if vis_live_g.numel() > 0:
                     elig_idx = vis_live_g

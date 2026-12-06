@@ -279,6 +279,11 @@ class SceneTrainer:
                     sh_vec_acc = ck["sh_vec_acc"].to(dev)
                     sh_abs_acc = ck["sh_abs_acc"].to(dev)
                     vis_counts = ck["vis_counts"].to(dev)
+                    max_radii_px = (
+                        ck["max_radii_px"].to(dev)
+                        if ("max_radii_px" in ck and ck["max_radii_px"].shape == vis_counts.shape)
+                        else torch.zeros_like(vis_counts)
+                    )
                     stats.update(dict(ck["stats"]))
                     history = list(ck["history"])
                     runtime_backend = str(ck.get("runtime_backend", runtime_backend))
@@ -302,6 +307,7 @@ class SceneTrainer:
             sh_vec_acc = torch.zeros((n_acc, 3), device=dev, dtype=torch.float32)
             sh_abs_acc = torch.zeros(n_acc, device=dev, dtype=torch.float32)
             vis_counts = torch.zeros(n_acc, device=dev, dtype=torch.float32)
+            max_radii_px = torch.zeros(n_acc, device=dev, dtype=torch.float32)
 
         w_probs = (w_tr.cpu() / w_tr.cpu().sum())
         t_loop0 = perf_counter()
@@ -358,8 +364,23 @@ class SceneTrainer:
                     and t_frac < self.cfg.coarse_warmup_frac
                 )
                 op_reg_scale = 1.0 if step <= self.cfg.adc_until_step else 0.0
-                dist_w = float(getattr(self.cfg, "dist_loss_weight", 0.0)) if (is_2dgs and t_frac >= float(getattr(self.cfg, "dist_start_frac", 0.20))) else 0.0
-                norm_w = float(getattr(self.cfg, "normal_loss_weight", 0.0)) if (is_2dgs and t_frac >= float(getattr(self.cfg, "normal_start_frac", 0.25))) else 0.0
+                if is_2dgs:
+                    post_adc = step > self.cfg.adc_until_step
+                    d_sf = float(getattr(self.cfg, "dist_start_frac", 0.20))
+                    n_sf = float(getattr(self.cfg, "normal_start_frac", 0.25))
+                    adc_f = float(max(1, self.cfg.adc_until_step)) / float(max(1, self.cfg.consolidation_steps))
+                    if post_adc:
+                        d_ramp, n_ramp = 1.0, 1.0
+                    else:
+                        d_prog = min(1.0, max(0.0, (t_frac - d_sf) / max(0.05, adc_f - d_sf))) if t_frac >= d_sf else -1.0
+                        n_prog = min(1.0, max(0.0, (t_frac - n_sf) / max(0.05, adc_f - n_sf))) if t_frac >= n_sf else -1.0
+                        d_ramp = (0.35 + 0.65 * d_prog) if d_prog >= 0.0 else 0.0
+                        n_ramp = (0.35 + 0.65 * n_prog) if n_prog >= 0.0 else 0.0
+                    dist_w = float(getattr(self.cfg, "dist_loss_weight", 0.0)) * d_ramp
+                    norm_w = float(getattr(self.cfg, "normal_loss_weight", 0.0)) * n_ramp
+                else:
+                    dist_w = 0.0
+                    norm_w = 0.0
 
                 opt.zero_grad(set_to_none=True)
                 if b_views >= 2:
@@ -387,6 +408,13 @@ class SceneTrainer:
                     n_act_g = (int(active_idx.numel()) * field.k_children) if (is_anchor and active_idx is not None) else (int(active_idx.numel()) if active_idx is not None else field.num_gaussians)
                     vis_bv = out_b.visible_mask[:, :n_act_g]
                     vis_cnt_m = vis_bv.float().sum(dim=0)
+                    rad_scale = 1.0 if use_full_res else 2.0
+                    rad_bv = out_b.radii[:, :n_act_g].detach().max(dim=0).values * rad_scale
+                    if not is_anchor:
+                        if active_idx is not None:
+                            max_radii_px[active_idx] = torch.maximum(max_radii_px[active_idx], rad_bv)
+                        else:
+                            max_radii_px = torch.maximum(max_radii_px, rad_bv)
                     g2d_t = out_b.grad_2d if out_b.grad_2d is not None else out_b.means2d
                     if g2d_t is not None and g2d_t.grad is not None:
                         if out_b.packed_gaussian_ids is not None and g2d_t.ndim == 2:
@@ -478,6 +506,13 @@ class SceneTrainer:
                     n_act_g = (int(active_idx.numel()) * field.k_children) if (is_anchor and active_idx is not None) else (int(active_idx.numel()) if active_idx is not None else field.num_gaussians)
                     vis_l = out.visible_mask[:n_act_g]
                     vis_lf = vis_l.float()
+                    rad_scale = 1.0 if use_full_res else 2.0
+                    rad_s = out.radii[:n_act_g].detach() * rad_scale
+                    if not is_anchor:
+                        if active_idx is not None:
+                            max_radii_px[active_idx] = torch.maximum(max_radii_px[active_idx], rad_s)
+                        else:
+                            max_radii_px = torch.maximum(max_radii_px, rad_s)
                     g2d_s = out.grad_2d if out.grad_2d is not None else out.means2d
                     if g2d_s is not None and g2d_s.grad is not None:
                         if out.packed_gaussian_ids is not None and g2d_s.ndim == 2:
@@ -593,6 +628,12 @@ class SceneTrainer:
                         radial_mult = ((m_ref - ref_center.unsqueeze(0)).norm(dim=-1) / max(ext_val, cam_rad)).clamp_min(1.0)
                         max_scale_allowed = (0.08 * ext_val * radial_mult).clamp(max=max(0.15, 2.0 * max_scale_frac * ext_val))
 
+                        eff_pos_thresh = (
+                            float(getattr(self.cfg, "pos_grad_thresh_2dgs", 0.00006))
+                            if is_2dgs
+                            else float(self.cfg.pos_grad_thresh)
+                        )
+                        eff_split_rad = float(getattr(self.cfg, "split_rad_px", 5.0)) if is_2dgs else max(6.0, float(getattr(self.cfg, "split_rad_px", 5.0)))
                         g_res = apply_unified_growth_step(
                             field, opt,
                             pos_vec_acc=pos_vec_acc, pos_abs_acc=pos_abs_acc, sh_vec_acc=sh_vec_acc, sh_abs_acc=sh_abs_acc, vis_counts=vis_counts,
@@ -600,9 +641,11 @@ class SceneTrainer:
                             dead_opacity=self.cfg.mcmc_dead_opacity, growth_ratio=self.cfg.mcmc_growth_ratio,
                             needle_split_ratio=self.cfg.needle_split_ratio, ext=ext_val,
                             step=step, adc_interval=self.cfg.adc_interval, adc_until_step=self.cfg.adc_until_step,
-                            pos_grad_thresh=self.cfg.pos_grad_thresh, app_conflict_thresh=self.cfg.app_conflict_thresh,
+                            pos_grad_thresh=eff_pos_thresh, app_conflict_thresh=self.cfg.app_conflict_thresh,
                             interior_bounds=interior_bounds, halo_bounds=halo_bounds,
                             is_2dgs=is_2dgs, adaptive_growth=bool(getattr(self.cfg, "adaptive_growth", True)),
+                            max_radii_px=None if is_anchor else max_radii_px,
+                            split_rad_px=eff_split_rad,
                         )
                         stats["mcmc_relocated"] += int(g_res["relocated"])
                         stats["geom_splits"] += int(g_res["split"])
@@ -616,6 +659,7 @@ class SceneTrainer:
                     sh_vec_acc = torch.zeros((n_acc, 3), device=dev, dtype=torch.float32)
                     sh_abs_acc = torch.zeros(n_acc, device=dev, dtype=torch.float32)
                     vis_counts = torch.zeros(n_acc, device=dev, dtype=torch.float32)
+                    max_radii_px = torch.zeros(n_acc, device=dev, dtype=torch.float32)
                     if dev.type == "cuda":
                         torch.cuda.empty_cache()
 
@@ -656,6 +700,7 @@ class SceneTrainer:
                             "sh_vec_acc": sh_vec_acc.detach().cpu(),
                             "sh_abs_acc": sh_abs_acc.detach().cpu(),
                             "vis_counts": vis_counts.detach().cpu(),
+                            "max_radii_px": max_radii_px.detach().cpu(),
                             "stats": dict(stats),
                             "history": list(history),
                             "runtime_backend": runtime_backend,
@@ -677,7 +722,7 @@ class SceneTrainer:
             except OSError:
                 pass
 
-        del opt, pos_vec_acc, pos_abs_acc, sh_vec_acc, sh_abs_acc, vis_counts
+        del opt, pos_vec_acc, pos_abs_acc, sh_vec_acc, sh_abs_acc, vis_counts, max_radii_px
         if dev.type == "cuda":
             torch.cuda.empty_cache()
 

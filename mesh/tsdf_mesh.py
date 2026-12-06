@@ -167,9 +167,9 @@ def _clean_mesh_for_isaac(
                 mesh.remove_triangles_by_mask(drop_tri)
                 mesh.remove_unreferenced_vertices()
 
-    # Volume-preserving Taubin smoothing (removes Marching Cubes micro-ripple without shrinking terrain/walls!)
+    # Volume-preserving Taubin smoothing (3 iters removes Marching Cubes ripple & flat-surface chatter while keeping crisp edges)
     if len(mesh.triangles) > 0:
-        mesh = mesh.filter_smooth_taubin(number_of_iterations=4)
+        mesh = mesh.filter_smooth_taubin(number_of_iterations=3)
         mesh.remove_degenerate_triangles()
         mesh.remove_non_manifold_edges()
         mesh.remove_unreferenced_vertices()
@@ -411,9 +411,11 @@ def extract_isaac_meshes(
     K_np[1, 2] *= sy
     K_t = torch.tensor(K_np, device=dev, dtype=torch.float32)
 
-    # Load PLY (full GPU load if <= 3.5M Gaussians, else streaming frustum subset per view)
+    # Load PLY directly into GPU memory when VRAM comfortably fits it (12M splats ≈ 2.8 GB on 24GB RTX 3090!)
     n_hdr, _, _ = _read_ply_header(ply_p)
-    stream_ply = n_hdr > 3_500_000
+    vram_gb = (float(torch.cuda.get_device_properties(dev).total_memory) / (1024.0 ** 3)) if dev.type == "cuda" else 0.0
+    max_in_mem = 12_000_000 if vram_gb >= 20.0 else (6_000_000 if vram_gb >= 12.0 else 3_500_000)
+    stream_ply = n_hdr > max_in_mem
     full_tensors: dict[str, Tensor] | None = None
     if not stream_ply:
         ply_d = load_standard_ply(ply_p, device=dev)
@@ -489,7 +491,7 @@ def extract_isaac_meshes(
     med_depth = float(np.median(depth_samples)) if depth_samples else max(1.0, cam_rad)
     scene_scale = max(0.5, cam_rad, med_depth)
     eff_depth_trunc = float(depth_trunc) if depth_trunc > 0.0 else max(2.5 * med_depth, 3.2 * cam_rad, 3.0)
-    eff_voxel = float(voxel_size) if voxel_size > 0.0 else max(1e-4, scene_scale / 220.0)
+    eff_voxel = float(voxel_size) if voxel_size > 0.0 else max(1e-4, scene_scale / 280.0)
     eff_sdf_trunc = float(sdf_trunc) if sdf_trunc > 0.0 else (4.0 * eff_voxel)
 
     # Step 2: Multi-view depth consistency filtering + Modern Sparse Hash VoxelBlockGrid TSDF Fusion
