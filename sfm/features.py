@@ -1,11 +1,57 @@
-"""Pure-PyTorch GPU Multi-Scale DoG + Sub-Pixel RootSIFT, Batched Lowe Matching, LO-F-RANSAC & Focal Sweep."""
+"""Pure-PyTorch GPU Multi-Scale DoG + Sub-Pixel RootSIFT, Tiny-Patch Fallback, BoW, Matching & LO-F-RANSAC."""
+from dataclasses import dataclass
 import math
 
 import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from ..geometry import se3_from_rt, triangulate_points
+from ..core.geometry import se3_from_rt, triangulate_points
+
+
+@dataclass
+class ViewFeatures:
+    """Compact zero-CNN geometric feature record for one image."""
+
+    kpts_xy: Tensor      # [K, 2] float32 original pixel coords
+    kpts_desc: Tensor    # [K, 128] float16/float32 L2-normalized descriptors
+    kpts_score: Tensor   # [K] float32 detector response
+    global_desc: Tensor  # [D] float32 L2-normalized visual retrieval vector
+    is_rootsift: bool = True
+
+
+def serialize_view_features(feats: list[ViewFeatures]) -> list[dict]:
+    return [
+        {
+            "kpts_xy": vf.kpts_xy.detach().cpu(),
+            "kpts_desc": vf.kpts_desc.detach().cpu(),
+            "kpts_score": vf.kpts_score.detach().cpu(),
+            "global_desc": vf.global_desc.detach().cpu(),
+            "is_rootsift": bool(vf.is_rootsift),
+        }
+        for vf in feats
+    ]
+
+
+def deserialize_view_features(
+    items: list[dict], *, dev: torch.device, compact: bool, consume: bool = False
+) -> list[ViewFeatures]:
+    kpt_dev = torch.device("cpu") if compact else dev
+    out: list[ViewFeatures] = []
+    for idx in range(len(items)):
+        d = items[idx]
+        if consume:
+            items[idx] = {}
+        out.append(
+            ViewFeatures(
+                kpts_xy=d["kpts_xy"].to(kpt_dev),
+                kpts_desc=d["kpts_desc"].to(kpt_dev),
+                kpts_score=d["kpts_score"].to(kpt_dev),
+                global_desc=d["global_desc"].to(dev),
+                is_rootsift=bool(d.get("is_rootsift", True)),
+            )
+        )
+    return out
 
 
 def _gaussian_1d_kernel(sigma: float, device: torch.device, dtype: torch.dtype = torch.float32) -> Tensor:
@@ -20,7 +66,6 @@ def _gauss_blur_b1hw(img: Tensor, sigma: float) -> Tensor:
         return img
     k = _gaussian_1d_kernel(sigma, img.device, img.dtype)
     r = k.numel() // 2
-    # Clamp pad radius if spatial dim is tiny
     h, w = img.shape[-2], img.shape[-1]
     pad_w = min(r, max(0, w - 1))
     pad_h = min(r, max(0, h - 1))
@@ -32,14 +77,11 @@ def _gauss_blur_b1hw(img: Tensor, sigma: float) -> Tensor:
 
 def _build_sift_spatial_basis(device: torch.device) -> Tensor:
     """Precompute [16, 256] fixed Gaussian-weighted bilinear spatial weights over 4x4 SIFT cells."""
-    # Sample coordinates p in [-7.5, -6.5, ..., +7.5] mapped onto cell centers [-6, -2, +2, +6] -> c in [0, 1, 2, 3]
-    pts_1d = torch.arange(-7.5, 8.0, 1.0, device=device, dtype=torch.float32)  # [16]
+    pts_1d = torch.arange(-7.5, 8.0, 1.0, device=device, dtype=torch.float32)
     py, px = torch.meshgrid(pts_1d, pts_1d, indexing="ij")
-    px = px.reshape(256)
-    py = py.reshape(256)
-    gauss_w = torch.exp(-(px * px + py * py) / (2.0 * 8.0 * 8.0))  # sigma = 8.0 samples = 0.5 * 16
-
-    cx_cont = (px + 8.0) / 4.0 - 0.5  # in [-0.375, 3.375]
+    px, py = px.reshape(256), py.reshape(256)
+    gauss_w = torch.exp(-(px * px + py * py) / (2.0 * 8.0 * 8.0))
+    cx_cont = (px + 8.0) / 4.0 - 0.5
     cy_cont = (py + 8.0) / 4.0 - 0.5
     W = torch.zeros((16, 256), device=device, dtype=torch.float32)
     for cell_y in range(4):
@@ -47,7 +89,100 @@ def _build_sift_spatial_basis(device: torch.device) -> Tensor:
         for cell_x in range(4):
             wx = (1.0 - (cx_cont - float(cell_x)).abs()).clamp_min(0.0)
             W[cell_y * 4 + cell_x] = wx * wy * gauss_w
-    return W  # [16, 256]
+    return W
+
+
+@torch.no_grad()
+def _extract_tiny_rgb_patch_features(
+    rgb_bhwc: Tensor,
+    orig_w: int,
+    orig_h: int,
+    *,
+    max_keypoints: int = 256,
+) -> list[tuple[Tensor, Tensor, Tensor, Tensor]]:
+    """Zero-CNN RGB+gradient corner & 4x4x8=128D patch extractor for tiny synthetic test images (<160 px)."""
+    dev = rgb_bhwc.device
+    b, h, w, _ = rgb_bhwc.shape
+    rgb_bchw = rgb_bhwc.permute(0, 3, 1, 2).float()
+    gx = 0.5 * F.pad(rgb_bchw[:, :, :, 2:] - rgb_bchw[:, :, :, :-2], (1, 1, 0, 0), mode="replicate")
+    gy = 0.5 * F.pad(rgb_bchw[:, :, 2:, :] - rgb_bchw[:, :, :-2, :], (0, 0, 1, 1), mode="replicate")
+    grad_e = (gx.square() + gy.square()).sum(dim=1, keepdim=True)  # [B, 1, H, W]
+    # Color contrast + gradient response highlights smooth colored blobs and edges
+    mean_c = rgb_bchw.mean(dim=(2, 3), keepdim=True)
+    chroma_e = (rgb_bchw - mean_c).square().sum(dim=1, keepdim=True)
+    resp = _gauss_blur_b1hw(grad_e + 0.35 * chroma_e, 0.9)  # [B, 1, H, W]
+    nms = (resp >= F.max_pool2d(resp, 3, stride=1, padding=1) - 1e-12) & (resp > 1e-4)
+    if h > 4 and w > 4:
+        nms[:, :, :2, :] = False
+        nms[:, :, -2:, :] = False
+        nms[:, :, :, :2] = False
+        nms[:, :, :, -2:] = False
+
+    # 8-channel feature map: [R, G, B, R-G, B-0.5(R+G), gx_luma, gy_luma, |grad|]
+    luma_gx = 0.299 * gx[:, 0:1] + 0.587 * gx[:, 1:2] + 0.114 * gx[:, 2:3]
+    luma_gy = 0.299 * gy[:, 0:1] + 0.587 * gy[:, 1:2] + 0.114 * gy[:, 2:3]
+    fmap = torch.cat(
+        (
+            rgb_bchw,
+            rgb_bchw[:, 0:1] - rgb_bchw[:, 1:2],
+            rgb_bchw[:, 2:3] - 0.5 * (rgb_bchw[:, 0:1] + rgb_bchw[:, 1:2]),
+            2.5 * luma_gx,
+            2.5 * luma_gy,
+            2.5 * torch.sqrt(luma_gx.square() + luma_gy.square() + 1e-8),
+        ),
+        dim=1,
+    )  # [B, 8, H, W]
+
+    # 4x4 spatial grid offsets spanning [-4.5, +4.5] px -> 16 * 8 = 128D
+    offs = torch.linspace(-4.5, 4.5, 4, device=dev, dtype=torch.float32)
+    oy, ox = torch.meshgrid(offs, offs, indexing="ij")
+    ox_f = ox.reshape(1, 16)
+    oy_f = oy.reshape(1, 16)
+
+    pooled_grid = F.adaptive_avg_pool2d(fmap, (4, 4)).reshape(b, -1)
+    out: list[tuple[Tensor, Tensor, Tensor, Tensor]] = []
+    for bv in range(b):
+        pts_yx = nms[bv, 0].nonzero(as_tuple=False)
+        if pts_yx.size(0) == 0:
+            # Dense fallback grid if image is completely smooth
+            gy_d = torch.linspace(3, max(3, h - 4), min(12, max(2, h // 6)), device=dev)
+            gx_d = torch.linspace(3, max(3, w - 4), min(12, max(2, w // 6)), device=dev)
+            yy, xx = torch.meshgrid(gy_d, gx_d, indexing="ij")
+            xf, yf = xx.reshape(-1), yy.reshape(-1)
+            sc = torch.ones_like(xf) * 0.1
+        else:
+            sc_raw = resp[bv, 0, pts_yx[:, 0], pts_yx[:, 1]]
+            k_take = min(max_keypoints, pts_yx.size(0))
+            tk = torch.topk(sc_raw, k=k_take).indices
+            yi = pts_yx[tk, 0]
+            xi = pts_yx[tk, 1]
+            sc = sc_raw[tk]
+            # 1-step parabolic sub-pixel refinement
+            r0 = resp[bv, 0, yi, xi]
+            rxm = resp[bv, 0, yi, (xi - 1).clamp(0, w - 1)]
+            rxp = resp[bv, 0, yi, (xi + 1).clamp(0, w - 1)]
+            rym = resp[bv, 0, (yi - 1).clamp(0, h - 1), xi]
+            ryp = resp[bv, 0, (yi + 1).clamp(0, h - 1), xi]
+            dx = (0.5 * (rxm - rxp) / (rxm - 2.0 * r0 + rxp).clamp(max=-1e-6)).clamp(-0.5, 0.5)
+            dy = (0.5 * (rym - ryp) / (rym - 2.0 * r0 + ryp).clamp(max=-1e-6)).clamp(-0.5, 0.5)
+            xf = xi.float() + dx
+            yf = yi.float() + dy
+
+        xs = xf.unsqueeze(-1) + ox_f
+        ys = yf.unsqueeze(-1) + oy_f
+        grid = torch.stack(
+            (((xs + 0.5) * 2.0 / float(w)) - 1.0, ((ys + 0.5) * 2.0 / float(h)) - 1.0),
+            dim=-1,
+        ).unsqueeze(0)  # [1, K, 16, 2]
+        samp = F.grid_sample(fmap[bv : bv + 1], grid, mode="bilinear", padding_mode="border", align_corners=False)[0]
+        # [8, K, 16] -> [K, 128]
+        desc = F.normalize(samp.permute(1, 2, 0).reshape(-1, 128), dim=-1)
+        x_orig = (xf + 0.5) * (float(orig_w) / float(w))
+        y_orig = (yf + 0.5) * (float(orig_h) / float(h))
+        xy = torch.stack((x_orig, y_orig), dim=-1)
+        g_desc = F.normalize(pooled_grid[bv], dim=0)
+        out.append((xy, desc, sc, g_desc))
+    return out
 
 
 def _extract_sift_from_batch_chunk(
@@ -64,7 +199,6 @@ def _extract_sift_from_batch_chunk(
     b = rgb_bhwc.size(0)
     gray = (0.299 * rgb_bhwc[..., 0] + 0.587 * rgb_bhwc[..., 1] + 0.114 * rgb_bhwc[..., 2]).unsqueeze(1).float()
 
-    # Cap working image longest side while recording exact coordinate ratio to original image
     h_in, w_in = gray.shape[2], gray.shape[3]
     if max_side > 0 and max(h_in, w_in) > max_side:
         sc = float(max_side) / float(max(h_in, w_in))
@@ -74,7 +208,6 @@ def _extract_sift_from_batch_chunk(
     else:
         w_work, h_work = w_in, h_in
 
-    # Upsample 2x for small/medium images (<= 960 px) so octave-0 recovers crisp fine corners
     upsample = 2.0 if max(w_work, h_work) <= 960 else 1.0
     if upsample > 1.0:
         base_img = F.interpolate(gray, scale_factor=upsample, mode="bilinear", align_corners=False)
@@ -85,7 +218,7 @@ def _extract_sift_from_batch_chunk(
 
     sigma0 = 1.6
     n_intervals = 3
-    n_scales = n_intervals + 3  # 6 Gaussian levels -> 5 DoG layers -> 3 inner scale layers
+    n_scales = n_intervals + 3
     k_factor = 2.0 ** (1.0 / float(n_intervals))
     sigmas = [sigma0 * (k_factor ** s) for s in range(n_scales)]
     diff_sigmas = [math.sqrt(max(1e-6, sigmas[0] ** 2 - sigma_assumed ** 2))]
@@ -95,9 +228,8 @@ def _extract_sift_from_batch_chunk(
     min_dim0 = min(base_img.shape[2], base_img.shape[3])
     num_octaves = max(2, min(5, int(math.floor(math.log2(max(16, min_dim0)))) - 3))
 
-    # Build Gaussian & DoG pyramids + scale gradients
     oct_gauss: list[list[Tensor]] = []
-    oct_dogs: list[Tensor] = []  # each [B, 5, H_o, W_o]
+    oct_dogs: list[Tensor] = []
     cur = _gauss_blur_b1hw(base_img, diff_sigmas[0])
     for _o in range(num_octaves):
         if min(cur.shape[2], cur.shape[3]) < 12:
@@ -105,26 +237,22 @@ def _extract_sift_from_batch_chunk(
         levels = [cur]
         for s in range(1, n_scales):
             levels.append(_gauss_blur_b1hw(levels[-1], diff_sigmas[s]))
-        dogs = torch.cat([levels[s + 1] - levels[s] for s in range(n_scales - 1)], dim=1)  # [B, 5, H_o, W_o]
+        dogs = torch.cat([levels[s + 1] - levels[s] for s in range(n_scales - 1)], dim=1)
         oct_gauss.append(levels)
         oct_dogs.append(dogs)
         cur = levels[n_intervals][:, :, ::2, ::2]
 
     edge_limit = ((edge_thresh + 1.0) ** 2) / edge_thresh
-    spatial_basis = _build_sift_spatial_basis(dev)  # [16, 256]
+    spatial_basis = _build_sift_spatial_basis(dev)
 
-    # Precompute Descriptor 16x16 relative grid
-    pts_1d = torch.arange(-7.5, 8.0, 1.0, device=dev, dtype=torch.float32) * 0.75  # total span [-5.625, +5.625] * sigma
+    pts_1d = torch.arange(-7.5, 8.0, 1.0, device=dev, dtype=torch.float32) * 0.75
     ry_grid, rx_grid = torch.meshgrid(pts_1d, pts_1d, indexing="ij")
-    rx_flat = rx_grid.reshape(1, 256)
-    ry_flat = ry_grid.reshape(1, 256)
+    rx_flat, ry_flat = rx_grid.reshape(1, 256), ry_grid.reshape(1, 256)
 
-    # Precompute 11x11 orientation window offsets in units of sigma
     ori_1d = torch.linspace(-4.0, 4.0, 11, device=dev, dtype=torch.float32)
     oy_grid, ox_grid = torch.meshgrid(ori_1d, ori_1d, indexing="ij")
-    ox_ori = ox_grid.reshape(1, 121)
-    oy_ori = oy_grid.reshape(1, 121)
-    gauss_ori = torch.exp(-(ox_ori * ox_ori + oy_ori * oy_ori) / (2.0 * 1.5 * 1.5))  # [1, 121]
+    ox_ori, oy_ori = ox_grid.reshape(1, 121), oy_grid.reshape(1, 121)
+    gauss_ori = torch.exp(-(ox_ori * ox_ori + oy_ori * oy_ori) / (2.0 * 1.5 * 1.5))
 
     def _run_with_contrast(c_thr: float) -> list[tuple[Tensor, Tensor, Tensor, Tensor]]:
         prelim_thr = 0.5 * (c_thr / float(n_intervals))
@@ -133,7 +261,6 @@ def _extract_sift_from_batch_chunk(
         per_view_xy: list[list[Tensor]] = [[] for _ in range(b)]
         per_view_desc: list[list[Tensor]] = [[] for _ in range(b)]
         per_view_sc: list[list[Tensor]] = [[] for _ in range(b)]
-        # Also accumulate 16-cell spatial intensity/gradient stats for global retrieval descriptor
         per_view_global_acc = torch.zeros((b, 128), device=dev, dtype=torch.float32)
 
         for o_idx, (levels, dog) in enumerate(zip(oct_gauss, oct_dogs, strict=True)):
@@ -141,15 +268,11 @@ def _extract_sift_from_batch_chunk(
             if ho < 8 or wo < 8 or n_dog < 3:
                 continue
 
-            # 3x3x3 extrema via max_pool3d on [B, 1, D, H, W]
             dog_5d = dog.unsqueeze(1)
             mx_pos = F.max_pool3d(dog_5d, kernel_size=3, stride=1, padding=1)[:, 0]
             mx_neg = F.max_pool3d(-dog_5d, kernel_size=3, stride=1, padding=1)[:, 0]
-            inner_max = (dog >= mx_pos - 1e-12) & (dog > prelim_thr)
-            inner_min = ((-dog) >= mx_neg - 1e-12) & ((-dog) > prelim_thr)
-            is_ext = inner_max | inner_min
+            is_ext = ((dog >= mx_pos - 1e-12) & (dog > prelim_thr)) | (((-dog) >= mx_neg - 1e-12) & ((-dog) > prelim_thr))
 
-            # Exclude outer scale slices & 2-px border
             valid_box = torch.zeros((ho, wo), dtype=torch.bool, device=dev)
             b_mar = 2 if min(ho, wo) >= 12 else 1
             valid_box[b_mar : ho - b_mar, b_mar : wo - b_mar] = True
@@ -157,23 +280,16 @@ def _extract_sift_from_batch_chunk(
             is_ext[:, n_dog - 1, :, :] = False
             is_ext = is_ext & valid_box.view(1, 1, ho, wo)
 
-            cand_idx = is_ext.nonzero(as_tuple=False)  # [N_cand, 4]: (bi, s, y, x)
+            cand_idx = is_ext.nonzero(as_tuple=False)
             if cand_idx.size(0) == 0:
                 continue
 
-            bi = cand_idx[:, 0]
-            si = cand_idx[:, 1]
-            yi = cand_idx[:, 2]
-            xi = cand_idx[:, 3]
+            bi, si, yi, xi = cand_idx[:, 0], cand_idx[:, 1], cand_idx[:, 2], cand_idx[:, 3]
 
-            # 3D quadratic Taylor sub-pixel localization (+ optional 1 recenter step)
             for _step_t in range(2):
-                ym = (yi - 1).clamp(0, ho - 1)
-                yp = (yi + 1).clamp(0, ho - 1)
-                xm = (xi - 1).clamp(0, wo - 1)
-                xp = (xi + 1).clamp(0, wo - 1)
-                sm = (si - 1).clamp(0, n_dog - 1)
-                sp = (si + 1).clamp(0, n_dog - 1)
+                ym, yp = (yi - 1).clamp(0, ho - 1), (yi + 1).clamp(0, ho - 1)
+                xm, xp = (xi - 1).clamp(0, wo - 1), (xi + 1).clamp(0, wo - 1)
+                sm, sp = (si - 1).clamp(0, n_dog - 1), (si + 1).clamp(0, n_dog - 1)
 
                 v0 = dog[bi, si, yi, xi]
                 dx = 0.5 * (dog[bi, si, yi, xp] - dog[bi, si, yi, xm])
@@ -183,15 +299,9 @@ def _extract_sift_from_batch_chunk(
                 dxx = dog[bi, si, yi, xp] - 2.0 * v0 + dog[bi, si, yi, xm]
                 dyy = dog[bi, si, yp, xi] - 2.0 * v0 + dog[bi, si, ym, xi]
                 dss = dog[bi, sp, yi, xi] - 2.0 * v0 + dog[bi, sm, yi, xi]
-                dxy = 0.25 * (
-                    dog[bi, si, yp, xp] - dog[bi, si, yp, xm] - dog[bi, si, ym, xp] + dog[bi, si, ym, xm]
-                )
-                dxs = 0.25 * (
-                    dog[bi, sp, yi, xp] - dog[bi, sp, yi, xm] - dog[bi, sm, yi, xp] + dog[bi, sm, yi, xm]
-                )
-                dys = 0.25 * (
-                    dog[bi, sp, yp, xi] - dog[bi, sp, ym, xi] - dog[bi, sm, yp, xi] + dog[bi, sm, ym, xi]
-                )
+                dxy = 0.25 * (dog[bi, si, yp, xp] - dog[bi, si, yp, xm] - dog[bi, si, ym, xp] + dog[bi, si, ym, xm])
+                dxs = 0.25 * (dog[bi, sp, yi, xp] - dog[bi, sp, yi, xm] - dog[bi, sm, yi, xp] + dog[bi, sm, yi, xm])
+                dys = 0.25 * (dog[bi, sp, yp, xi] - dog[bi, sp, ym, xi] - dog[bi, sm, yp, xi] + dog[bi, sm, ym, xi])
 
                 H = torch.stack(
                     (
@@ -200,9 +310,8 @@ def _extract_sift_from_batch_chunk(
                         torch.stack((dxs, dys, dss), dim=-1),
                     ),
                     dim=-2,
-                ).double()  # [N, 3, 3]
-                g_t = torch.stack((dx, dy, ds), dim=-1).double()  # [N, 3]
-                # Regularize tiny singular Hessians safely before batch solve
+                ).double()
+                g_t = torch.stack((dx, dy, ds), dim=-1).double()
                 H_reg = H + torch.eye(3, device=dev, dtype=torch.float64).unsqueeze(0) * 1e-10
                 try:
                     delta = torch.linalg.solve(H_reg, -g_t).float()
@@ -242,14 +351,12 @@ def _extract_sift_from_batch_chunk(
             if not ok_loc.any():
                 continue
 
-            bi = bi[ok_loc]
-            si_k = si[ok_loc]
+            bi, si_k = bi[ok_loc], si[ok_loc]
             xf = xi[ok_loc].float() + delta[ok_loc, 0]
             yf = yi[ok_loc].float() + delta[ok_loc, 1]
             sc_f = d_hat[ok_loc].abs()
             sigma_oct = sigma0 * torch.pow(2.0, (si_k.float() + delta[ok_loc, 2]) / float(n_intervals))
 
-            # Map exact continuous octave coord to original image corner-0 coord (matching gsplat/COLMAP)
             pow2 = float(1 << o_idx)
             x_orig = ((xf * pow2 + 0.5) / upsample) * (float(orig_w) / float(w_work))
             y_orig = ((yf * pow2 + 0.5) / upsample) * (float(orig_h) / float(h_work))
@@ -257,24 +364,18 @@ def _extract_sift_from_batch_chunk(
             if not in_bounds.any():
                 continue
 
-            bi = bi[in_bounds]
-            si_k = si_k[in_bounds]
-            xf = xf[in_bounds]
-            yf = yf[in_bounds]
-            x_orig = x_orig[in_bounds]
-            y_orig = y_orig[in_bounds]
-            sc_f = sc_f[in_bounds]
-            sigma_oct = sigma_oct[in_bounds]
+            bi, si_k = bi[in_bounds], si_k[in_bounds]
+            xf, yf = xf[in_bounds], yf[in_bounds]
+            x_orig, y_orig = x_orig[in_bounds], y_orig[in_bounds]
+            sc_f, sigma_oct = sc_f[in_bounds], sigma_oct[in_bounds]
 
-            # Cap raw per-octave detections to keep descriptor cost bounded on extreme textures
             if max_keypoints > 0 and bi.numel() > b * max_keypoints * 3:
                 keep_cap: list[Tensor] = []
                 cap_per_b = max(256, max_keypoints * 3)
                 for bv in range(b):
                     m_bv = (bi == bv).nonzero(as_tuple=False).squeeze(-1)
                     if m_bv.numel() > cap_per_b:
-                        tk = torch.topk(sc_f[m_bv], k=cap_per_b).indices
-                        keep_cap.append(m_bv[tk])
+                        keep_cap.append(m_bv[torch.topk(sc_f[m_bv], k=cap_per_b).indices])
                     elif m_bv.numel() > 0:
                         keep_cap.append(m_bv)
                 if keep_cap:
@@ -284,25 +385,17 @@ def _extract_sift_from_batch_chunk(
                     x_orig, y_orig = x_orig[c_all], y_orig[c_all]
                     sc_f, sigma_oct = sc_f[c_all], sigma_oct[c_all]
 
-            # Process orientation + 128D RootSIFT grouped by discrete scale level
             for s_lev in sorted(si_k.unique().tolist()):
                 ms = si_k == int(s_lev)
                 k_s = int(ms.sum().item())
                 if k_s == 0:
                     continue
-                L_img = levels[int(s_lev)]  # [B, 1, ho, wo]
+                L_img = levels[int(s_lev)]
                 gx_map = 0.5 * F.pad(L_img[:, :, :, 2:] - L_img[:, :, :, :-2], (1, 1, 0, 0), mode="replicate")
                 gy_map = 0.5 * F.pad(L_img[:, :, 2:, :] - L_img[:, :, :-2, :], (0, 0, 1, 1), mode="replicate")
-                gxy_map = torch.cat((gx_map, gy_map), dim=1)  # [B, 2, ho, wo]
+                gxy_map = torch.cat((gx_map, gy_map), dim=1)
 
-                bi_s = bi[ms]
-                xf_s = xf[ms]
-                yf_s = yf[ms]
-                sig_s = sigma_oct[ms]
-
-                # 1. Dominant orientation (36 bins) per keypoint via batched grid_sample
-                # Sample per batch index b to keep grid_sample input size [1, 2, ho, wo] cleanly vectorized
-                theta_s = torch.zeros(k_s, device=dev, dtype=torch.float32)
+                bi_s, xf_s, yf_s, sig_s = bi[ms], xf[ms], yf[ms], sigma_oct[ms]
                 desc_s = torch.zeros((k_s, 128), device=dev, dtype=torch.float32)
 
                 for bv in range(b):
@@ -315,17 +408,16 @@ def _extract_sift_from_batch_chunk(
                     yb = yf_s[idx_b].unsqueeze(-1)
                     sb = sig_s[idx_b].unsqueeze(-1)
 
-                    xs_o = xb + ox_ori * sb  # [Kb, 121]
+                    xs_o = xb + ox_ori * sb
                     ys_o = yb + oy_ori * sb
-                    gx_n = ((xs_o + 0.5) * 2.0 / float(wo)) - 1.0
-                    gy_n = ((ys_o + 0.5) * 2.0 / float(ho)) - 1.0
-                    grid_o = torch.stack((gx_n, gy_n), dim=-1).unsqueeze(0)  # [1, Kb, 121, 2]
+                    grid_o = torch.stack(
+                        (((xs_o + 0.5) * 2.0 / float(wo)) - 1.0, ((ys_o + 0.5) * 2.0 / float(ho)) - 1.0),
+                        dim=-1,
+                    ).unsqueeze(0)
                     samp_o = F.grid_sample(gxy_map[bv : bv + 1], grid_o, mode="bilinear", padding_mode="zeros", align_corners=False)[0]
-                    # [2, Kb, 121]
-                    gx_o = samp_o[0]
-                    gy_o = samp_o[1]
+                    gx_o, gy_o = samp_o[0], samp_o[1]
                     mag_o = torch.sqrt(gx_o * gx_o + gy_o * gy_o + 1e-16) * gauss_ori
-                    ang_o = torch.atan2(gy_o, gx_o) % (2.0 * math.pi)  # [Kb, 121]
+                    ang_o = torch.atan2(gy_o, gx_o) % (2.0 * math.pi)
                     bin_f = ang_o * (36.0 / (2.0 * math.pi))
                     b0 = torch.floor(bin_f).long() % 36
                     b1 = (b0 + 1) % 36
@@ -333,34 +425,24 @@ def _extract_sift_from_batch_chunk(
                     hist = torch.zeros((kb, 36), device=dev, dtype=torch.float32)
                     hist.scatter_add_(1, b0, mag_o * (1.0 - frac))
                     hist.scatter_add_(1, b1, mag_o * frac)
-                    # Circular smooth [0.25, 0.5, 0.25] x2
                     for _ in range(2):
                         hist = 0.25 * torch.roll(hist, 1, dims=1) + 0.5 * hist + 0.25 * torch.roll(hist, -1, dims=1)
                     pk_b = hist.argmax(dim=-1)
                     rows_kb = torch.arange(kb, device=dev)
-                    hl = hist[rows_kb, (pk_b - 1) % 36]
-                    hc = hist[rows_kb, pk_b]
-                    hr = hist[rows_kb, (pk_b + 1) % 36]
+                    hl, hc, hr = hist[rows_kb, (pk_b - 1) % 36], hist[rows_kb, pk_b], hist[rows_kb, (pk_b + 1) % 36]
                     denom_p = 2.0 * (hl - 2.0 * hc + hr)
                     off_p = torch.where(denom_p.abs() > 1e-8, (hl - hr) / denom_p, torch.zeros_like(hc)).clamp(-0.5, 0.5)
-                    th_b = ((pk_b.float() + off_p) * (2.0 * math.pi / 36.0))
-                    theta_s[idx_b] = th_b
+                    th_b = (pk_b.float() + off_p) * (2.0 * math.pi / 36.0)
 
-                    # 2. Rotated 16x16 RootSIFT descriptor
-                    cos_t = torch.cos(th_b).unsqueeze(-1)
-                    sin_t = torch.sin(th_b).unsqueeze(-1)
-                    dx_r = (cos_t * rx_flat - sin_t * ry_flat) * sb
-                    dy_r = (sin_t * rx_flat + cos_t * ry_flat) * sb
-                    xs_d = xb + dx_r  # [Kb, 256]
-                    ys_d = yb + dy_r
+                    cos_t, sin_t = torch.cos(th_b).unsqueeze(-1), torch.sin(th_b).unsqueeze(-1)
+                    xs_d = xb + (cos_t * rx_flat - sin_t * ry_flat) * sb
+                    ys_d = yb + (sin_t * rx_flat + cos_t * ry_flat) * sb
                     grid_d = torch.stack(
                         (((xs_d + 0.5) * 2.0 / float(wo)) - 1.0, ((ys_d + 0.5) * 2.0 / float(ho)) - 1.0),
                         dim=-1,
-                    ).unsqueeze(0)  # [1, Kb, 256, 2]
+                    ).unsqueeze(0)
                     samp_d = F.grid_sample(gxy_map[bv : bv + 1], grid_d, mode="bilinear", padding_mode="zeros", align_corners=False)[0]
-                    gx_d = samp_d[0]
-                    gy_d = samp_d[1]
-                    # Rotate gradient into canonical keypoint orientation
+                    gx_d, gy_d = samp_d[0], samp_d[1]
                     gxr = cos_t * gx_d + sin_t * gy_d
                     gyr = -sin_t * gx_d + cos_t * gy_d
                     mag_d = torch.sqrt(gxr * gxr + gyr * gyr + 1e-16)
@@ -373,11 +455,8 @@ def _extract_sift_from_batch_chunk(
                     ori_votes = torch.zeros((kb, 256, 8), device=dev, dtype=torch.float32)
                     ori_votes.scatter_add_(2, ob0.unsqueeze(-1), (mag_d * (1.0 - ofrac)).unsqueeze(-1))
                     ori_votes.scatter_add_(2, ob1.unsqueeze(-1), (mag_d * ofrac).unsqueeze(-1))
-                    # Spatial accumulation [16, 256] x [Kb, 256, 8] -> [Kb, 16, 8] -> [Kb, 128]
                     raw_desc = torch.einsum("sp,kpo->kso", spatial_basis, ori_votes).reshape(kb, 128)
-                    raw_desc = F.normalize(raw_desc, dim=-1).clamp(max=0.2)
-                    sift_n = F.normalize(raw_desc, dim=-1)
-                    # RootSIFT normalization: L1-normalized sqrt (equivalent to L2 normalize(sqrt(sift_L1)))
+                    sift_n = F.normalize(F.normalize(raw_desc, dim=-1).clamp(max=0.2), dim=-1)
                     rootsift = F.normalize(sift_n.clamp_min(0.0).sqrt(), dim=-1)
                     desc_s[idx_b] = rootsift
                     per_view_global_acc[bv] = per_view_global_acc[bv] + rootsift.mean(dim=0)
@@ -402,7 +481,6 @@ def _extract_sift_from_batch_chunk(
                 xy_all = torch.cat(per_view_xy[bv], dim=0)
                 desc_all = torch.cat(per_view_desc[bv], dim=0)
                 sc_all = torch.cat(per_view_sc[bv], dim=0)
-                # Deduplicate near-identical peaks at overlapping octave scales & balance across 16x12 grid cells
                 if max_keypoints > 0 and xy_all.size(0) > max_keypoints:
                     n_gx, n_gy = 16, 12
                     cx_i = (xy_all[:, 0] * (n_gx / max(1.0, float(orig_w)))).long().clamp(0, n_gx - 1)
@@ -419,41 +497,34 @@ def _extract_sift_from_batch_chunk(
                             picked_ord.append(pos_o)
                     picked_idx = order_sc[torch.tensor(picked_ord, device=dev, dtype=torch.long)]
                     if picked_idx.numel() > max_keypoints:
-                        top_f = torch.topk(sc_all[picked_idx], k=max_keypoints).indices
-                        picked_idx = picked_idx[top_f]
+                        picked_idx = picked_idx[torch.topk(sc_all[picked_idx], k=max_keypoints).indices]
                     elif picked_idx.numel() < max_keypoints and picked_idx.numel() < xy_all.size(0):
-                        # Top off with remaining strongest keypoints globally
                         used = torch.zeros(xy_all.size(0), dtype=torch.bool, device=dev)
                         used[picked_idx] = True
                         rem_idx = (~used).nonzero(as_tuple=False).squeeze(-1)
                         need = min(max_keypoints - picked_idx.numel(), rem_idx.numel())
                         if need > 0:
-                            top_rem = torch.topk(sc_all[rem_idx], k=need).indices
-                            picked_idx = torch.cat((picked_idx, rem_idx[top_rem]), dim=0)
-                    xy_all = xy_all[picked_idx]
-                    desc_all = desc_all[picked_idx]
-                    sc_all = sc_all[picked_idx]
+                            picked_idx = torch.cat((picked_idx, rem_idx[torch.topk(sc_all[rem_idx], k=need).indices]), dim=0)
+                    xy_all, desc_all, sc_all = xy_all[picked_idx], desc_all[picked_idx], sc_all[picked_idx]
                 desc_store = desc_all.to(torch.float16 if dev.type == "cuda" else torch.float32)
             else:
                 xy_all = torch.zeros((0, 2), device=dev, dtype=torch.float32)
                 desc_store = torch.zeros((0, 128), device=dev, dtype=torch.float16 if dev.type == "cuda" else torch.float32)
                 sc_all = torch.zeros(0, device=dev, dtype=torch.float32)
 
-            # Build normalized 64-D visual retrieval descriptor combining pooled RootSIFT + spatial color/grad
             rs_proj = per_view_global_acc[bv].view(16, 8).mean(dim=1)
-            g_vec = torch.cat((F.normalize(per_view_global_acc[bv], dim=0), F.normalize(rgb_grid[bv], dim=0), F.normalize(pooled_grid[bv], dim=0), rs_proj), dim=0)
-            g_desc = F.normalize(g_vec, dim=0)
-            results.append((xy_all, desc_store, sc_all, g_desc))
+            g_vec = torch.cat(
+                (F.normalize(per_view_global_acc[bv], dim=0), F.normalize(rgb_grid[bv], dim=0), F.normalize(pooled_grid[bv], dim=0), rs_proj),
+                dim=0,
+            )
+            results.append((xy_all, desc_store, sc_all, F.normalize(g_vec, dim=0)))
         return results
 
     res = _run_with_contrast(contrast_thresh)
     min_got = min(r[0].size(0) for r in res) if res else 0
     if min_got < 96:
         res_low = _run_with_contrast(min(0.004, 0.25 * contrast_thresh))
-        merged: list[tuple[Tensor, Tensor, Tensor, Tensor]] = []
-        for r0, r1 in zip(res, res_low, strict=True):
-            merged.append(r1 if r1[0].size(0) > r0[0].size(0) else r0)
-        return merged
+        return [r1 if r1[0].size(0) > r0[0].size(0) else r0 for r0, r1 in zip(res, res_low, strict=True)]
     return res
 
 
@@ -472,14 +543,12 @@ def extract_rootsift_keypoints_batch(
     is_store = hasattr(images_or_tensor, "sample_rgb_batch")
     if is_store:
         n = len(images_or_tensor)
-        orig_w = int(images_or_tensor.width)
-        orig_h = int(images_or_tensor.height)
+        orig_w, orig_h = int(images_or_tensor.width), int(images_or_tensor.height)
         dev = device or images_or_tensor.device
     else:
         n, orig_h, orig_w, _ = images_or_tensor.shape
         dev = device or images_or_tensor.device
 
-    # Keep per-chunk work bounded cleanly on both small CPUs and large GPUs
     px_area = max(1, orig_w * orig_h)
     auto_bs = max(1, min(batch_size, 12 if px_area <= 500_000 else (6 if px_area <= 1_500_000 else 3)))
     if dev.type != "cuda":
@@ -490,11 +559,11 @@ def extract_rootsift_keypoints_batch(
     out: list[tuple[Tensor, Tensor, Tensor, Tensor]] = []
     for i0 in range(0, n, auto_bs):
         i1 = min(n, i0 + auto_bs)
-        if is_store:
-            rgb_b = images_or_tensor.sample_rgb_batch(list(range(i0, i1)), scale="full", device=dev)
-        else:
-            rgb_b = images_or_tensor[i0:i1].to(dev, dtype=torch.float32)
-
+        rgb_b = (
+            images_or_tensor.sample_rgb_batch(list(range(i0, i1)), scale="full", device=dev)
+            if is_store
+            else images_or_tensor[i0:i1].to(dev, dtype=torch.float32)
+        )
         chunk_res = _extract_sift_from_batch_chunk(
             rgb_b,
             orig_w,
@@ -515,6 +584,56 @@ def extract_rootsift_keypoints_batch(
 
 
 @torch.no_grad()
+def extract_view_features(
+    images,
+    *,
+    max_keypoints: int = 4096,
+    max_side: int = 1600,
+    device: torch.device | None = None,
+) -> list[ViewFeatures]:
+    """Unified zero-CNN Stage 1 feature extractor (RootSIFT for all real photos, RGB-patch fallback for <160px)."""
+    dev = device or images.device
+    orig_w, orig_h = int(images.width), int(images.height)
+    max_wh = max(orig_w, orig_h)
+    c_thr = 0.002 if max_wh < 160 else (0.006 if max_wh < 256 else 0.009)
+
+    sift_res = extract_rootsift_keypoints_batch(
+        images,
+        max_keypoints=max_keypoints,
+        max_side=max_side,
+        contrast_thresh=c_thr,
+        device=dev,
+    )
+    feats: list[ViewFeatures] = [
+        ViewFeatures(kpts_xy=xy, kpts_desc=desc, kpts_score=sc, global_desc=g_desc, is_rootsift=True)
+        for xy, desc, sc, g_desc in sift_res
+    ]
+
+    # For tiny synthetic scenes (<160px) where DoG yields sparse peaks on smooth Gaussian blobs,
+    # switch the scene uniformly to deterministic 128-D RGB+gradient patch keypoints so all views
+    # share an identical descriptor space.
+    if max_wh < 160:
+        n = len(feats)
+        median_k = sorted(vf.kpts_xy.size(0) for vf in feats)[n // 2] if n > 0 else 0
+        min_k = min((vf.kpts_xy.size(0) for vf in feats), default=0)
+        if median_k < 48 or min_k < 16:
+            rgb_all = images.sample_rgb_batch(list(range(n)), scale="full", device=dev)
+            tiny_res = _extract_tiny_rgb_patch_features(rgb_all, orig_w, orig_h, max_keypoints=min(256, max_keypoints))
+            compact = n > 32
+            feats = [
+                ViewFeatures(
+                    kpts_xy=xy.detach().cpu().float() if compact else xy.detach(),
+                    kpts_desc=desc.detach().cpu() if compact else desc.detach(),
+                    kpts_score=sc.detach().cpu().float() if compact else sc.detach(),
+                    global_desc=g_desc.detach().to(dev),
+                    is_rootsift=False,
+                )
+                for xy, desc, sc, g_desc in tiny_res
+            ]
+    return feats
+
+
+@torch.no_grad()
 def match_rootsift_pairs_gpu(
     sift_xy: list[Tensor],
     sift_desc: list[Tensor],
@@ -523,10 +642,11 @@ def match_rootsift_pairs_gpu(
     *,
     dev: torch.device,
     ratio_thresh: float = 0.80,
+    min_cos: float = 0.50,
     max_matches: int = 1024,
     batch_size: int = 32,
 ) -> dict[tuple[int, int], tuple[Tensor, Tensor, Tensor, Tensor, Tensor]]:
-    """Batched mutual-NN + bidirectional Lowe ratio test on 128-D RootSIFT descriptors."""
+    """Batched mutual-NN + bidirectional Lowe ratio test on 128-D L2-normalized descriptors."""
     if not pairs:
         return {}
     v = len(sift_xy)
@@ -548,7 +668,7 @@ def match_rootsift_pairs_gpu(
             sc_pad[vi, :k] = sift_score[vi].to(dev, dtype=torch.float32)
 
     ratio_sq = float(ratio_thresh) ** 2
-    rev_ratio_sq = float(min(0.92, ratio_thresh + 0.08)) ** 2
+    rev_ratio_sq = float(min(0.95, ratio_thresh + 0.08)) ** 2
     eff_bs = max(1, min(batch_size, 16 if (dev.type != "cuda" and k_max > 512) else (24 if k_max >= 3000 else batch_size)))
 
     keep_cpu = len(pairs) > 2000
@@ -560,22 +680,16 @@ def match_rootsift_pairs_gpu(
         ia = torch.tensor([p[0] for p in chunk], device=dev, dtype=torch.long)
         jb = torch.tensor([p[1] for p in chunk], device=dev, dtype=torch.long)
 
-        # Pad mask prevents invalid slots from winning top2
-        cos_mat = torch.bmm(desc_pad[ia], desc_pad[jb].transpose(1, 2)).float()  # [B, K, K]
+        cos_mat = torch.bmm(desc_pad[ia], desc_pad[jb].transpose(1, 2)).float()
         for pi, (vi, vj) in enumerate(chunk):
             ka, kb = k_cnts[vi], k_cnts[vj]
             if ka < 8 or kb < 8:
                 continue
             cm = cos_mat[pi, :ka, :kb]
             top2_ab = torch.topk(cm, k=2, dim=1)
-            best_b = top2_ab.indices[:, 0]
-            c1_ab = top2_ab.values[:, 0]
-            c2_ab = top2_ab.values[:, 1]
-
+            best_b, c1_ab, c2_ab = top2_ab.indices[:, 0], top2_ab.values[:, 0], top2_ab.values[:, 1]
             top2_ba = torch.topk(cm, k=2, dim=0)
-            best_a = top2_ba.indices[0, :]
-            c1_ba = top2_ba.values[0, :]
-            c2_ba = top2_ba.values[1, :]
+            best_a, c2_ba = top2_ba.indices[0, :], top2_ba.values[1, :]
 
             idx_a = torch.arange(ka, device=dev)
             mutual = best_a[best_b] == idx_a
@@ -591,22 +705,18 @@ def match_rootsift_pairs_gpu(
             d2a_sq = (2.0 - 2.0 * c2_a).clamp_min(1e-7)
             d2b_sq = (2.0 - 2.0 * c2_b).clamp_min(1e-7)
 
-            pass_lowe = (d1_sq < ratio_sq * d2a_sq) & (d1_sq < rev_ratio_sq * d2b_sq) & (c1 > 0.50)
+            pass_lowe = (d1_sq < ratio_sq * d2a_sq) & (d1_sq < rev_ratio_sq * d2b_sq) & (c1 > min_cos)
             if not pass_lowe.any():
                 continue
 
-            ma = ma[pass_lowe]
-            mb = mb[pass_lowe]
-            c1 = c1[pass_lowe]
+            ma, mb, c1 = ma[pass_lowe], mb[pass_lowe], c1[pass_lowe]
             ratio_margin = (1.0 - torch.sqrt(d1_sq[pass_lowe] / d2a_sq[pass_lowe])).clamp_min(0.05)
             scores = c1 * (0.4 + 0.6 * ratio_margin) * (0.5 + 0.5 * (sc_pad[vi, ma] * sc_pad[vj, mb]).sqrt().clamp(0.0, 1.0))
 
             k_take = min(max_matches, ma.numel())
             top_idx = torch.topk(scores, k=k_take).indices
-            idx_i = ma[top_idx]
-            idx_j = mb[top_idx]
-            pts_i = xy_pad[vi, idx_i].clone()
-            pts_j = xy_pad[vj, idx_j].clone()
+            idx_i, idx_j = ma[top_idx], mb[top_idx]
+            pts_i, pts_j = xy_pad[vi, idx_i].clone(), xy_pad[vj, idx_j].clone()
             sc_out = scores[top_idx].clamp_min(1e-3)
             if keep_cpu:
                 out[(vi, vj)] = (idx_i.cpu(), idx_j.cpu(), pts_i.cpu(), pts_j.cpu(), sc_out.cpu())
@@ -619,7 +729,6 @@ def match_rootsift_pairs_gpu(
 
 
 def _hartley_norm_2d(pts: Tensor) -> tuple[Tensor, Tensor]:
-    """Normalize [..., N, 2] points in float64 to zero mean and sqrt(2) RMS distance."""
     p64 = pts.double()
     mean = p64.mean(dim=-2, keepdim=True)
     sh = p64 - mean
@@ -649,11 +758,9 @@ def _hartley_norm_2d(pts: Tensor) -> tuple[Tensor, Tensor]:
 
 def _sampson_sq(pts1_px: Tensor, pts2_px: Tensor, F_mat: Tensor) -> Tensor:
     n = pts1_px.size(0)
-    p1 = pts1_px.double()
-    p2 = pts2_px.double()
     ones = torch.ones((n, 1), device=pts1_px.device, dtype=torch.float64)
-    x1 = torch.cat((p1, ones), dim=-1)
-    x2 = torch.cat((p2, ones), dim=-1)
+    x1 = torch.cat((pts1_px.double(), ones), dim=-1)
+    x2 = torch.cat((pts2_px.double(), ones), dim=-1)
     F64 = F_mat.double()
     if F64.ndim == 2:
         Fx1 = x1 @ F64.t()
@@ -675,12 +782,10 @@ def _fit_fundamental_weighted(pts1_px: Tensor, pts2_px: Tensor, w: Tensor) -> Te
     p2_h, T2 = _hartley_norm_2d(pts2_px)
     x1, y1 = p1_h[:, 0], p1_h[:, 1]
     x2, y2 = p2_h[:, 0], p2_h[:, 1]
-    ones = torch.ones_like(x1)
-    A = torch.stack((x2 * x1, x2 * y1, x2, y2 * x1, y2 * y1, y2, x1, y1, ones), dim=-1)
+    A = torch.stack((x2 * x1, x2 * y1, x2, y2 * x1, y2 * y1, y2, x1, y1, torch.ones_like(x1)), dim=-1)
     wt = w.double().clamp_min(1e-6).unsqueeze(-1)
-    AtWA = A.t() @ (wt * A)
     try:
-        _, eigvecs = torch.linalg.eigh(AtWA)
+        _, eigvecs = torch.linalg.eigh(A.t() @ (wt * A))
         Fh = eigvecs[:, 0].reshape(3, 3)
         U, S, Vh = torch.linalg.svd(Fh)
         Fh_r2 = U @ torch.diag(torch.stack((S[0], S[1], S.new_zeros(())))) @ Vh
@@ -710,26 +815,22 @@ def estimate_fundamental_ransac(
 
     w = torch.ones(n, device=dev, dtype=torch.float32) if weights is None else weights.float().clamp_min(1e-4)
     gen = torch.Generator(device=dev).manual_seed(seed)
-    p_sub = w / w.sum()
-    idx = torch.multinomial(p_sub.expand(iters, -1), 8, replacement=False, generator=gen)
+    idx = torch.multinomial((w / w.sum()).expand(iters, -1), 8, replacement=False, generator=gen)
 
     p1_h, T1_h = _hartley_norm_2d(pts1_px[idx])
     p2_h, T2_h = _hartley_norm_2d(pts2_px[idx])
     x1, y1 = p1_h[..., 0], p1_h[..., 1]
     x2, y2 = p2_h[..., 0], p2_h[..., 1]
-    ones = torch.ones_like(x1)
-    A = torch.stack((x2 * x1, x2 * y1, x2, y2 * x1, y2 * y1, y2, x1, y1, ones), dim=-1)  # [B, 8, 9]
+    A = torch.stack((x2 * x1, x2 * y1, x2, y2 * x1, y2 * y1, y2, x1, y1, torch.ones_like(x1)), dim=-1)
     _, eigvecs = torch.linalg.eigh(A.transpose(-1, -2) @ A)
     F_h = eigvecs[:, :, 0].reshape(iters, 3, 3)
 
-    # Enforce rank-2 singularity in batched SVD
     U, S, Vh = torch.linalg.svd(F_h)
     S_r2 = torch.stack((S[:, 0], S[:, 1], torch.zeros_like(S[:, 2])), dim=-1)
-    F_h_r2 = torch.bmm(U * S_r2.unsqueeze(1), Vh)
-    F_cands = torch.bmm(T2_h.transpose(-1, -2), torch.bmm(F_h_r2, T1_h))
+    F_cands = torch.bmm(T2_h.transpose(-1, -2), torch.bmm(torch.bmm(U * S_r2.unsqueeze(1), Vh), T1_h))
 
     t2 = float(thresh_px) ** 2
-    errs = _sampson_sq(pts1_px, pts2_px, F_cands)  # [B, N] float64
+    errs = _sampson_sq(pts1_px, pts2_px, F_cands)
     msac = ((1.0 - errs / t2).clamp_min(0.0) * w.double().unsqueeze(0)).sum(dim=-1)
     best_b = int(msac.argmax().item())
 
@@ -737,11 +838,10 @@ def estimate_fundamental_ransac(
     inl = errs[best_b] < t2
     best_msac = float(msac[best_b].item())
 
-    # 2 rounds of IRLS LO-RANSAC refinement over all inliers
-    for _ in range(2):
+    for it_lo in range(2):
         if int(inl.sum().item()) < max(8, min_inliers):
             break
-        e_in = errs[best_b] if _ == 0 else _sampson_sq(pts1_px, pts2_px, F_best)
+        e_in = errs[best_b] if it_lo == 0 else _sampson_sq(pts1_px, pts2_px, F_best)
         irls_w = w[inl] / (1.0 + e_in[inl].float() / t2).clamp_min(1.0)
         F_ref = _fit_fundamental_weighted(pts1_px[inl], pts2_px[inl], irls_w)
         if F_ref is None:
@@ -757,8 +857,7 @@ def estimate_fundamental_ransac(
     n_inl = int(inl.sum().item())
     if n_inl < min_inliers:
         return None, torch.zeros(n, dtype=torch.bool, device=dev), 0
-    F_out = (F_best / F_best.norm().clamp_min(1e-12)).float().detach()
-    return F_out, inl, n_inl
+    return (F_best / F_best.norm().clamp_min(1e-12)).float().detach(), inl, n_inl
 
 
 @torch.no_grad()
@@ -770,9 +869,8 @@ def estimate_homography_inlier_ratio(
     thresh_px: float = 3.0,
     seed: int = 42,
 ) -> float:
-    """Fast batched 4-pt DLT Homography RANSAC returning H-inlier / total ratio (detects degenerate planar pairs)."""
-    n = pts1_px.size(0)
-    dev = pts1_px.device
+    """Fast batched 4-pt DLT Homography RANSAC returning H-inlier / total ratio."""
+    n, dev = pts1_px.size(0), pts1_px.device
     if n < 8:
         return 1.0
     gen = torch.Generator(device="cpu").manual_seed(seed)
@@ -782,24 +880,19 @@ def estimate_homography_inlier_ratio(
 
     x1, y1 = p1_h[..., 0], p1_h[..., 1]
     x2, y2 = p2_h[..., 0], p2_h[..., 1]
-    ones = torch.ones_like(x1)
-    zeros = torch.zeros_like(x1)
+    ones, zeros = torch.ones_like(x1), torch.zeros_like(x1)
     r_x = torch.stack((-x1, -y1, -ones, zeros, zeros, zeros, x2 * x1, x2 * y1, x2), dim=-1)
     r_y = torch.stack((zeros, zeros, zeros, -x1, -y1, -ones, y2 * x1, y2 * y1, y2), dim=-1)
-    A = torch.cat((r_x, r_y), dim=1)  # [B, 8, 9]
+    A = torch.cat((r_x, r_y), dim=1)
     _, eigvecs = torch.linalg.eigh(A.transpose(-1, -2) @ A)
     H_h = eigvecs[:, :, 0].reshape(iters, 3, 3)
-    T2_inv = torch.linalg.inv(T2)
-    H_cands = torch.bmm(T2_inv, torch.bmm(H_h, T1))  # [B, 3, 3]
+    H_cands = torch.bmm(torch.linalg.inv(T2), torch.bmm(H_h, T1))
 
-    ones_n = torch.ones((n, 1), device=dev, dtype=torch.float64)
-    X1 = torch.cat((pts1_px.double(), ones_n), dim=-1)
+    X1 = torch.cat((pts1_px.double(), torch.ones((n, 1), device=dev, dtype=torch.float64)), dim=-1)
     proj = torch.einsum("bij,nj->bni", H_cands, X1)
     w_p = torch.where(proj[..., 2:3].abs() < 1e-8, proj[..., 2:3].new_full((), 1e-8), proj[..., 2:3])
-    uv_p = proj[..., :2] / w_p
-    err = (uv_p - pts2_px.double().unsqueeze(0)).norm(dim=-1)
-    inl_max = int((err < thresh_px).sum(dim=-1).max().item())
-    return float(inl_max) / float(max(1, n))
+    err = (proj[..., :2] / w_p - pts2_px.double().unsqueeze(0)).norm(dim=-1)
+    return float(int((err < thresh_px).sum(dim=-1).max().item())) / float(max(1, n))
 
 
 @torch.no_grad()
@@ -815,17 +908,10 @@ def estimate_focal_from_fundamental_edges(
     max_wh = float(max(width, height))
     default_f = 0.95 * max_wh
 
-    cands = []
-    for e in edges.values():
-        if getattr(e, "F_mat", None) is not None and int(getattr(e, "num_inliers", 0)) >= 20:
-            cands.append(e)
+    cands = [e for e in edges.values() if getattr(e, "F_mat", None) is not None and int(getattr(e, "num_inliers", 0)) >= 20]
     if not cands:
         return default_f, 1.0
 
-    # Deterministic stratified edge sampling (up to 2048 edges):
-    # (a) up to 512 explicitly non-planar edges (homography_ratio < 0.78)
-    # (b) up to 512 highest-inlier edges overall
-    # (c) uniformly strided fill from remaining num_inliers >= 25 (then >= 20) edges
     non_planar = [e for e in cands if float(getattr(e, "homography_ratio", 1.0)) < 0.78]
     non_planar.sort(
         key=lambda e: (
@@ -844,15 +930,13 @@ def estimate_focal_from_fundamental_edges(
     pool: list = []
     seen_ids: set[int] = set()
     for e in non_planar[:512]:
-        eid = id(e)
-        if eid not in seen_ids:
-            seen_ids.add(eid)
+        if id(e) not in seen_ids:
+            seen_ids.add(id(e))
             pool.append(e)
     added_top = 0
     for e in all_by_inl:
-        eid = id(e)
-        if eid not in seen_ids:
-            seen_ids.add(eid)
+        if id(e) not in seen_ids:
+            seen_ids.add(id(e))
             pool.append(e)
             added_top += 1
             if added_top >= 512 or len(pool) >= 2048:
@@ -869,9 +953,8 @@ def estimate_focal_from_fundamental_edges(
             step = len(rem_ge25) / float(need)
             for idx_s in range(need):
                 e = rem_ge25[min(len(rem_ge25) - 1, int(idx_s * step))]
-                eid = id(e)
-                if eid not in seen_ids:
-                    seen_ids.add(eid)
+                if id(e) not in seen_ids:
+                    seen_ids.add(id(e))
                     pool.append(e)
         if len(pool) < 2048:
             rem_ge20 = [e for e in all_by_inl if id(e) not in seen_ids]
@@ -879,47 +962,37 @@ def estimate_focal_from_fundamental_edges(
             step2 = max(1.0, len(rem_ge20) / float(max(1, need2)))
             for idx_s in range(min(need2, len(rem_ge20))):
                 e = rem_ge20[min(len(rem_ge20) - 1, int(idx_s * step2))]
-                eid = id(e)
-                if eid not in seen_ids:
-                    seen_ids.add(eid)
+                if id(e) not in seen_ids:
+                    seen_ids.add(id(e))
                     pool.append(e)
 
     if len(pool) < 4:
         return default_f, 1.0
 
-    T_c = torch.tensor(
-        [[1.0, 0.0, cx], [0.0, 1.0, cy], [0.0, 0.0, 1.0]],
-        device=dev,
-        dtype=torch.float64,
-    )
+    T_c = torch.tensor([[1.0, 0.0, cx], [0.0, 1.0, cy], [0.0, 0.0, 1.0]], device=dev, dtype=torch.float64)
     F_mats = torch.stack([e.F_mat.to(dev, dtype=torch.float64) for e in pool], dim=0)
-    F_centered = T_c.t().unsqueeze(0) @ F_mats @ T_c.unsqueeze(0)  # [E, 3, 3]
+    F_centered = T_c.t().unsqueeze(0) @ F_mats @ T_c.unsqueeze(0)
     ni_t = torch.tensor([float(max(1, int(e.num_inliers))) for e in pool], device=dev, dtype=torch.float64)
     hr_t = torch.tensor([float(getattr(e, "homography_ratio", 0.5)) for e in pool], device=dev, dtype=torch.float64)
 
     ratios = torch.exp(torch.linspace(math.log(0.45), math.log(1.50), 61, device=dev, dtype=torch.float64))
-    fs = ratios * max_wh  # [61]
-    K_diag = torch.stack((fs, fs, torch.ones_like(fs)), dim=-1)  # [61, 3]
-    # E[r, e] = diag(f, f, 1) @ F_centered[e] @ diag(f, f, 1)
-    E_grid = K_diag[:, None, :, None] * F_centered.unsqueeze(0) * K_diag[:, None, None, :]  # [61, E, 3, 3]
-    svals = torch.linalg.svdvals(E_grid)  # [61, E, 3], sorted descending
-    s1 = svals[..., 0]
-    s2 = svals[..., 1]
-    cost_edge = (s1 - s2) / (s1 + s2 + 1e-12)  # [61, E]
+    fs = ratios * max_wh
+    K_diag = torch.stack((fs, fs, torch.ones_like(fs)), dim=-1)
+    E_grid = K_diag[:, None, :, None] * F_centered.unsqueeze(0) * K_diag[:, None, None, :]
+    svals = torch.linalg.svdvals(E_grid)
+    s1, s2 = svals[..., 0], svals[..., 1]
+    cost_edge = (s1 - s2) / (s1 + s2 + 1e-12)
 
-    # Filter out flat planar/critical-motion pairs where Kruppa singular values lack focal sensitivity
     c_min = cost_edge.min(dim=0).values
     c_rng = cost_edge.max(dim=0).values - c_min
     m_tier1 = (c_rng > 0.05) & (c_min < 0.15)
     m_tier2 = (c_rng > 0.02) & (c_min < 0.20)
-    used_informative = True
     if int(m_tier1.sum().item()) >= 6:
-        m_inf = m_tier1
+        m_inf, used_informative = m_tier1, True
     elif int(m_tier2.sum().item()) >= 4:
-        m_inf = m_tier2
+        m_inf, used_informative = m_tier2, True
     else:
-        m_inf = None
-        used_informative = False
+        m_inf, used_informative = None, False
 
     if used_informative and m_inf is not None:
         cost_sel = cost_edge[:, m_inf]
@@ -932,8 +1005,7 @@ def estimate_focal_from_fundamental_edges(
 
     weights = weights / weights.sum().clamp_min(1e-12)
     huber_c = torch.where(cost_sel < 0.2, cost_sel, 0.2 * (1.0 + torch.log((cost_sel / 0.2).clamp_min(1.0))))
-    prior = prior_w * torch.log(ratios / 0.95).square()
-    total_cost = (huber_c * weights.unsqueeze(0)).sum(dim=-1) + prior
+    total_cost = (huber_c * weights.unsqueeze(0)).sum(dim=-1) + prior_w * torch.log(ratios / 0.95).square()
     best_idx = int(total_cost.argmin().item())
     best_cost = float(cost_sel[best_idx].median().item())
     best_f = float(fs[best_idx].item())
@@ -952,10 +1024,7 @@ def decompose_essential_from_F(
 ) -> tuple[Tensor, Tensor, float]:
     """Recover exact relative SE(3) (T_21 with unit translation) from F and intrinsics via 4-way cheirality."""
     dev = F_mat.device
-    F64 = F_mat.to(dev, dtype=torch.float64)
-    K1_64 = K1.to(dev, dtype=torch.float64)
-    K2_64 = K2.to(dev, dtype=torch.float64)
-    E = K2_64.t() @ F64 @ K1_64
+    E = K2.to(dev, dtype=torch.float64).t() @ F_mat.to(dev, dtype=torch.float64) @ K1.to(dev, dtype=torch.float64)
     U, _, Vh = torch.linalg.svd(E)
     if float(torch.linalg.det(U).item()) < 0.0:
         U = torch.cat((U[:, :2], -U[:, 2:3]), dim=1)
@@ -963,18 +1032,11 @@ def decompose_essential_from_F(
         Vh = torch.cat((Vh[:2, :], -Vh[2:3, :]), dim=0)
 
     W = torch.tensor([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], device=dev, dtype=torch.float64)
-    R1 = (U @ W @ Vh).float()
-    R2 = (U @ W.t() @ Vh).float()
+    R1, R2 = (U @ W @ Vh).float(), (U @ W.t() @ Vh).float()
     t_u = (U[:, 2] / U[:, 2].norm().clamp_min(1e-12)).float()
 
-    p1_n = torch.stack(
-        ((pts1_px[:, 0] - K1[0, 2]) / K1[0, 0], (pts1_px[:, 1] - K1[1, 2]) / K1[1, 1]),
-        dim=-1,
-    )
-    p2_n = torch.stack(
-        ((pts2_px[:, 0] - K2[0, 2]) / K2[0, 0], (pts2_px[:, 1] - K2[1, 2]) / K2[1, 1]),
-        dim=-1,
-    )
+    p1_n = torch.stack(((pts1_px[:, 0] - K1[0, 2]) / K1[0, 0], (pts1_px[:, 1] - K1[1, 2]) / K1[1, 1]), dim=-1)
+    p2_n = torch.stack(((pts2_px[:, 0] - K2[0, 2]) / K2[0, 0], (pts2_px[:, 1] - K2[1, 2]) / K2[1, 1]), dim=-1)
     T_eye = torch.eye(4, device=dev, dtype=torch.float32)
 
     sub = slice(None, min(256, pts1_px.size(0)))
@@ -991,16 +1053,14 @@ def decompose_essential_from_F(
             p2c = pts3d_s @ Rc.t() + tc
             score = int(((pts3d_s[:, 2] > 0.05) & (p2c[:, 2] > 0.05)).sum().item()) + 2 * int(ok_s.sum().item())
             if score > best_cnt:
-                best_cnt = score
-                best_T = Tc
+                best_cnt, best_T = score, Tc
 
     pts3d, ok_full = triangulate_points(p1_n, p2_n, T_eye, best_T, min_parallax_deg=0.2, max_reproj_norm=0.025)
     if int(ok_full.sum().item()) >= 4:
         pts_v = pts3d[ok_full]
         R_b, t_b = best_T[:3, :3], best_T[:3, 3]
         c2 = -(R_b.t() @ t_b)
-        v1 = pts_v
-        v2 = pts_v - c2.unsqueeze(0)
+        v1, v2 = pts_v, pts_v - c2.unsqueeze(0)
         cos_p = ((v1 * v2).sum(dim=-1) / (v1.norm(dim=-1) * v2.norm(dim=-1)).clamp_min(1e-8)).clamp(-1.0, 1.0)
         best_par = float(torch.acos(cos_p).median().item() * (180.0 / math.pi))
         best_ok = ok_full
@@ -1016,7 +1076,7 @@ def build_scene_bow_tfidf_sim(
     iters: int = 12,
     seed: int = 42,
 ) -> Tensor | None:
-    """Build GPU scene-adaptive soft-assigned BoW TF-IDF cosine similarity [V, V] from RootSIFT descriptors."""
+    """Build GPU scene-adaptive soft-assigned BoW TF-IDF cosine similarity [V, V] from 128-D descriptors."""
     v = len(sift_descs)
     if v < 2:
         return None
@@ -1037,21 +1097,14 @@ def build_scene_bow_tfidf_sim(
         return None
 
     per_v = max(8, math.ceil(65536 / max(1, len(nonempty_parts))))
-    samp_parts: list[Tensor] = []
-    for dn in nonempty_parts:
-        if dn.size(0) > per_v:
-            st = max(1, dn.size(0) // per_v)
-            samp_parts.append(dn[::st][:per_v])
-        else:
-            samp_parts.append(dn)
-    samp = torch.cat(samp_parts, dim=0)[:65536].to(dev)
-    del samp_parts
+    samp = torch.cat(
+        [dn[:: max(1, dn.size(0) // per_v)][:per_v] if dn.size(0) > per_v else dn for dn in nonempty_parts],
+        dim=0,
+    )[:65536].to(dev)
 
-    k_words = min(int(num_words), int(samp.size(0)), max(64, int(samp.size(0)) // 16))
-    k_words = max(2, k_words)
+    k_words = max(2, min(int(num_words), int(samp.size(0)), max(64, int(samp.size(0)) // 16)))
     g_gen = torch.Generator(device="cpu").manual_seed(int(seed))
-    perm = torch.randperm(samp.size(0), generator=g_gen)[:k_words].to(dev)
-    cents = samp[perm].clone()
+    cents = samp[torch.randperm(samp.size(0), generator=g_gen)[:k_words].to(dev)].clone()
 
     for _ in range(max(1, int(iters))):
         acc = torch.zeros_like(cents)
@@ -1071,10 +1124,8 @@ def build_scene_bow_tfidf_sim(
     for vi, dv_cpu in enumerate(norm_views):
         if dv_cpu is None or dv_cpu.size(0) == 0:
             continue
-        dv = dv_cpu.to(dev)
-        top_vals, top_idx = torch.topk(dv @ cents_t, k=k_soft, dim=-1)
-        w_soft = F.softmax(top_vals * 10.0, dim=-1)
-        bow[vi].scatter_add_(0, top_idx.reshape(-1), w_soft.reshape(-1))
+        top_vals, top_idx = torch.topk(dv_cpu.to(dev) @ cents_t, k=k_soft, dim=-1)
+        bow[vi].scatter_add_(0, top_idx.reshape(-1), F.softmax(top_vals * 10.0, dim=-1).reshape(-1))
 
     df = (bow > 0.1).float().sum(dim=0).clamp_min(1.0)
     idf = torch.log((float(v) + 1.0) / (df + 1.0)) + 1.0

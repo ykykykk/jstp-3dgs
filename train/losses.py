@@ -1,0 +1,291 @@
+"""Photometric, surfel-friendly JSTP regularization, context-halo concatenation, and 2D-3D track anchor losses."""
+import math
+
+import torch
+from torch import Tensor
+
+from ..config import JSTP3DGSConfig
+from ..core.jstp_priors import (
+    SceneScaleCalibration,
+    near_camera_floater_penalty,
+    needle_aspect_penalty,
+)
+from .renderer import (
+    photometric_loss,
+    photometric_loss_batch,
+    render_gaussians,
+    render_gaussians_batch,
+)
+
+
+def concat_context_gaussians(
+    means: Tensor,
+    quats: Tensor,
+    log_scales: Tensor,
+    op_logits: Tensor,
+    sh_coeffs: Tensor,
+    context_gaussians: dict[str, Tensor] | None,
+    *,
+    T_w2c: Tensor | None = None,
+    K: Tensor | None = None,
+    width: int = 0,
+    height: int = 0,
+    margin: float = 0.35,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, int]:
+    """Append frustum-culled frozen exterior/halo context splats (SH-aligned) after active trainable splats."""
+    n_act = int(means.size(0))
+    if context_gaussians is None or context_gaussians["means"].size(0) == 0:
+        return means, quats, log_scales, op_logits, sh_coeffs, n_act
+    ctx_m = context_gaussians["means"].detach()
+    ctx_q = context_gaussians["quats"].detach()
+    ctx_ls = context_gaussians["log_scales"].detach()
+    ctx_op = context_gaussians["opacity_logits"].detach()
+    ctx_sh = context_gaussians["sh_coeffs"].detach()
+
+    if T_w2c is not None and K is not None and width > 0 and height > 0:
+        with torch.no_grad():
+            T_b = T_w2c.unsqueeze(0) if T_w2c.ndim == 2 else T_w2c
+            c = T_b.size(0)
+            K_b = K.unsqueeze(0).expand(c, 3, 3) if K.ndim == 2 else K
+            p_cam = torch.einsum("cij,nj->cni", T_b[:, :3, :3].float(), ctx_m.float()) + T_b[:, :3, 3].float().unsqueeze(1)
+            z = p_cam[..., 2]
+            z_safe = z.clamp_min(0.05)
+            u = K_b[:, 0, 0].float().unsqueeze(1) * (p_cam[..., 0] / z_safe) + K_b[:, 0, 2].float().unsqueeze(1)
+            v = K_b[:, 1, 1].float().unsqueeze(1) * (p_cam[..., 1] / z_safe) + K_b[:, 1, 2].float().unsqueeze(1)
+            in_box = (u >= -margin * width) & (u <= (1.0 + margin) * width) & (v >= -margin * height) & (v <= (1.0 + margin) * height)
+            ctx_idx = ((z > 0.05) & ((z < 0.8) | in_box)).any(dim=0).nonzero(as_tuple=False).squeeze(-1)
+        if ctx_idx.numel() == 0:
+            return means, quats, log_scales, op_logits, sh_coeffs, n_act
+        if ctx_idx.numel() < ctx_m.size(0):
+            ctx_m, ctx_q, ctx_ls, ctx_op, ctx_sh = ctx_m[ctx_idx], ctx_q[ctx_idx], ctx_ls[ctx_idx], ctx_op[ctx_idx], ctx_sh[ctx_idx]
+
+    k_sh = int(sh_coeffs.size(1))
+    if ctx_sh.size(1) > k_sh:
+        ctx_sh = ctx_sh[:, :k_sh, :]
+    elif ctx_sh.size(1) < k_sh:
+        pad = torch.zeros((ctx_sh.size(0), k_sh - ctx_sh.size(1), 3), device=ctx_sh.device, dtype=ctx_sh.dtype)
+        ctx_sh = torch.cat((ctx_sh, pad), dim=1)
+    return (
+        torch.cat((means, ctx_m), dim=0),
+        torch.cat((quats, ctx_q), dim=0),
+        torch.cat((log_scales, ctx_ls), dim=0),
+        torch.cat((op_logits, ctx_op), dim=0),
+        torch.cat((sh_coeffs, ctx_sh), dim=0),
+        n_act,
+    )
+
+
+def track_reprojection_anchor_loss(
+    field,
+    view_indices: list[int],
+    track_anchors: dict[int, tuple[Tensor, Tensor]] | None,
+    K_full: Tensor,
+    *,
+    huber_px: float = 2.5,
+) -> Tensor:
+    """2D-3D geometric track-reprojection loss preventing camera pose drift when --refine-poses is active."""
+    dev = K_full.device
+    if not track_anchors:
+        return K_full.new_zeros(())
+    fx = K_full[0, 0].clamp_min(20.0)
+    fy = K_full[1, 1].clamp_min(20.0)
+    cx = K_full[0, 2]
+    cy = K_full[1, 2]
+    delta = float(huber_px) / float(fx.detach().item())
+
+    losses: list[Tensor] = []
+    for vid in view_indices:
+        anc = track_anchors.get(int(vid))
+        if anc is None:
+            continue
+        pts3d_c, obs_px_c = anc
+        if pts3d_c.size(0) < 4:
+            continue
+        pts3d = pts3d_c.to(dev, dtype=torch.float32)
+        obs_px = obs_px_c.to(dev, dtype=torch.float32)
+        T = field.view_pose_w2c(vid)
+        pc = pts3d @ T[:3, :3].t() + T[:3, 3]
+        z = pc[:, 2]
+        valid = z > 0.05
+        if not valid.any():
+            continue
+        uv_pred = pc[valid, :2] / z[valid].unsqueeze(-1)
+        uv_obs = torch.stack(((obs_px[valid, 0] - cx) / fx, (obs_px[valid, 1] - cy) / fy), dim=-1)
+        err = (uv_pred - uv_obs).norm(dim=-1)
+        huber = torch.where(err <= delta, 0.5 * err * err, delta * (err - 0.5 * delta))
+        losses.append(huber.mean())
+    if not losses:
+        return K_full.new_zeros(())
+    return torch.stack(losses).mean()
+
+
+def _regularization_terms(
+    cfg: JSTP3DGSConfig,
+    field,
+    log_scales: Tensor,
+    op_logits: Tensor,
+    p_loss: Tensor,
+    ext_norm: float,
+    *,
+    exp_reg: Tensor,
+    opacity_reg_scale: float = 1.0,
+    vis_mask: Tensor | None = None,
+) -> Tensor:
+    # Sync-free visible-only regularization: invisible out-of-frustum Gaussians receive exact 0.0
+    # gradient so Adam's g/|g| normalization never drains their opacity, scale, or SH3 specular colors.
+    use_vis = vis_mask is not None and vis_mask.numel() == log_scales.size(0)
+    vis_f = vis_mask.to(dtype=log_scales.dtype) if use_vis else None
+    vis_cnt = vis_f.sum().clamp_min(1.0) if vis_f is not None else None
+
+    sh_rest = getattr(field, "sh_rest", None)
+    if sh_rest is not None and sh_rest.numel() > 0:
+        if vis_f is not None and sh_rest.size(0) == log_scales.size(0):
+            rest_reg = 0.002 * (sh_rest.square().mean(dim=(1, 2)) * vis_f).sum() / vis_cnt
+        else:
+            rest_reg = 0.002 * sh_rest.square().mean()
+    else:
+        rest_reg = p_loss.new_zeros(())
+
+    if log_scales.numel() > 0 and cfg.needle_reg_weight > 0.0:
+        if vis_f is not None:
+            ls_f = log_scales.float()
+            excess = torch.relu((ls_f.max(dim=-1).values - ls_f.min(dim=-1).values) - math.log(max(1.5, float(cfg.needle_aspect_thresh))))
+            needle_reg = float(cfg.needle_reg_weight) * (excess.square() * vis_f).sum() / vis_cnt
+        else:
+            needle_reg = float(cfg.needle_reg_weight) * needle_aspect_penalty(log_scales, max_aspect=float(cfg.needle_aspect_thresh))
+    else:
+        needle_reg = p_loss.new_zeros(())
+
+    if op_logits.numel() > 0 and cfg.opacity_reg_weight > 0.0 and opacity_reg_scale > 0.0:
+        op_s = torch.sigmoid(op_logits.reshape(-1))
+        op_mean = (op_s * vis_f).sum() / vis_cnt if vis_f is not None else op_s.mean()
+        op_reg = float(cfg.opacity_reg_weight) * float(opacity_reg_scale) * op_mean
+    else:
+        op_reg = p_loss.new_zeros(())
+
+    if log_scales.numel() > 0 and cfg.scale_reg_weight > 0.0:
+        sc_m = torch.exp(log_scales.clamp(-10.0, 4.5)).mean(dim=-1)
+        sc_mean = (sc_m * vis_f).sum() / vis_cnt if vis_f is not None else sc_m.mean()
+        scale_reg = float(cfg.scale_reg_weight) * (sc_mean / max(1.0, ext_norm))
+    else:
+        scale_reg = p_loss.new_zeros(())
+
+    return p_loss + rest_reg + needle_reg + op_reg + scale_reg + exp_reg
+
+
+def compute_view_loss(
+    cfg: JSTP3DGSConfig,
+    field,
+    images,
+    view_idx: int,
+    cal: SceneScaleCalibration,
+    *,
+    full_res: bool = True,
+    track_2d_grad: bool = False,
+    include_floater_neg: bool = True,
+    bg_color: Tensor | None = None,
+    sh_degree_override: int | None = None,
+    ext_val: float | None = None,
+    opacity_reg_scale: float = 1.0,
+    context_gaussians: dict[str, Tensor] | None = None,
+    need_depth: bool = False,
+) -> tuple[Tensor, object, Tensor, Tensor, Tensor, Tensor | None]:
+    dev = field.means.device
+    tgt = images.get_rgb(view_idx, "full" if full_res else "half", dev)
+    h, w, _ = tgt.shape
+    K = field.view_K(images.width, images.height)
+    if not full_res:
+        K = torch.diag(torch.tensor([float(w) / float(images.width), float(h) / float(images.height), 1.0], device=dev)) @ K
+    T_w2c = field.view_pose_w2c(view_idx)
+
+    sh_deg_use = field.sh_degree if sh_degree_override is None else min(field.sh_degree, max(0, int(sh_degree_override)))
+    active_idx, means, quats, log_scales, op_logits, sh_coeffs = field.render_attributes_for_views(
+        T_w2c, K, w, h, sh_degree_override=sh_deg_use
+    )
+    bg = tgt.mean(dim=(0, 1)) if bg_color is None else bg_color.to(device=dev, dtype=torch.float32)
+    r_means, r_quats, r_ls, r_op, r_sh, n_act = concat_context_gaussians(
+        means, quats, log_scales, op_logits, sh_coeffs, context_gaussians, T_w2c=T_w2c, K=K, width=w, height=h
+    )
+    out = render_gaussians(
+        r_means, r_quats, r_ls, r_op, r_sh, T_w2c, K, w, h,
+        sh_degree=sh_deg_use, bg_color=bg, tile_size=cfg.tile_size, depth_chunk=cfg.depth_chunk,
+        track_2d_grad=track_2d_grad, need_depth=need_depth, backend=cfg.backend,
+    )
+    pred = field.apply_view_exposure(out.rgb, view_idx)
+    p_loss = photometric_loss(pred, tgt)
+    exp_reg = (
+        0.05 * ((field.exp_gain[view_idx] - 1.0).square().mean() + field.exp_bias[view_idx].square().mean())
+        if field.use_exposure
+        else p_loss.new_zeros(())
+    )
+    ext_norm = max(1.0, float(cal.extent_unit.item() / cal.baseline_unit.item()) if ext_val is None else float(ext_val))
+    loss = _regularization_terms(
+        cfg, field, log_scales, op_logits, p_loss, ext_norm,
+        exp_reg=exp_reg, opacity_reg_scale=opacity_reg_scale, vis_mask=out.visible_mask[:n_act],
+    )
+    if include_floater_neg and cfg.floater_neg_weight > 0.0 and out.depths_cam.numel() > 0:
+        near_thresh = max(0.08, min(0.6, cfg.near_plane_guard * ext_norm))
+        loss = loss + float(cfg.floater_neg_weight) * near_camera_floater_penalty(
+            out.depths_cam[:n_act], out.visible_mask[:n_act], torch.sigmoid(op_logits.reshape(-1)), near_radius=near_thresh
+        )
+    return loss, out, pred, tgt, p_loss.detach(), active_idx
+
+
+def compute_batch_loss(
+    cfg: JSTP3DGSConfig,
+    field,
+    images,
+    view_indices: list[int],
+    cal: SceneScaleCalibration,
+    *,
+    full_res: bool = True,
+    track_2d_grad: bool = False,
+    include_floater_neg: bool = True,
+    bg_color: Tensor | None = None,
+    sh_degree_override: int | None = None,
+    ext_val: float | None = None,
+    opacity_reg_scale: float = 1.0,
+    context_gaussians: dict[str, Tensor] | None = None,
+    need_depth: bool = False,
+) -> tuple[Tensor, object, Tensor, Tensor, Tensor, Tensor | None]:
+    dev = field.means.device
+    tgt_b = images.sample_rgb_batch(view_indices, "full" if full_res else "half", dev)
+    h, w = tgt_b.shape[1], tgt_b.shape[2]
+    K = field.view_K(images.width, images.height)
+    if not full_res:
+        K = torch.diag(torch.tensor([float(w) / float(images.width), float(h) / float(images.height), 1.0], device=dev)) @ K
+    T_b = field.view_poses_w2c_batch(view_indices)
+
+    sh_deg_use = field.sh_degree if sh_degree_override is None else min(field.sh_degree, max(0, int(sh_degree_override)))
+    active_idx, means, quats, log_scales, op_logits, sh_coeffs = field.render_attributes_for_views(
+        T_b, K, w, h, sh_degree_override=sh_deg_use
+    )
+    bg = tgt_b.mean(dim=(1, 2)) if bg_color is None else bg_color.to(device=dev, dtype=torch.float32)
+    r_means, r_quats, r_ls, r_op, r_sh, n_act = concat_context_gaussians(
+        means, quats, log_scales, op_logits, sh_coeffs, context_gaussians, T_w2c=T_b, K=K, width=w, height=h
+    )
+    out_b = render_gaussians_batch(
+        r_means, r_quats, r_ls, r_op, r_sh, T_b, K, w, h,
+        sh_degree=sh_deg_use, bg_color=bg, tile_size=cfg.tile_size, depth_chunk=cfg.depth_chunk,
+        track_2d_grad=track_2d_grad, need_depth=need_depth, backend=cfg.backend,
+    )
+    pred_b = field.apply_views_exposure(out_b.rgb, view_indices)
+    p_loss = photometric_loss_batch(pred_b, tgt_b, reduction="mean")
+    if field.use_exposure:
+        idx_t = torch.as_tensor(view_indices, device=dev, dtype=torch.long)
+        exp_reg = 0.05 * ((field.exp_gain[idx_t] - 1.0).square().mean() + field.exp_bias[idx_t].square().mean())
+    else:
+        exp_reg = p_loss.new_zeros(())
+    ext_norm = max(1.0, float(cal.extent_unit.item() / cal.baseline_unit.item()) if ext_val is None else float(ext_val))
+    vis_act_b = out_b.visible_mask[:, :n_act].any(dim=0)
+    loss = _regularization_terms(
+        cfg, field, log_scales, op_logits, p_loss, ext_norm,
+        exp_reg=exp_reg, opacity_reg_scale=opacity_reg_scale, vis_mask=vis_act_b,
+    )
+    if include_floater_neg and cfg.floater_neg_weight > 0.0 and out_b.depths_cam.numel() > 0:
+        near_thresh = max(0.08, min(0.6, cfg.near_plane_guard * ext_norm))
+        op = torch.sigmoid(op_logits.reshape(-1)).unsqueeze(0).expand(out_b.depths_cam.size(0), n_act)
+        loss = loss + float(cfg.floater_neg_weight) * near_camera_floater_penalty(
+            out_b.depths_cam[:, :n_act], out_b.visible_mask[:, :n_act], op, near_radius=near_thresh
+        )
+    return loss, out_b, pred_b, tgt_b, p_loss.detach(), active_idx

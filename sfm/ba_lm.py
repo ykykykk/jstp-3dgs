@@ -4,7 +4,7 @@ import math
 import torch
 from torch import Tensor
 
-from ..geometry import rodrigues_to_mat, se3_exp, se3_from_rt, se3_log, skew
+from ..core.geometry import rodrigues_to_mat, se3_exp, se3_from_rt, se3_log, skew
 
 
 def lm_compute_analytical_jacobians(
@@ -106,6 +106,8 @@ def lm_refine_pose_single(
     *,
     huber_delta: float = 0.005,
     max_iters: int = 12,
+    k1: float = 0.0,
+    k2: float = 0.0,
 ) -> Tensor:
     """Fast 6x6 float64 Levenberg-Marquardt single-camera pose refinement (< 1 ms)."""
     if pts3d.size(0) < 4:
@@ -113,19 +115,22 @@ def lm_refine_pose_single(
     dev = pts3d.device
     X = pts3d.to(dev, dtype=torch.float64)
     uv = pts2d_norm.to(dev, dtype=torch.float64)
-    prior_w = torch.ones(X.size(0), device=dev, dtype=torch.float64) if weights is None else weights.to(dev, dtype=torch.float64).clamp_min(1e-4)
+    prior_w = (
+        torch.ones(X.size(0), device=dev, dtype=torch.float64)
+        if weights is None
+        else weights.to(dev, dtype=torch.float64).clamp_min(1e-4)
+    )
 
     T = T_init.detach().to(dev, dtype=torch.float64)
     one = T.new_ones(())
-    zero = T.new_zeros(())
-    eye6 = torch.eye(6, device=dev, dtype=torch.float64)
+    k1_t = T.new_full((), float(k1))
+    k2_t = T.new_full((), float(k2))
 
     def _eval(T_cur: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         R = T_cur[:3, :3].unsqueeze(0).expand(X.size(0), 3, 3)
         t = T_cur[:3, 3].unsqueeze(0).expand(X.size(0), 3)
-        res, J_c, _, z, _, _ = lm_compute_analytical_jacobians(R, t, X, uv, one, zero, zero)
-        w_rob, obj_v, valid = _robust_weights_and_obj(res, z, delta=huber_delta, loss_type="huber")
-        # Include prior weighting cleanly
+        res, J_c, _, z, _, _ = lm_compute_analytical_jacobians(R, t, X, uv, one, k1_t, k2_t)
+        w_rob, _, valid = _robust_weights_and_obj(res, z, delta=huber_delta, loss_type="huber")
         w_eff = torch.where(valid, prior_w * w_rob, torch.zeros_like(w_rob))
         err2 = (res * res).sum(dim=-1)
         err = torch.sqrt(err2 + 1e-18)
@@ -140,7 +145,6 @@ def lm_refine_pose_single(
 
     lam = 1e-3
     for _ in range(max(1, max_iters)):
-        # Normal equations H_c [6, 6] dxi = g_c [6]
         Jw = J_c * w_eff.view(-1, 1, 1)
         H = torch.einsum("mai,maj->ij", Jw, J_c)
         g = -(Jw * res.unsqueeze(-1)).sum(dim=(0, 1))
@@ -152,7 +156,6 @@ def lm_refine_pose_single(
             dxi = torch.linalg.lstsq(H_d, g.unsqueeze(-1)).solution.squeeze(-1)
         if not torch.isfinite(dxi).all() or float(dxi.abs().max().item()) < 1e-7:
             break
-        # Trust-region step check
         step_clamp = dxi.clamp(-0.5, 0.5)
         T_try = se3_exp(step_clamp) @ T
         res_t, J_t, w_t, obj_try = _eval(T_try)
@@ -258,6 +261,8 @@ def lm_bundle_adjustment(
     loss_type: str = "huber",
     optimize_focal: bool = False,
     optimize_distortion: bool = False,
+    init_k1: float = 0.0,
+    init_k2: float = 0.0,
     focal_log_bounds: tuple[float, float] = (-0.65, 0.55),
     focal_scale_out: list[float] | None = None,
     distortion_out: list[float] | None = None,
@@ -270,7 +275,7 @@ def lm_bundle_adjustment(
             focal_scale_out.append(1.0)
         if distortion_out is not None:
             distortion_out.clear()
-            distortion_out.extend([0.0, 0.0])
+            distortion_out.extend([float(init_k1), float(init_k2)])
         return dict(poses_w2c), pts3d.detach().clone(), 0.0
 
     dev = pts3d.device
@@ -291,7 +296,7 @@ def lm_bundle_adjustment(
             focal_scale_out.append(1.0)
         if distortion_out is not None:
             distortion_out.clear()
-            distortion_out.extend([0.0, 0.0])
+            distortion_out.extend([float(init_k1), float(init_k2)])
         return dict(poses_w2c), pts3d.detach().clone(), 0.0
 
     local_to_free = [-1] * len(vids)
@@ -334,7 +339,6 @@ def lm_bundle_adjustment(
     local_to_free_t = torch.tensor(local_to_free, device=dev, dtype=torch.long)
     obs_c_free = local_to_free_t[obs_v_local]  # [M], -1 if frozen
 
-    # Precompute point chunk boundaries [p0, p1) -> [m0, m1)
     n_intr = (1 if optimize_focal else 0) + (2 if optimize_distortion else 0)
     k_cam = 6 * c_free + n_intr
     ar6 = torch.arange(6, device=dev, dtype=torch.long) if c_free > 0 else None
@@ -361,8 +365,8 @@ def lm_bundle_adjustment(
     T_cur = torch.stack([poses_w2c[vid].detach().to(dev, dtype=torch.float64) for vid in vids], dim=0)
     X_cur = pts3d.detach().to(dev, dtype=torch.float64)[pt_perm].clone()
     alpha = torch.zeros((), device=dev, dtype=torch.float64)
-    k1 = torch.zeros((), device=dev, dtype=torch.float64)
-    k2 = torch.zeros((), device=dev, dtype=torch.float64)
+    k1 = torch.tensor(float(init_k1), device=dev, dtype=torch.float64)
+    k2 = torch.tensor(float(init_k2), device=dev, dtype=torch.float64)
     f_lo, f_hi = float(focal_log_bounds[0]), float(focal_log_bounds[1])
 
     c_anc0 = -(T_cur[anchor_local, :3, :3].t() @ T_cur[anchor_local, :3, 3])
@@ -404,7 +408,6 @@ def lm_bundle_adjustment(
             J_c = J_p = J_intr = None
 
         w_m, obj, valid = _robust_weights_and_obj(res, z, delta=huber_delta, loss_type=loss_type)
-        # Constant tiny numerical stabilizers only (never scale with m_cnt so focal/distortion remain unbiased)
         if optimize_focal:
             obj = obj + 0.5 * 1e-7 * (a_s * a_s)
         if optimize_distortion:
@@ -422,7 +425,7 @@ def lm_bundle_adjustment(
             focal_scale_out.append(1.0)
         if distortion_out is not None:
             distortion_out.clear()
-            distortion_out.extend([0.0, 0.0])
+            distortion_out.extend([float(init_k1), float(init_k2)])
         return dict(poses_w2c), pts3d.detach().clone(), 1.0
 
     lam = 1e-3
@@ -430,13 +433,10 @@ def lm_bundle_adjustment(
     free_idx = free_mask.nonzero(as_tuple=False).squeeze(-1)
     c_free_obs = obs_c_free[free_idx]
 
-    eye3 = torch.eye(3, device=dev, dtype=torch.float64)
-
     for _it in range(max(1, max_iters)):
-        # 1. Assemble point blocks H_pp [P, 3, 3] and g_p [P, 3]
         Jp_w = J_p * w_m.view(-1, 1, 1)
         H_pp_obs = torch.bmm(Jp_w.transpose(1, 2), J_p)  # [M, 3, 3]
-        gp_obs = -(Jp_w * res.unsqueeze(-1)).sum(dim=1)    # [M, 3]
+        gp_obs = -(Jp_w * res.unsqueeze(-1)).sum(dim=1)  # [M, 3]
 
         H_pp = torch.zeros((p_cnt, 3, 3), device=dev, dtype=torch.float64)
         g_p = torch.zeros((p_cnt, 3), device=dev, dtype=torch.float64)
@@ -444,7 +444,6 @@ def lm_bundle_adjustment(
         g_p.index_add_(0, obs_p_idx, gp_obs)
         del Jp_w, H_pp_obs, gp_obs
 
-        # Apply Marquardt damping to 3x3 point Hessians
         pp_diag = torch.diagonal(H_pp, dim1=-2, dim2=-1).clamp_min(1e-6)
         V_damped = H_pp + torch.diag_embed(lam * pp_diag + 1e-6)
         det_v = torch.linalg.det(V_damped)
@@ -454,7 +453,6 @@ def lm_bundle_adjustment(
             V_inv[good_p] = torch.linalg.inv(V_damped[good_p])
 
         if k_cam == 0:
-            # Pure point refinement when all cameras are frozen
             dp = torch.bmm(V_inv, g_p.unsqueeze(-1)).squeeze(-1)
             if not torch.isfinite(dp).all() or float(dp.abs().max().item()) < 1e-6:
                 break
@@ -472,7 +470,6 @@ def lm_bundle_adjustment(
                 lam = min(1e8, lam * 5.0)
             continue
 
-        # 2. Assemble camera + intrinsics blocks H_cc [K_cam, K_cam] and g_c [K_cam]
         U = torch.zeros((k_cam, k_cam), device=dev, dtype=torch.float64)
         g_c = torch.zeros(k_cam, device=dev, dtype=torch.float64)
 
@@ -511,7 +508,6 @@ def lm_bundle_adjustment(
                 del H_ci_obs, H_ci, H_ci_mat
             del Ji_w, H_ii, g_i
 
-            # Constant tiny numerical stabilizers matching _eval_state
             intr_off = off_i
             if optimize_focal:
                 w_reg_f = 1e-7
@@ -528,7 +524,6 @@ def lm_bundle_adjustment(
         if free_idx.numel() > 0:
             del Jcw_f
 
-        # Soft baseline distance gauge on scale_ref_view when free
         if ref_free_slot >= 0 and ref_local is not None and d0 is not None:
             R_ref = T_cur[ref_local, :3, :3]
             c_ref = -(R_ref.t() @ T_cur[ref_local, :3, 3])
@@ -536,12 +531,11 @@ def lm_bundle_adjustment(
             dist_c = diff_c.norm().clamp_min(1e-8)
             u_dir = diff_c / dist_c
             e_sc = dist_c - d0
-            j_rho = -(R_ref @ u_dir)  # [3]
+            j_rho = -(R_ref @ u_dir)
             tr_start = 6 * ref_free_slot + 3
             U[tr_start : tr_start + 3, tr_start : tr_start + 3] += w_scale_g * torch.outer(j_rho, j_rho)
             g_c[tr_start : tr_start + 3] -= w_scale_g * e_sc * j_rho
 
-        # 3. Exact chunked Schur complement: S = U_d - W V^{-1} W^T, g_s = g_c - W V^{-1} g_p
         u_diag = torch.diagonal(U).clamp_min(1e-6)
         U.diagonal().add_(lam * u_diag + 1e-6)
         S = U
@@ -550,7 +544,7 @@ def lm_bundle_adjustment(
         del g_c
 
         if n_intr > 0 and J_intr is not None:
-            W_ip_all = torch.bmm(J_intr.transpose(1, 2) * w_m.view(-1, 1, 1), J_p)  # [M, N_intr, 3]
+            W_ip_all = torch.bmm(J_intr.transpose(1, 2) * w_m.view(-1, 1, 1), J_p)
         else:
             W_ip_all = None
 
@@ -592,10 +586,10 @@ def lm_bundle_adjustment(
             if not parts_dofs:
                 continue
 
-            W_mat = parts_W[0] if len(parts_W) == 1 else torch.cat(parts_W, dim=0)  # [k_act, 3*Pb]
+            W_mat = parts_W[0] if len(parts_W) == 1 else torch.cat(parts_W, dim=0)
             act_dofs = parts_dofs[0] if len(parts_dofs) == 1 else torch.cat(parts_dofs, dim=0)
             k_act = int(act_dofs.numel())
-            WV_inv = torch.bmm(W_mat.view(k_act, pb, 3).transpose(0, 1), V_inv[p0:p1])  # [Pb, k_act, 3]
+            WV_inv = torch.bmm(W_mat.view(k_act, pb, 3).transpose(0, 1), V_inv[p0:p1])
             WV_inv_flat = WV_inv.transpose(0, 1).reshape(k_act, 3 * pb)
             dS_loc = WV_inv_flat @ W_mat.t()
             dg_loc = WV_inv_flat @ g_p[p0:p1].reshape(3 * pb)
@@ -606,7 +600,7 @@ def lm_bundle_adjustment(
                 S.index_put_((act_dofs.unsqueeze(1), act_dofs.unsqueeze(0)), -dS_loc, accumulate=True)
                 g_s.index_add_(0, act_dofs, -dg_loc)
 
-        # Ensure exact symmetry of reduced camera system before linear solve
+        # In-place tiled symmetrization avoids allocating a 2nd O(k_cam^2) float64 copy at 1,600+ views
         if k_cam <= 2400:
             S = 0.5 * (S + S.t())
         else:
@@ -628,18 +622,17 @@ def lm_bundle_adjustment(
             lam = min(1e8, lam * 5.0)
             continue
 
-        # 4. Vectorized back-substitution for 3D point deltas: dp = V_inv @ (g_p - W^T dc)
         rhs_p = g_p.clone()
         if c_free > 0 and free_idx.numel() > 0:
             W_cp_free = torch.bmm(J_c[free_idx].transpose(1, 2) * w_m[free_idx].view(-1, 1, 1), J_p[free_idx])
             dc_cam = dc[: 6 * c_free].view(c_free, 6)
-            dc_obs = dc_cam[c_free_obs]  # [Mf, 6]
-            wt_dc_cam = torch.bmm(dc_obs.unsqueeze(1), W_cp_free).squeeze(1)  # [Mf, 3]
+            dc_obs = dc_cam[c_free_obs]
+            wt_dc_cam = torch.bmm(dc_obs.unsqueeze(1), W_cp_free).squeeze(1)
             rhs_p.index_add_(0, obs_p_idx[free_idx], -wt_dc_cam)
             del W_cp_free, dc_obs, wt_dc_cam
         if n_intr > 0 and W_ip_all is not None:
-            dc_intr = dc[6 * c_free :]  # [N_intr]
-            wt_dc_intr = torch.einsum("n,mni->mi", dc_intr, W_ip_all)  # [M, 3]
+            dc_intr = dc[6 * c_free :]
+            wt_dc_intr = torch.einsum("n,mni->mi", dc_intr, W_ip_all)
             rhs_p.index_add_(0, obs_p_idx, -wt_dc_intr)
             del wt_dc_intr
 
@@ -653,7 +646,6 @@ def lm_bundle_adjustment(
         if max_step < 1e-7:
             break
 
-        # 5. Trial update & LM trust-region acceptance
         T_try = T_cur.clone()
         if c_free > 0:
             dc_cam_step = dc[: 6 * c_free].view(c_free, 6).clamp(-0.6, 0.6)
@@ -661,9 +653,7 @@ def lm_bundle_adjustment(
             T_try[free_t] = torch.bmm(se3_exp(dc_cam_step), T_cur[free_t])
 
         X_try = X_cur + dp.clamp(-5.0, 5.0)
-        a_try = alpha
-        k1_try = k1
-        k2_try = k2
+        a_try, k1_try, k2_try = alpha, k1, k2
         intr_cur = 6 * c_free
         if optimize_focal:
             a_try = (alpha + dc[intr_cur].clamp(-0.25, 0.25)).clamp(f_lo, f_hi)
@@ -686,7 +676,6 @@ def lm_bundle_adjustment(
             if lam >= 1e7:
                 break
 
-    # Final median reprojection in normalized camera coordinates
     f_final = torch.exp(alpha.clamp(f_lo, f_hi)) if optimize_focal else alpha.new_ones(())
     R_fin = T_cur[obs_v_local, :3, :3]
     t_fin = T_cur[obs_v_local, :3, 3]
@@ -714,6 +703,5 @@ def lm_bundle_adjustment(
         if i in frozen_locals:
             poses_out[vid] = poses_w2c[vid].detach().to(dev, dtype=torch.float32).clone()
         else:
-            # Ensure exact SO(3) orthogonality after float64 -> float32 cast
             poses_out[vid] = se3_from_rt(T_cur[i, :3, :3].float(), T_cur[i, :3, 3].float()).detach()
     return poses_out, X_cur[pt_inv_perm].float().detach(), med_reproj

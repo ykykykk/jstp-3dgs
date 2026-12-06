@@ -1,0 +1,438 @@
+"""Unified JSTP conflict-attribution + 3DGS-MCMC binomial relocation, surfel-safe needle splitting & Adam preservation."""
+import math
+
+import torch
+from torch import Tensor
+from torch.nn import functional as F
+
+from ..core.geometry import quat_to_rotmat
+from ..core.jstp_priors import classify_conflict_signals
+
+
+def _quat_rotate_vec(q: Tensor, v: Tensor) -> Tensor:
+    qn = q / torch.sqrt((q * q).sum(dim=-1, keepdim=True) + 1e-12)
+    qw, qv = qn[..., :1], qn[..., 1:]
+    uv = torch.linalg.cross(qv, v, dim=-1)
+    return v + 2.0 * (qw * uv + torch.linalg.cross(qv, uv, dim=-1))
+
+
+@torch.no_grad()
+def preserve_adam_after_adc(
+    opt: torch.optim.Optimizer,
+    old_params: list[torch.nn.Parameter],
+    new_params: list[torch.nn.Parameter],
+    surv_idx: Tensor,
+    n_added: int,
+    *,
+    contiguous_prefix: bool = False,
+) -> None:
+    """Migrate Adam moments cleanly after growth/pruning: slice surviving rows, zero-init children."""
+    replace_map = {old_p: new_p for old_p, new_p in zip(old_params, new_params, strict=True)}
+    for group in opt.param_groups:
+        group["params"] = [replace_map.get(p, p) for p in group["params"]]
+
+    for old_p, new_p in zip(old_params, new_params, strict=True):
+        old_st = opt.state.pop(old_p, None)
+        if not old_st:
+            continue
+        new_st = {}
+        for k in list(old_st.keys()):
+            v = old_st.pop(k)
+            if torch.is_tensor(v) and v.ndim >= 1 and v.size(0) == old_p.size(0):
+                n_surv = int(surv_idx.numel())
+                out = torch.empty((n_surv + n_added, *v.shape[1:]), device=v.device, dtype=v.dtype)
+                if contiguous_prefix and n_surv == v.size(0):
+                    out[:n_surv].copy_(v)
+                else:
+                    out[:n_surv].copy_(v.index_select(0, surv_idx.to(v.device)))
+                if n_added > 0:
+                    out[n_surv:].zero_()
+                new_st[k] = out
+            elif torch.is_tensor(v):
+                new_st[k] = v.clone()
+            else:
+                new_st[k] = v
+            del v
+        opt.state[new_p] = new_st
+
+
+@torch.no_grad()
+def reset_adam_rows(opt: torch.optim.Optimizer, params: list[torch.nn.Parameter], row_idx: Tensor) -> None:
+    if row_idx.numel() == 0:
+        return
+    idx_flat = row_idx.reshape(-1).long()
+    for p in params:
+        st = opt.state.get(p)
+        if not st:
+            continue
+        n_rows = p.size(0)
+        for v in st.values():
+            if torch.is_tensor(v) and v.ndim >= 1 and v.size(0) == n_rows:
+                v.index_fill_(0, idx_flat.to(v.device), 0)
+
+
+@torch.no_grad()
+def compute_binomial_relocation_state(opacities: Tensor, scales: Tensor, ratios: Tensor) -> tuple[Tensor, Tensor]:
+    """3DGS-MCMC binomial relocation law (float64): preserve expected opacity and covariance across N>=1 copies."""
+    if opacities.numel() == 0:
+        return opacities, scales
+    o_old = opacities.reshape(-1).double().clamp(1e-4, 0.9999)
+    r = ratios.reshape(-1).long().clamp(1, 16)
+    o_new = (1.0 - torch.pow(1.0 - o_old, 1.0 / r.double())).clamp(0.004, 0.995)
+
+    max_r = int(r.max().item())
+    denom = torch.zeros_like(o_old)
+    coeff = torch.ones_like(o_old)
+    pow_o = torch.ones_like(o_old)
+    r_f = r.double()
+    for k in range(1, max_r + 1):
+        coeff = coeff * (r_f - float(k - 1)) / float(k)
+        pow_o = pow_o * o_new
+        term = coeff * pow_o * ((1.0 if (k % 2 == 1) else -1.0) / math.sqrt(float(k)))
+        denom = denom + torch.where(r >= k, term, 0.0)
+
+    scale_mult = (o_old / denom.clamp_min(1e-4)).clamp(0.1, 1.5)
+    scale_mult_e = scale_mult.unsqueeze(-1) if scales.ndim > 1 else scale_mult
+    return o_new.reshape_as(opacities).to(opacities.dtype), (scales.double() * scale_mult_e).to(scales.dtype)
+
+
+@torch.no_grad()
+def inject_mcmc_position_noise(field, lr_means: float, noise_scale: float) -> None:
+    """SGLD exploratory jitter modulated by sigmoid(-50*(opacity - 0.05)): only uncertain primitives explore."""
+    if lr_means <= 0.0 or noise_scale <= 0.0:
+        return
+    if getattr(field, "field_type", "explicit") == "anchor_latent":
+        if field.num_anchors == 0:
+            return
+        sc = torch.exp(field.anchor_log_scales.data.clamp(-10.0, 4.5))
+        op = torch.sigmoid(field.anchor_opacity_logits.data.reshape(-1))
+        gate = torch.sigmoid(-50.0 * (op - 0.05)).unsqueeze(-1)
+        field.anchor_means.data.add_(float(lr_means) * float(noise_scale) * gate * sc * torch.randn_like(field.anchor_means.data))
+        return
+    if field.num_gaussians == 0:
+        return
+    sc = torch.exp(field.log_scales.data.clamp(-10.0, 4.5))
+    op = torch.sigmoid(field.opacity_logits.data.reshape(-1))
+    gate = torch.sigmoid(-50.0 * (op - 0.05)).unsqueeze(-1)
+    delta = float(lr_means) * float(noise_scale) * gate * _quat_rotate_vec(field.quats.data, sc * torch.randn_like(field.means.data))
+    field.means.data.add_(delta)
+
+
+def _split_explicit_along_major(
+    field,
+    opt: torch.optim.Optimizer,
+    old_per_g: list[torch.nn.Parameter],
+    sp_idx: Tensor,
+    sc_cur: Tensor,
+    *,
+    offset_frac: float,
+    scale_mult: float,
+    uniform_shrink: bool,
+    add_lists: tuple[list[Tensor], list[Tensor], list[Tensor], list[Tensor], list[Tensor], list[Tensor]],
+) -> int:
+    n_sp = int(sp_idx.numel())
+    if n_sp == 0:
+        return 0
+    dev = field.means.device
+    Rm = quat_to_rotmat(field.quats.data[sp_idx])
+    sc_sp = sc_cur[sp_idx]
+    major_ax = sc_sp.argmax(dim=-1)
+    ar_sp = torch.arange(n_sp, device=dev)
+    local_off = torch.zeros_like(sc_sp)
+    local_off[ar_sp, major_ax] = float(offset_frac) * sc_sp[ar_sp, major_ax]
+    world_off = torch.bmm(Rm, local_off.unsqueeze(-1)).squeeze(-1)
+
+    orig_m = field.means.data[sp_idx].clone()
+    field.means.data[sp_idx] = orig_m - world_off
+    log_m = math.log(float(scale_mult))
+    if uniform_shrink:
+        field.log_scales.data[sp_idx] = (field.log_scales.data[sp_idx] + log_m).clamp_min(-9.0)
+    else:
+        field.log_scales.data[sp_idx, major_ax] = (field.log_scales.data[sp_idx, major_ax] + log_m).clamp_min(-9.0)
+    reset_adam_rows(opt, old_per_g, sp_idx)
+
+    add_m, add_q, add_s, add_o, add_dc, add_rest = add_lists
+    add_m.append(orig_m + world_off)
+    add_q.append(field.quats.data[sp_idx])
+    add_s.append(field.log_scales.data[sp_idx])
+    add_o.append(field.opacity_logits.data[sp_idx])
+    add_dc.append(field.sh_dc.data[sp_idx])
+    add_rest.append(field.sh_rest.data[sp_idx])
+    return n_sp
+
+
+@torch.no_grad()
+def _apply_anchor_growth_step(
+    field,
+    opt: torch.optim.Optimizer,
+    *,
+    geom_score: Tensor,
+    max_gaussians: int,
+    dead_opacity: float,
+    growth_ratio: float,
+    step: int,
+    adc_interval: int,
+    adc_until_step: int,
+) -> dict[str, int]:
+    """Relocate dead anchors and grow new anchors toward max_gaussians // k_children."""
+    n_orig = field.num_anchors
+    dev = field.anchor_means.device
+    max_anc = max(16, int(max_gaussians) // max(1, field.k_children))
+    op = torch.sigmoid(field.anchor_opacity_logits.data.reshape(-1))
+    old_p = field.per_anchor_parameters()
+
+    dead_mask = op < float(dead_opacity)
+    if int((~dead_mask).sum().item()) < min(32, max(8, n_orig // 2)):
+        dead_mask = torch.zeros(n_orig, dtype=torch.bool, device=dev)
+    dead_idx = dead_mask.nonzero(as_tuple=False).squeeze(-1)
+    live_idx = (~dead_mask).nonzero(as_tuple=False).squeeze(-1)
+    n_reloc = int(dead_idx.numel())
+
+    if n_reloc > 0 and live_idx.numel() > 0:
+        w_l = (op[live_idx].pow(2) + 0.5 * geom_score[live_idx] / geom_score[live_idx].mean().clamp_min(1e-6)).clamp_min(1e-4)
+        src = live_idx[torch.multinomial(w_l, n_reloc, replacement=(n_reloc > live_idx.numel()))]
+        sc_src = torch.exp(field.anchor_log_scales.data[src].clamp(-10.0, 4.5))
+        field.anchor_means.data[dead_idx] = field.anchor_means.data[src] + 0.25 * sc_src * torch.randn_like(sc_src)
+        field.anchor_log_scales.data[dead_idx] = (field.anchor_log_scales.data[src] + math.log(0.8)).clamp(-10.0, 4.5)
+        field.anchor_opacity_logits.data[dead_idx] = field.anchor_opacity_logits.data[src]
+        field.anchor_sh_dc.data[dead_idx] = field.anchor_sh_dc.data[src]
+        field.anchor_z.data[dead_idx] = field.anchor_z.data[src] + 0.05 * torch.randn_like(field.anchor_z.data[src])
+        field.child_offsets.data[dead_idx] = field.child_offsets.data[src]
+        reset_adam_rows(opt, old_p, dead_idx)
+
+    room = max(0, max_anc - n_orig)
+    n_grow = 0
+    if room > 0 and n_orig > 0:
+        rem_events = max(1, (int(adc_until_step) - int(step)) // max(1, int(adc_interval)) + 1)
+        r_needed = (float(max_anc) / float(n_orig)) ** (1.0 / float(max(1, int(math.ceil(0.8 * rem_events))))) - 1.0
+        n_grow = min(room, max(1, int(math.ceil(float(n_orig) * max(float(growth_ratio), r_needed)))))
+        w_g = (0.35 * op.pow(2) + 0.65 * (geom_score / geom_score.mean().clamp_min(1e-6)).clamp(max=8.0)).clamp_min(1e-4)
+        grow_idx = torch.multinomial(w_g, n_grow, replacement=(n_grow > n_orig))
+        sc_g = torch.exp(field.anchor_log_scales.data[grow_idx].clamp(-10.0, 4.5))
+        field.replace_anchor_tensors(
+            torch.cat((field.anchor_means.data, field.anchor_means.data[grow_idx] + 0.25 * sc_g * torch.randn_like(sc_g)), dim=0),
+            torch.cat((field.anchor_log_scales.data, (field.anchor_log_scales.data[grow_idx] + math.log(0.8)).clamp(-10.0, 4.5)), dim=0),
+            torch.cat((field.anchor_opacity_logits.data, field.anchor_opacity_logits.data[grow_idx]), dim=0),
+            torch.cat((field.anchor_sh_dc.data, field.anchor_sh_dc.data[grow_idx]), dim=0),
+            torch.cat((field.anchor_z.data, field.anchor_z.data[grow_idx] + 0.05 * torch.randn_like(field.anchor_z.data[grow_idx])), dim=0),
+            torch.cat((field.child_offsets.data, field.child_offsets.data[grow_idx]), dim=0),
+        )
+        preserve_adam_after_adc(
+            opt, old_p, field.per_anchor_parameters(), torch.arange(n_orig, device=dev, dtype=torch.long), n_grow, contiguous_prefix=True
+        )
+    return {"relocated": n_reloc, "split": 0, "cloned": n_grow, "pruned": 0, "total": field.num_gaussians}
+
+
+@torch.no_grad()
+def apply_unified_growth_step(
+    field,
+    opt: torch.optim.Optimizer,
+    *,
+    pos_vec_acc: Tensor,
+    pos_abs_acc: Tensor,
+    sh_vec_acc: Tensor,
+    sh_abs_acc: Tensor,
+    vis_counts: Tensor,
+    max_scale_allowed: Tensor,
+    max_gaussians: int,
+    dead_opacity: float,
+    growth_ratio: float,
+    needle_split_ratio: float,
+    ext: float,
+    step: int,
+    adc_interval: int,
+    adc_until_step: int,
+    pos_grad_thresh: float = 0.0002,
+    app_conflict_thresh: float = 0.35,
+    interior_bounds: tuple[Tensor, Tensor] | None = None,
+    halo_bounds: tuple[Tensor, Tensor] | None = None,
+) -> dict[str, int]:
+    """Unified JSTP conflict-attribution + 3DGS-MCMC relocation, surfel-safe needle split & quota growth."""
+    signals = classify_conflict_signals(
+        pos_vec_acc, pos_abs_acc, sh_vec_acc, sh_abs_acc, vis_counts,
+        pos_grad_thresh=pos_grad_thresh, conflict_thresh=app_conflict_thresh,
+    )
+    avg_pos_abs = signals["avg_pos_abs"]
+    pos_conflict = signals["pos_conflict"]
+    app_only = signals["app_only_mask"]
+    geom_score = avg_pos_abs * (1.0 + 0.5 * pos_conflict) * torch.where(app_only, 0.25, 1.0)
+    app_boosts = int(app_only.sum().item())
+
+    if getattr(field, "field_type", "explicit") == "anchor_latent":
+        res = _apply_anchor_growth_step(
+            field, opt, geom_score=geom_score, max_gaussians=max_gaussians,
+            dead_opacity=dead_opacity, growth_ratio=growth_ratio,
+            step=step, adc_interval=adc_interval, adc_until_step=adc_until_step,
+        )
+        res["app_conflict_boosts"] = app_boosts
+        return res
+
+    n_orig = field.num_gaussians
+    dev = field.means.device
+    log_s = field.log_scales.data.clamp(-10.0, 4.5)
+    op = torch.sigmoid(field.opacity_logits.data.reshape(-1).clamp(-8.0, 8.0))
+    scales = torch.exp(log_s)
+    scales_max = scales.max(dim=-1).values
+
+    sp_w: Tensor | None = None
+    hal_min = hal_max = None
+    if interior_bounds is not None and n_orig > 0:
+        int_min = interior_bounds[0].to(device=dev, dtype=torch.float32).view(1, 3)
+        int_max = interior_bounds[1].to(device=dev, dtype=torch.float32).view(1, 3)
+        sp_w = torch.where(((field.means.data >= int_min) & (field.means.data < int_max)).all(dim=-1), 2.5, 0.55)
+    if halo_bounds is not None and n_orig > 0:
+        hal_min = halo_bounds[0].to(device=dev, dtype=torch.float32).view(1, 3)
+        hal_max = halo_bounds[1].to(device=dev, dtype=torch.float32).view(1, 3)
+        in_hal = ((field.means.data >= hal_min) & (field.means.data <= hal_max)).all(dim=-1)
+        sp_w = torch.where(in_hal, sp_w if sp_w is not None else torch.ones_like(op), 0.05)
+
+    dead_mask = (op < float(dead_opacity)) | (scales_max >= max_scale_allowed)
+    if int((~dead_mask).sum().item()) < min(64, max(8, n_orig // 2)):
+        dead_mask = torch.zeros(n_orig, dtype=torch.bool, device=dev)
+
+    dead_idx = dead_mask.nonzero(as_tuple=False).squeeze(-1)
+    live_idx = (~dead_mask).nonzero(as_tuple=False).squeeze(-1)
+    n_reloc = int(dead_idx.numel())
+
+    op_work = op.clone()
+    old_per_g = field.per_gaussian_parameters()
+
+    # 1. Binomial relocation of dead/oversized Gaussians onto high-opacity live parents
+    if n_reloc > 0 and live_idx.numel() > 0:
+        hi_live = live_idx[op[live_idx] >= 0.35]
+        pool_live = hi_live if hi_live.numel() >= min(live_idx.numel(), max(64, n_reloc)) else live_idx
+        w_live = op[pool_live].pow(2).clamp_min(1e-4)
+        if sp_w is not None:
+            w_live = (w_live * sp_w[pool_live]).clamp_min(1e-6)
+        sampled_local = torch.multinomial(w_live, n_reloc, replacement=(n_reloc > pool_live.numel()))
+        extra_cnt = torch.bincount(sampled_local, minlength=pool_live.numel())
+        touched_local = (extra_cnt > 0).nonzero(as_tuple=False).squeeze(-1)
+        parent_idx = pool_live[touched_local]
+        ratios = 1 + extra_cnt[touched_local]
+
+        o_old_p = op[parent_idx]
+        s_old_p = torch.exp(field.log_scales.data[parent_idx].clamp(-10.0, 4.5))
+        o_new_p, s_new_p = compute_binomial_relocation_state(o_old_p, s_old_p, ratios)
+        o_new_p = torch.maximum(o_new_p, torch.minimum(o_old_p, torch.full_like(o_old_p, 0.38)))
+
+        field.opacity_logits.data[parent_idx] = torch.logit(o_new_p.clamp(0.004, 0.995)).unsqueeze(-1)
+        field.log_scales.data[parent_idx] = torch.log(s_new_p.clamp_min(1e-7)).clamp(-10.0, 4.5)
+        op_work[parent_idx] = o_new_p
+
+        child_src = pool_live[sampled_local]
+        field.means.data[dead_idx] = field.means.data[child_src]
+        field.quats.data[dead_idx] = field.quats.data[child_src]
+        field.log_scales.data[dead_idx] = field.log_scales.data[child_src]
+        field.opacity_logits.data[dead_idx] = field.opacity_logits.data[child_src]
+        field.sh_dc.data[dead_idx] = field.sh_dc.data[child_src]
+        field.sh_rest.data[dead_idx] = field.sh_rest.data[child_src]
+        op_work[dead_idx] = op_work[child_src]
+        reset_adam_rows(opt, old_per_g, dead_idx)
+
+    # 2a. Anisotropic needle & razor-pancake splitting (`s_max / s_min` blocks both needles and 40:40:1 opaque billboard floaters!)
+    sc_cur = torch.exp(field.log_scales.data.clamp(-10.0, 4.5))
+    s_max_cur = sc_cur.max(dim=-1).values
+    s_min_cur = sc_cur.min(dim=-1).values.clamp_min(1e-8)
+    aspect_needle = s_max_cur / s_min_cur
+
+    add_m, add_q, add_s, add_o, add_dc, add_rest = [], [], [], [], [], []
+    add_lists = (add_m, add_q, add_s, add_o, add_dc, add_rest)
+
+    n_split = 0
+    already_split = torch.zeros(n_orig, dtype=torch.bool, device=dev)
+    room_total = max(0, int(max_gaussians) - n_orig)
+    if needle_split_ratio > 0.0:
+        needle_idx = ((aspect_needle > float(needle_split_ratio)) & (s_max_cur > 1e-4 * float(ext)) & (op_work >= float(dead_opacity))).nonzero(as_tuple=False).squeeze(-1)
+        if needle_idx.numel() > 0:
+            if needle_idx.numel() > 1:
+                needle_idx = needle_idx[torch.argsort(aspect_needle[needle_idx], descending=True)]
+            if room_total > 0:
+                sp_idx = needle_idx[: min(int(needle_idx.numel()), room_total, max(64, n_orig // 12))]
+                n_split += _split_explicit_along_major(
+                    field, opt, old_per_g, sp_idx, sc_cur, offset_frac=0.45, scale_mult=0.55, uniform_shrink=False, add_lists=add_lists
+                )
+                already_split[sp_idx] = True
+            rem_needles = needle_idx[n_split:]
+            if rem_needles.numel() > 0:
+                extreme = rem_needles[aspect_needle[rem_needles] > max(9.0, float(needle_split_ratio) * 1.05)]
+                if extreme.numel() > 0:
+                    ex_ax = sc_cur[extreme].argmax(dim=-1)
+                    field.log_scales.data[extreme, ex_ax] = (field.log_scales.data[extreme, ex_ax] + math.log(0.70)).clamp_min(-9.0)
+
+    # 2b. Large high-gradient blurry blob splitting (excluding appearance-only conflict splats)
+    room_blob = max(0, int(max_gaussians) - n_orig - n_split)
+    if room_blob // 2 > 0 and n_orig > 0:
+        blob_idx = (
+            (~already_split) & (~app_only) & (s_max_cur > 0.05 * float(ext)) & (avg_pos_abs > float(pos_grad_thresh)) & (op_work >= float(dead_opacity))
+        ).nonzero(as_tuple=False).squeeze(-1)
+        if blob_idx.numel() > 0:
+            if blob_idx.numel() > 1:
+                blob_idx = blob_idx[torch.argsort(geom_score[blob_idx] * s_max_cur[blob_idx], descending=True)]
+            bl_idx = blob_idx[: min(int(blob_idx.numel()), room_blob // 2, max(16, n_orig // 16))]
+            n_split += _split_explicit_along_major(
+                field, opt, old_per_g, bl_idx, sc_cur, offset_frac=0.40, scale_mult=0.625, uniform_shrink=True, add_lists=add_lists
+            )
+            already_split[bl_idx] = True
+
+    # 3. Schedule-aware JSTP-weighted quota growth toward max_gaussians
+    room_grow = max(0, int(max_gaussians) - n_orig - n_split)
+    n_grow = 0
+    if room_grow > 0 and n_orig > 0:
+        rem_events = max(1, (int(adc_until_step) - int(step)) // max(1, int(adc_interval)) + 1)
+        rem_eff = max(1, int(math.ceil(0.8 * float(rem_events))))
+        cur_total = max(1, n_orig + n_split)
+        r_needed = (float(max_gaussians) / float(cur_total)) ** (1.0 / float(rem_eff)) - 1.0
+        n_grow = min(room_grow, max(1, int(math.ceil(float(cur_total) * max(float(growth_ratio), r_needed)))))
+
+        g_mean = geom_score.mean().clamp_min(1e-6)
+        elig_idx = (op_work >= 0.35).nonzero(as_tuple=False).squeeze(-1)
+        if elig_idx.numel() < min(n_orig, max(64, n_grow)):
+            elig_idx = torch.arange(n_orig, device=dev, dtype=torch.long) if n_orig <= 64 else torch.topk(op_work, k=min(n_orig, max(64, n_grow * 2))).indices
+        w_elig = (0.35 * op_work[elig_idx].pow(2) + 0.65 * (geom_score[elig_idx] / g_mean).clamp(max=8.0)).clamp_min(1e-4)
+        if sp_w is not None:
+            w_elig = (w_elig * sp_w[elig_idx]).clamp_min(1e-6)
+        grow_idx = elig_idx[torch.multinomial(w_elig, n_grow, replacement=(n_grow > elig_idx.numel()))]
+        extra_g = torch.bincount(grow_idx, minlength=n_orig)
+        touched_g = (extra_g > 0).nonzero(as_tuple=False).squeeze(-1)
+        ratios_g = 1 + extra_g[touched_g]
+
+        o_old_g = op_work[touched_g]
+        s_old_g = torch.exp(field.log_scales.data[touched_g].clamp(-10.0, 4.5))
+        o_new_g, s_new_g = compute_binomial_relocation_state(o_old_g, s_old_g, ratios_g)
+        o_new_g = torch.maximum(o_new_g, torch.minimum(o_old_g, torch.full_like(o_old_g, 0.38)))
+        field.opacity_logits.data[touched_g] = torch.logit(o_new_g.clamp(0.004, 0.995)).unsqueeze(-1)
+        field.log_scales.data[touched_g] = torch.log(s_new_g.clamp_min(1e-7)).clamp(-10.0, 4.5)
+
+        sc_grow = torch.exp(field.log_scales.data[grow_idx].clamp(-10.0, 4.5))
+        jitter = _quat_rotate_vec(field.quats.data[grow_idx], 0.15 * sc_grow * torch.randn_like(sc_grow))
+        add_m.append(field.means.data[grow_idx] + jitter)
+        add_q.append(field.quats.data[grow_idx])
+        add_s.append(field.log_scales.data[grow_idx])
+        add_o.append(field.opacity_logits.data[grow_idx])
+        add_dc.append(field.sh_dc.data[grow_idx])
+        add_rest.append(field.sh_rest.data[grow_idx])
+
+    n_added = n_split + n_grow
+    if n_added > 0:
+        if hal_min is not None and hal_max is not None and add_m:
+            add_m = [torch.max(torch.min(m_new, hal_max), hal_min) for m_new in add_m]
+        field.replace_gaussian_tensors(
+            torch.cat((field.means.data, *add_m), dim=0),
+            torch.cat((field.quats.data, *add_q), dim=0),
+            torch.cat((field.log_scales.data, *add_s), dim=0),
+            torch.cat((field.opacity_logits.data, *add_o), dim=0),
+            torch.cat((field.sh_dc.data, *add_dc), dim=0),
+            torch.cat((field.sh_rest.data, *add_rest), dim=0),
+        )
+        preserve_adam_after_adc(
+            opt, old_per_g, field.per_gaussian_parameters(), torch.arange(n_orig, device=dev, dtype=torch.long), n_added, contiguous_prefix=True
+        )
+
+    return {
+        "relocated": n_reloc,
+        "split": n_split,
+        "cloned": n_grow,
+        "pruned": 0,
+        "app_conflict_boosts": app_boosts,
+        "total": field.num_gaussians,
+    }

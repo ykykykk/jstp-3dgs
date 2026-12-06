@@ -9,9 +9,9 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from ..geometry import RelativePoseBeam
-from ..renderer import C0
-from ..spatial import apply_sim3_to_points
+from ..core.geometry import RelativePoseBeam, apply_radial_distortion, apply_sim3_to_points, undistort_norm_points
+
+C0: float = 0.28209479177387814
 
 
 def _trim_linux_heap() -> None:
@@ -63,6 +63,14 @@ class TrackBank:
     def __len__(self) -> int:
         return self.active_count
 
+    def clear(self) -> None:
+        self.tracks.clear()
+        self.view_to_tracks.clear()
+        self.kp_to_track.clear()
+        self._view_obs_cache.clear()
+        self._all_active_cache = None
+        self.active_count = 0
+
     def add_track(self, tr: _Track) -> int:
         tid = len(self.tracks)
         self.tracks.append(tr)
@@ -113,10 +121,8 @@ class TrackBank:
         if tr is None:
             return
         kp = tr.obs_kp.pop(vid, None)
-        if kp is not None:
-            cur = self.kp_to_track.get((vid, kp))
-            if cur == tid:
-                self.kp_to_track.pop((vid, kp), None)
+        if kp is not None and self.kp_to_track.get((vid, kp)) == tid:
+            self.kp_to_track.pop((vid, kp), None)
         if vid in tr.obs:
             tr.obs.pop(vid, None)
             s = self.view_to_tracks.get(vid)
@@ -129,14 +135,12 @@ class TrackBank:
     def merge_tracks(self, tid_keep: int, tid_drop: int) -> int:
         if tid_keep == tid_drop:
             return tid_keep
-        tr_k = self.tracks[tid_keep]
-        tr_d = self.tracks[tid_drop]
+        tr_k, tr_d = self.tracks[tid_keep], self.tracks[tid_drop]
         if tr_k is None:
             return tid_drop
         if tr_d is None:
             return tid_keep
-        nk = max(1, len(tr_k.obs))
-        nd = max(1, len(tr_d.obs))
+        nk, nd = max(1, len(tr_k.obs)), max(1, len(tr_d.obs))
         tr_k.xyz = ((float(nk) * tr_k.xyz + float(nd) * tr_d.xyz.to(tr_k.xyz.device)) / float(nk + nd)).detach()
         tr_k.feat = (
             F.normalize(
@@ -160,8 +164,9 @@ class TrackBank:
             self._view_obs_cache.pop(vid, None)
         for vid, kp in tr_d.obs_kp.items():
             if self.kp_to_track.get((vid, kp)) == tid_drop:
-                self.kp_to_track[(vid, kp)] = tid_keep if tr_k.obs_kp.get(vid) == kp else -1
-                if self.kp_to_track.get((vid, kp)) == -1:
+                if tr_k.obs_kp.get(vid) == kp:
+                    self.kp_to_track[(vid, kp)] = tid_keep
+                else:
                     self.kp_to_track.pop((vid, kp), None)
         for vid in tr_k.obs:
             self._view_obs_cache.pop(vid, None)
@@ -218,8 +223,7 @@ class TrackBank:
         if cached is not None:
             valid_tids, px_t, xyz_t = cached
             if device is not None and (px_t.device != device or xyz_t.device != device):
-                px_d = px_t.to(device)
-                xyz_d = xyz_t.to(device)
+                px_d, xyz_d = px_t.to(device), xyz_t.to(device)
                 self._view_obs_cache[vid] = (valid_tids, px_d, xyz_d)
                 return valid_tids, px_d, xyz_d
             return valid_tids, px_t, xyz_t
@@ -227,9 +231,7 @@ class TrackBank:
         tids = sorted(self.view_to_tracks.get(vid, ()))
         if not tids:
             return [], None, None
-        pxs = []
-        xyzs = []
-        valid_tids = []
+        pxs, xyzs, valid_tids = [], [], []
         for tid in tids:
             tr = self.tracks[tid]
             if tr is None or vid not in tr.obs:
@@ -239,11 +241,9 @@ class TrackBank:
             xyzs.append(tr.xyz)
         if not valid_tids:
             return [], None, None
-        px_t = torch.stack(pxs, dim=0)
-        xyz_t = torch.stack(xyzs, dim=0)
+        px_t, xyz_t = torch.stack(pxs, dim=0), torch.stack(xyzs, dim=0)
         if device is not None:
-            px_t = px_t.to(device)
-            xyz_t = xyz_t.to(device)
+            px_t, xyz_t = px_t.to(device), xyz_t.to(device)
         self._view_obs_cache[vid] = (valid_tids, px_t, xyz_t)
         return valid_tids, px_t, xyz_t
 
@@ -289,10 +289,14 @@ class TrackBank:
 
         if len(obs_v_ids) < 8:
             return active_tids, pts_t, [], None, None, None
-        v_loc_t = torch.tensor(obs_v_locs, device=device, dtype=torch.long)
-        obs_pt_idx_t = torch.cat(obs_pt_idx_parts, dim=0)
-        obs_px_t = torch.cat(obs_px_parts, dim=0)
-        return active_tids, pts_t, obs_v_ids, v_loc_t, obs_pt_idx_t, obs_px_t
+        return (
+            active_tids,
+            pts_t,
+            obs_v_ids,
+            torch.tensor(obs_v_locs, device=device, dtype=torch.long),
+            torch.cat(obs_pt_idx_parts, dim=0),
+            torch.cat(obs_px_parts, dim=0),
+        )
 
     def active_tids_for_views(self, views: set[int], *, min_obs: int = 2) -> list[int]:
         cand_counts: dict[int, int] = {}
@@ -306,15 +310,12 @@ class TrackBank:
         if self._all_active_cache is not None:
             tids_c, xt_c, ft_c = self._all_active_cache
             if device is not None and (xt_c.device != device or ft_c.device != device):
-                xt_d = xt_c.to(device)
-                ft_d = ft_c.to(device)
+                xt_d, ft_d = xt_c.to(device), ft_c.to(device)
                 self._all_active_cache = (tids_c, xt_d, ft_d)
                 return tids_c, xt_d, ft_d
             return tids_c, xt_c, ft_c
 
-        tids: list[int] = []
-        xyzs: list[Tensor] = []
-        feats: list[Tensor] = []
+        tids, xyzs, feats = [], [], []
         for tid, tr in enumerate(self.tracks):
             if tr is not None:
                 tids.append(tid)
@@ -325,20 +326,13 @@ class TrackBank:
             return [], torch.zeros((0, 3), device=dev), torch.zeros((0, 1), device=dev)
         target_dim = max(int(f.numel()) for f in feats)
         if any(int(f.numel()) != target_dim for f in feats):
-            norm_feats: list[Tensor] = []
-            for f in feats:
-                if int(f.numel()) == target_dim:
-                    norm_feats.append(f)
-                elif int(f.numel()) > target_dim:
-                    norm_feats.append(f[:target_dim])
-                else:
-                    norm_feats.append(F.pad(f, (0, target_dim - int(f.numel()))))
-            feats = norm_feats
-        xt = torch.stack(xyzs, dim=0)
-        ft = torch.stack(feats, dim=0)
+            feats = [
+                f if int(f.numel()) == target_dim else (f[:target_dim] if int(f.numel()) > target_dim else F.pad(f, (0, target_dim - int(f.numel()))))
+                for f in feats
+            ]
+        xt, ft = torch.stack(xyzs, dim=0), torch.stack(feats, dim=0)
         if device is not None:
-            xt = xt.to(device)
-            ft = ft.to(device)
+            xt, ft = xt.to(device), ft.to(device)
         self._all_active_cache = (tids, xt, ft)
         return tids, xt, ft
 
@@ -351,7 +345,7 @@ class AlignmentReport:
     loop_closures: int
     num_tracks: int
     seed_pair: tuple[int, int]
-    sensory_stats: dict[str, float]
+    sensory_stats: dict[str, float] = field(default_factory=dict)
     per_view_status: list[dict] = field(default_factory=list)
     ba_median_reproj_norm: float = 0.0
     num_local_worlds: int = 1
@@ -360,6 +354,8 @@ class AlignmentReport:
     stage2_seconds: float = 0.0
     calibrated_focal_px: float = 0.0
     focal_sweep_px: float = 0.0
+    calibrated_k1: float = 0.0
+    calibrated_k2: float = 0.0
 
 
 def _rgb_to_sh_dc(rgb: Tensor) -> Tensor:
@@ -371,6 +367,36 @@ def _sample_rgb_at_px(img_hwc: Tensor, pts_px: Tensor) -> Tensor:
     xs = pts_px[:, 0].floor().long().clamp(0, w - 1)
     ys = pts_px[:, 1].floor().long().clamp(0, h - 1)
     return img_hwc[ys, xs]
+
+
+@torch.no_grad()
+def export_track_anchors(
+    track_bank: TrackBank,
+    admitted_views: list[int],
+    *,
+    max_per_view: int = 256,
+) -> dict[int, tuple[Tensor, Tensor]]:
+    """Export compact CPU float32 (pts3d [K, 3], obs_px [K, 2]) anchors per view for pose regularization."""
+    out: dict[int, tuple[Tensor, Tensor]] = {}
+    cap = max(8, int(max_per_view))
+    for vid in admitted_views:
+        tids = sorted(track_bank.view_to_tracks.get(vid, ()))
+        if not tids:
+            continue
+        # Prefer tracks with highest multi-view support
+        scored = [
+            (len(track_bank.tracks[t].obs), t)
+            for t in tids
+            if track_bank.tracks[t] is not None and vid in track_bank.tracks[t].obs
+        ]
+        if not scored:
+            continue
+        scored.sort(reverse=True)
+        picked = [t for _, t in scored[:cap]]
+        pts3d = torch.stack([track_bank.tracks[t].xyz.detach().cpu().float() for t in picked], dim=0)
+        obs_px = torch.stack([track_bank.tracks[t].obs[vid].detach().cpu().float() for t in picked], dim=0)
+        out[int(vid)] = (pts3d, obs_px)
+    return out
 
 
 def partition_view_graph_into_worlds(
@@ -449,8 +475,7 @@ def partition_view_graph_into_worlds(
                         bridge_scores[nbr] = bridge_scores.get(nbr, 0) + w
             k_bridge = min(max(ov_target, world_size - len(core)), len(bridge_scores))
             if k_bridge > 0:
-                sorted_b = sorted(bridge_scores, key=lambda x: bridge_scores[x], reverse=True)
-                bridge = sorted_b[:k_bridge]
+                bridge = sorted(bridge_scores, key=lambda x: bridge_scores[x], reverse=True)[:k_bridge]
 
         subset = sorted(set(core) | set(bridge))
         if len(subset) < min(world_size, num_views) and len(worlds) >= 1:
@@ -464,10 +489,9 @@ def partition_view_graph_into_worlds(
             need = max(0, target_sub - len(subset))
             picked_extra = sorted(cand_scores, key=lambda x: cand_scores[x], reverse=True)[:need]
             if not picked_extra and len(subset) < min(world_size, 4):
-                used = subset_set
                 need_min = min(world_size, 4) - len(subset)
                 for i in covered:
-                    if i not in used:
+                    if i not in subset_set:
                         picked_extra.append(i)
                         if len(picked_extra) >= need_min:
                             break
@@ -489,6 +513,8 @@ def retriangulate_tracks(
     max_rad: float = 15.0,
     device: torch.device | None = None,
     min_surviving_tracks: int = 6,
+    k1: float = 0.0,
+    k2: float = 0.0,
 ) -> int:
     """Vectorized float64 multi-view DLT retriangulation + observation/parallax pruning."""
     if len(track_bank) == 0:
@@ -501,129 +527,97 @@ def retriangulate_tracks(
     valid_vids = sorted(poses_w2c.keys())
     if len(valid_vids) < 2:
         return 0
-    vid_to_loc = {v: i for i, v in enumerate(valid_vids)}
     P_all = torch.stack([poses_w2c[v][:3, :4].to(dev, dtype=torch.float64) for v in valid_vids], dim=0)
-    C_all = -torch.bmm(P_all[:, :3, :3].transpose(1, 2), P_all[:, :3, 3:4]).squeeze(-1)  # [V, 3]
+    C_all = -torch.bmm(P_all[:, :3, :3].transpose(1, 2), P_all[:, :3, 3:4]).squeeze(-1)
     K_all = torch.stack([K_fn(v).to(dev, dtype=torch.float64) for v in valid_vids], dim=0)
-    fx_v = K_all[:, 0, 0]
-    fy_v = K_all[:, 1, 1]
-    cx_v = K_all[:, 0, 2]
-    cy_v = K_all[:, 1, 2]
+    fx_v, fy_v, cx_v, cy_v = K_all[:, 0, 0], K_all[:, 1, 1], K_all[:, 0, 2], K_all[:, 1, 2]
 
     cand_tids, _, obs_vids_flat, obs_v, obs_t, obs_px_f32 = track_bank.get_ba_tensors(set(valid_vids), dev)
     if not cand_tids or obs_v is None or obs_t is None or obs_px_f32 is None:
         return 0
     t_cnt = len(cand_tids)
-    obs_px = obs_px_f32.to(dev, dtype=torch.float64)  # [M, 2]
+    obs_px = obs_px_f32.to(dev, dtype=torch.float64)
     m_tot = int(obs_px.size(0))
     chunk_m = 262_144
+    has_dist = abs(k1) > 1e-12 or abs(k2) > 1e-12
 
     ATA = torch.zeros((t_cnt, 4, 4), device=dev, dtype=torch.float64)
     for m0 in range(0, m_tot, chunk_m):
         m1 = min(m_tot, m0 + chunk_m)
-        ov_c = obs_v[m0:m1]
-        ot_c = obs_t[m0:m1]
-        px_c = obs_px[m0:m1]
-        xn = (px_c[:, 0] - cx_v[ov_c]) / fx_v[ov_c]
-        yn = (px_c[:, 1] - cy_v[ov_c]) / fy_v[ov_c]
-        P_c = P_all[ov_c]  # [Mc, 3, 4]
+        ov_c, ot_c, px_c = obs_v[m0:m1], obs_t[m0:m1], obs_px[m0:m1]
+        xy_n = torch.stack(((px_c[:, 0] - cx_v[ov_c]) / fx_v[ov_c], (px_c[:, 1] - cy_v[ov_c]) / fy_v[ov_c]), dim=-1)
+        if has_dist:
+            xy_n = undistort_norm_points(xy_n, k1, k2)
+        xn, yn = xy_n[:, 0], xy_n[:, 1]
+        P_c = P_all[ov_c]
         r0 = xn.unsqueeze(-1) * P_c[:, 2, :] - P_c[:, 0, :]
         r1 = yn.unsqueeze(-1) * P_c[:, 2, :] - P_c[:, 1, :]
-        # Normalize rows for conditioning before squaring
         r0 = r0 / r0.norm(dim=-1, keepdim=True).clamp_min(1e-8)
         r1 = r1 / r1.norm(dim=-1, keepdim=True).clamp_min(1e-8)
-        M_c = torch.bmm(r0.unsqueeze(-1), r0.unsqueeze(1)) + torch.bmm(r1.unsqueeze(-1), r1.unsqueeze(1))
-        ATA.index_add_(0, ot_c, M_c)
-        del ov_c, ot_c, px_c, xn, yn, P_c, r0, r1, M_c
+        ATA.index_add_(0, ot_c, torch.bmm(r0.unsqueeze(-1), r0.unsqueeze(1)) + torch.bmm(r1.unsqueeze(-1), r1.unsqueeze(1)))
+        del ov_c, ot_c, px_c, xy_n, xn, yn, P_c, r0, r1
 
-    # Chunk CUDA batched eigh to prevent PyTorch/cuSOLVER syevjBatched ~550KB/matrix workspace OOM
     if dev.type == "cuda" and t_cnt > 2048:
-        xh_parts: list[Tensor] = []
-        for s0 in range(0, t_cnt, 2048):
-            _, ev_c = torch.linalg.eigh(ATA[s0 : s0 + 2048])
-            xh_parts.append(ev_c[:, :, 0])
-        Xh = torch.cat(xh_parts, dim=0)
+        Xh = torch.cat([torch.linalg.eigh(ATA[s0 : s0 + 2048])[1][:, :, 0] for s0 in range(0, t_cnt, 2048)], dim=0)
     else:
-        _, eigvecs = torch.linalg.eigh(ATA)
-        Xh = eigvecs[:, :, 0]  # [T, 4]
+        Xh = torch.linalg.eigh(ATA)[1][:, :, 0]
     del ATA
-    w_sign = torch.where(Xh[:, 3:4] < 0, -1.0, 1.0)
-    Xh = Xh * w_sign
-    w_safe = Xh[:, 3:4].clamp_min(1e-9)
-    X_new = Xh[:, :3] / w_safe  # [T, 3]
+    Xh = Xh * torch.where(Xh[:, 3:4] < 0, -1.0, 1.0)
+    X_new = Xh[:, :3] / Xh[:, 3:4].clamp_min(1e-9)
 
-    # Check reprojection + depth + parallax across all observations in bounded chunks
     obs_ok = torch.empty(m_tot, device=dev, dtype=torch.bool)
     sum_rays = torch.zeros((t_cnt, 3), device=dev, dtype=torch.float64)
     ok_cnt = torch.zeros(t_cnt, device=dev, dtype=torch.long)
     for m0 in range(0, m_tot, chunk_m):
         m1 = min(m_tot, m0 + chunk_m)
-        ov_c = obs_v[m0:m1]
-        ot_c = obs_t[m0:m1]
-        px_c = obs_px[m0:m1]
-        X_c = X_new[ot_c]
-        P_c = P_all[ov_c]
+        ov_c, ot_c, px_c = obs_v[m0:m1], obs_t[m0:m1], obs_px[m0:m1]
+        X_c, P_c = X_new[ot_c], P_all[ov_c]
         p_cam = torch.bmm(P_c[:, :3, :3], X_c.unsqueeze(-1)).squeeze(-1) + P_c[:, :3, 3]
         z_obs = p_cam[:, 2]
-        uv_px = torch.stack(
-            (
-                fx_v[ov_c] * (p_cam[:, 0] / z_obs.clamp_min(1e-6)) + cx_v[ov_c],
-                fy_v[ov_c] * (p_cam[:, 1] / z_obs.clamp_min(1e-6)) + cy_v[ov_c],
-            ),
-            dim=-1,
-        )
+        ab = p_cam[:, :2] / z_obs.clamp_min(1e-6).unsqueeze(-1)
+        if has_dist:
+            ab = apply_radial_distortion(ab, k1, k2)
+        uv_px = torch.stack((fx_v[ov_c] * ab[:, 0] + cx_v[ov_c], fy_v[ov_c] * ab[:, 1] + cy_v[ov_c]), dim=-1)
         reproj_err = (uv_px - px_c).norm(dim=-1)
-        obs_finite = torch.isfinite(p_cam).all(dim=-1)
-        obs_ok_c = obs_finite & (z_obs > 0.05) & (reproj_err <= max_reproj_px)
+        obs_ok_c = torch.isfinite(p_cam).all(dim=-1) & (z_obs > 0.05) & (reproj_err <= max_reproj_px)
         obs_ok[m0:m1] = obs_ok_c
 
         rays_c = F.normalize(X_c - C_all[ov_c], dim=-1)
-        rays_good = torch.where(obs_ok_c.unsqueeze(-1), rays_c, torch.zeros_like(rays_c))
-        sum_rays.index_add_(0, ot_c, rays_good)
+        sum_rays.index_add_(0, ot_c, torch.where(obs_ok_c.unsqueeze(-1), rays_c, torch.zeros_like(rays_c)))
         ok_cnt.index_add_(0, ot_c, obs_ok_c.long())
-        del ov_c, ot_c, px_c, X_c, P_c, p_cam, z_obs, uv_px, reproj_err, obs_finite, obs_ok_c, rays_c, rays_good
+        del ov_c, ot_c, px_c, X_c, P_c, p_cam, z_obs, ab, uv_px, reproj_err, obs_ok_c, rays_c
 
     mean_ray = F.normalize(sum_rays, dim=-1)
     min_cos = torch.ones(t_cnt, device=dev, dtype=torch.float64)
     for m0 in range(0, m_tot, chunk_m):
         m1 = min(m_tot, m0 + chunk_m)
-        ov_c = obs_v[m0:m1]
-        ot_c = obs_t[m0:m1]
+        ov_c, ot_c = obs_v[m0:m1], obs_t[m0:m1]
         rays_c = F.normalize(X_new[ot_c] - C_all[ov_c], dim=-1)
-        cos_to_mean = (rays_c * mean_ray[ot_c]).sum(dim=-1).clamp(-1.0, 1.0)
-        cos_to_mean_ok = torch.where(obs_ok[m0:m1], cos_to_mean, torch.ones_like(cos_to_mean))
+        cos_ok = torch.where(obs_ok[m0:m1], (rays_c * mean_ray[ot_c]).sum(dim=-1).clamp(-1.0, 1.0), torch.ones_like(ov_c, dtype=torch.float64))
         if hasattr(min_cos, "scatter_reduce_"):
-            min_cos.scatter_reduce_(0, ot_c, cos_to_mean_ok, reduce="amin", include_self=True)
+            min_cos.scatter_reduce_(0, ot_c, cos_ok, reduce="amin", include_self=True)
         else:
             for k_i in range(ot_c.numel()):
-                tl = int(ot_c[k_i].item())
-                cv = float(cos_to_mean_ok[k_i].item())
+                tl, cv = int(ot_c[k_i].item()), float(cos_ok[k_i].item())
                 if cv < float(min_cos[tl].item()):
                     min_cos[tl] = cv
-        del ov_c, ot_c, rays_c, cos_to_mean, cos_to_mean_ok
+        del ov_c, ot_c, rays_c, cos_ok
 
     cos_par_thresh = math.cos(math.radians(max(0.05, 0.5 * min_parallax_deg)))
     rad_ok = torch.isfinite(X_new).all(dim=-1) & (X_new.norm(dim=-1) <= max_rad) & (Xh[:, 3] > 1e-8)
-    track_keep = (ok_cnt >= 2) & rad_ok & (min_cos <= cos_par_thresh)
-
-    # Apply updates & removals (respecting safety floor)
-    keep_list = track_keep.cpu().tolist()
-    surviving_count = sum(1 for k in keep_list if k)
-    if surviving_count < min_surviving_tracks and len(track_bank) >= min_surviving_tracks:
+    keep_list = ((ok_cnt >= 2) & rad_ok & (min_cos <= cos_par_thresh)).cpu().tolist()
+    if sum(1 for k in keep_list if k) < min_surviving_tracks and len(track_bank) >= min_surviving_tracks:
         return 0
-
-    drop_tids: set[int] = set()
-    update_tids: list[int] = []
-    update_locs: list[int] = []
 
     bad_m_idx = (~obs_ok).nonzero(as_tuple=False).squeeze(-1)
     bad_obs_by_t: dict[int, list[int]] = {}
     if bad_m_idx.numel() > 0:
-        bad_m_list = bad_m_idx.cpu().tolist()
-        bad_t_list = obs_t[bad_m_idx].cpu().tolist()
-        for mi_b, t_loc_b in zip(bad_m_list, bad_t_list):
+        for mi_b, t_loc_b in zip(bad_m_idx.cpu().tolist(), obs_t[bad_m_idx].cpu().tolist()):
             bad_obs_by_t.setdefault(int(t_loc_b), []).append(obs_vids_flat[int(mi_b)])
 
+    drop_tids: set[int] = set()
+    update_tids: list[int] = []
+    update_locs: list[int] = []
     X_new_f32 = X_new.float().detach()
     for t_loc, tid in enumerate(cand_tids):
         if not keep_list[t_loc]:
@@ -636,9 +630,7 @@ def retriangulate_tracks(
             update_locs.append(t_loc)
 
     if update_tids:
-        track_bank.update_xyz_batch(
-            update_tids, X_new_f32[torch.tensor(update_locs, device=dev, dtype=torch.long)]
-        )
+        track_bank.update_xyz_batch(update_tids, X_new_f32[torch.tensor(update_locs, device=dev, dtype=torch.long)])
     if drop_tids and (len(track_bank) - len(drop_tids)) >= min_surviving_tracks:
         track_bank.remove_batch(drop_tids)
     return len(drop_tids)
@@ -666,9 +658,7 @@ def merge_cross_world_tracks(
     store_dev = track_storage_device or dev
     consume = bool(consume_inputs or (world_track_loader is not None))
     merged = TrackBank()
-    if not connected_worlds:
-        return merged
-    if world_track_loader is None and world_tracks_list is None:
+    if not connected_worlds or (world_track_loader is None and world_tracks_list is None):
         return merged
 
     admitted_set = set(global_poses.keys())
@@ -717,22 +707,11 @@ def merge_cross_world_tracks(
                     obs_filt = {v: px.to(store_dev).detach() for v, px in tr.obs.items() if v in admitted_set}
                     kp_filt = {v: kp for v, kp in tr.obs_kp.items() if v in obs_filt}
                     if len(obs_filt) >= 2:
-                        all_raw_tracks.append(
-                            _Track(
-                                xyz=xyz_g[idx_tr],
-                                feat=feat_i,
-                                obs=obs_filt,
-                                obs_kp=kp_filt,
-                            )
-                        )
+                        all_raw_tracks.append(_Track(xyz=xyz_g[idx_tr], feat=feat_i, obs=obs_filt, obs_kp=kp_filt))
                         track_world.append(wi)
             del xyz_g, feats_g
         if world_track_loader is not None:
-            tb_w.tracks.clear()
-            tb_w.view_to_tracks.clear()
-            tb_w.kp_to_track.clear()
-            tb_w._view_obs_cache.clear()
-            tb_w._all_active_cache = None
+            tb_w.clear()
             del tb_w, active_trs
             if (idx_w + 1) % 4 == 0:
                 gc.collect()
@@ -758,7 +737,6 @@ def merge_cross_world_tracks(
             else:
                 parent[ra] = rb
 
-    # 1. Exact keypoint-index match in shared views
     kp_owner: dict[tuple[int, int], int] = {}
     view_entries: dict[int, list[int]] = {}
     for tid_r, tr in enumerate(all_raw_tracks):
@@ -768,15 +746,12 @@ def merge_cross_world_tracks(
             view_entries.setdefault(vid, []).append(tid_r)
             kp = tr.obs_kp.get(vid, -1)
             if kp >= 0:
-                key = (vid, kp)
-                prev = kp_owner.get(key)
+                prev = kp_owner.get((vid, kp))
                 if prev is None:
-                    kp_owner[key] = tid_r
+                    kp_owner[(vid, kp)] = tid_r
                 else:
                     _union(prev, tid_r)
 
-    # 2. Sub-pixel + descriptor fallback ONLY across distinct worlds without exact kp_idx
-    # (never transitively collapse distinct same-world keypoints!)
     sub_px = min(1.5, float(px_thresh))
     for vid, t_list in view_entries.items():
         if len(t_list) < 2:
@@ -794,17 +769,16 @@ def merge_cross_world_tracks(
         pxs = torch.stack([all_raw_tracks[t].obs[vid] for t in t_list], dim=0).to(dev, dtype=torch.float32)
         xyzs = torch.stack([all_raw_tracks[t].xyz for t in t_list], dim=0).to(dev, dtype=torch.float32)
         feats = F.normalize(torch.stack([all_raw_tracks[t].feat for t in t_list], dim=0).to(dev, dtype=torch.float32), dim=-1)
-        scale_v = float((xyzs - xyzs.mean(dim=0)).norm(dim=-1).median().clamp_min(0.5).item())
-        xyz_thr = 0.5 * scale_v
-        chunk = 512
-        for c0 in range(0, len(t_list), chunk):
-            c1 = min(len(t_list), c0 + chunk)
-            d_px = torch.cdist(pxs[c0:c1], pxs)
-            d_3d = torch.cdist(xyzs[c0:c1], xyzs)
-            cos_f = feats[c0:c1] @ feats.t()
-            cross_w = w_ids[c0:c1, None] != w_ids[None, :]
-            kp_gap = (~has_kp[c0:c1, None]) | (~has_kp[None, :])
-            hits = cross_w & kp_gap & (d_px < sub_px) & (d_3d < xyz_thr) & (cos_f > 0.78)
+        xyz_thr = 0.5 * float((xyzs - xyzs.mean(dim=0)).norm(dim=-1).median().clamp_min(0.5).item())
+        for c0 in range(0, len(t_list), 512):
+            c1 = min(len(t_list), c0 + 512)
+            hits = (
+                (w_ids[c0:c1, None] != w_ids[None, :])
+                & ((~has_kp[c0:c1, None]) | (~has_kp[None, :]))
+                & (torch.cdist(pxs[c0:c1], pxs) < sub_px)
+                & (torch.cdist(xyzs[c0:c1], xyzs) < xyz_thr)
+                & ((feats[c0:c1] @ feats.t()) > 0.78)
+            )
             ri, ci = hits.nonzero(as_tuple=True)
             for li, lj in zip(ri.tolist(), ci.tolist()):
                 gi = c0 + li
@@ -829,14 +803,7 @@ def merge_cross_world_tracks(
                 all_raw_tracks[ti0] = None
                 merged.add_track(tr0)
             else:
-                merged.add_track(
-                    _Track(
-                        xyz=tr0.xyz.detach(),
-                        feat=tr0.feat.detach(),
-                        obs=dict(tr0.obs),
-                        obs_kp=dict(tr0.obs_kp),
-                    )
-                )
+                merged.add_track(_Track(xyz=tr0.xyz.detach(), feat=tr0.feat.detach(), obs=dict(tr0.obs), obs_kp=dict(tr0.obs_kp)))
         else:
             tr_first = all_raw_tracks[grp[0]]
             if tr_first is None:
@@ -923,20 +890,16 @@ def fuse_cross_world_edges(
     def _batch_reproj_ok(xyzs: list[Tensor], vid: int, pxs: Tensor) -> list[bool]:
         if not xyzs:
             return []
-        T = t_cache[vid]
-        K = _get_K(vid)
-        X = torch.stack(xyzs, dim=0).to(dev, dtype=torch.float32)  # [M, 3]
-        p_cam = X @ T[:3, :3].t() + T[:3, 3]
+        T, K = t_cache[vid], _get_K(vid)
+        p_cam = torch.stack(xyzs, dim=0).to(dev, dtype=torch.float32) @ T[:3, :3].t() + T[:3, 3]
         z = p_cam[:, 2]
         z_safe = torch.where(torch.isfinite(z) & (z > 0.05), z, torch.ones_like(z))
         uv = (p_cam[:, :2] / z_safe.unsqueeze(-1)) @ K[:2, :2].t() + K[:2, 2]
         err = (uv - pxs.to(dev, dtype=torch.float32)).norm(dim=-1)
-        ok = torch.isfinite(z) & (z > 0.05) & torch.isfinite(err) & (err <= max_px)
-        return ok.cpu().tolist()
+        return (torch.isfinite(z) & (z > 0.05) & torch.isfinite(err) & (err <= max_px)).cpu().tolist()
 
     def _reproj_ok_single(xyz: Tensor, vid: int, px: Tensor) -> bool:
-        T = t_cache[vid]
-        K = _get_K(vid)
+        T, K = t_cache[vid], _get_K(vid)
         p_cam = T[:3, :3] @ xyz.to(dev, dtype=torch.float32) + T[:3, 3]
         z = float(p_cam[2].item())
         if z <= 0.05 or not math.isfinite(z):
@@ -946,52 +909,38 @@ def fuse_cross_world_edges(
         return math.isfinite(err) and err <= max_px
 
     def _no_shared_view_conflict(tr_a: _Track, tr_b: _Track) -> bool:
-        shared_vs = set(tr_a.obs.keys()) & set(tr_b.obs.keys())
-        for sv in shared_vs:
+        for sv in set(tr_a.obs.keys()) & set(tr_b.obs.keys()):
             d_sv = float((tr_a.obs[sv].to(dev, dtype=torch.float32) - tr_b.obs[sv].to(dev, dtype=torch.float32)).norm().item())
-            kpa = tr_a.obs_kp.get(sv, -1)
-            kpb = tr_b.obs_kp.get(sv, -1)
-            if kpa >= 0 and kpb >= 0 and kpa != kpb and d_sv > 1.5:
-                return False
-            if d_sv > conflict_px:
+            kpa, kpb = tr_a.obs_kp.get(sv, -1), tr_b.obs_kp.get(sv, -1)
+            if (kpa >= 0 and kpb >= 0 and kpa != kpb and d_sv > 1.5) or d_sv > conflict_px:
                 return False
         return True
 
-    world_sets: dict[int, set[int]] = {vid: set(w_ids) for vid, w_ids in view_to_worlds.items()}
+    world_sets = {vid: set(w_ids) for vid, w_ids in view_to_worlds.items()}
     n_merged = 0
     n_obs_added = 0
 
     for (i, j) in sorted(edges):
         if i not in global_poses or j not in global_poses:
             continue
-        wi_set = world_sets.get(i)
-        wj_set = world_sets.get(j)
+        wi_set, wj_set = world_sets.get(i), world_sets.get(j)
         if wi_set is not None and wj_set is not None and wi_set == wj_set and len(wi_set) == 1:
             continue
         edge = edges[(i, j)]
         if edge.idx_i is None or edge.idx_j is None or edge.idx_i.numel() == 0:
             continue
 
-        ki_list = edge.idx_i.tolist()
-        kj_list = edge.idx_j.tolist()
-        px_i_all = edge.pts_i_px.to(dev, dtype=torch.float32)
-        px_j_all = edge.pts_j_px.to(dev, dtype=torch.float32)
+        ki_list, kj_list = edge.idx_i.tolist(), edge.idx_j.tolist()
+        px_i_all, px_j_all = edge.pts_i_px.to(dev, dtype=torch.float32), edge.pts_j_px.to(dev, dtype=torch.float32)
         n_m = min(len(ki_list), len(kj_list), int(px_i_all.size(0)), int(px_j_all.size(0)))
 
-        # Pre-filter candidates and batch-check projections in 2 vectorized ops per edge
-        cand_rows: list[tuple[int, int, int, int]] = []  # (m_idx, ki, kj, kind: 0=both, 1=add_j, 2=add_i)
-        xyz_need_j: list[Tensor] = []
-        m_need_j: list[int] = []
-        xyz_need_i: list[Tensor] = []
-        m_need_i: list[int] = []
-
+        cand_rows: list[tuple[int, int, int, int]] = []
+        xyz_need_j, m_need_j, xyz_need_i, m_need_i = [], [], [], []
         for m_idx in range(n_m):
-            ki = int(ki_list[m_idx])
-            kj = int(kj_list[m_idx])
+            ki, kj = int(ki_list[m_idx]), int(kj_list[m_idx])
             if ki < 0 or kj < 0:
                 continue
-            tid_i = track_bank.kp_to_track.get((i, ki))
-            tid_j = track_bank.kp_to_track.get((j, kj))
+            tid_i, tid_j = track_bank.kp_to_track.get((i, ki)), track_bank.kp_to_track.get((j, kj))
             tr_i = track_bank.tracks[tid_i] if (tid_i is not None and 0 <= tid_i < len(track_bank.tracks)) else None
             tr_j = track_bank.tracks[tid_j] if (tid_j is not None and 0 <= tid_j < len(track_bank.tracks)) else None
             if tr_i is None:
@@ -1005,54 +954,42 @@ def fuse_cross_world_edges(
                     m_need_j.append(m_idx)
                     xyz_need_i.append(tr_j.xyz)
                     m_need_i.append(m_idx)
-            elif tid_i is not None and tr_i is not None:
-                if j not in tr_i.obs:
-                    cand_rows.append((m_idx, ki, kj, 1))
-                    xyz_need_j.append(tr_i.xyz)
-                    m_need_j.append(m_idx)
-            elif tid_j is not None and tr_j is not None:
-                if i not in tr_j.obs:
-                    cand_rows.append((m_idx, ki, kj, 2))
-                    xyz_need_i.append(tr_j.xyz)
-                    m_need_i.append(m_idx)
+            elif tid_i is not None and tr_i is not None and j not in tr_i.obs:
+                cand_rows.append((m_idx, ki, kj, 1))
+                xyz_need_j.append(tr_i.xyz)
+                m_need_j.append(m_idx)
+            elif tid_j is not None and tr_j is not None and i not in tr_j.obs:
+                cand_rows.append((m_idx, ki, kj, 2))
+                xyz_need_i.append(tr_j.xyz)
+                m_need_i.append(m_idx)
 
         if not cand_rows:
             continue
 
-        ok_j_map: dict[int, bool] = {}
-        if xyz_need_j:
-            m_j_t = torch.tensor(m_need_j, device=dev, dtype=torch.long)
-            ok_j_list = _batch_reproj_ok(xyz_need_j, j, px_j_all[m_j_t])
-            ok_j_map = dict(zip(m_need_j, ok_j_list))
-        ok_i_map: dict[int, bool] = {}
-        if xyz_need_i:
-            m_i_t = torch.tensor(m_need_i, device=dev, dtype=torch.long)
-            ok_i_list = _batch_reproj_ok(xyz_need_i, i, px_i_all[m_i_t])
-            ok_i_map = dict(zip(m_need_i, ok_i_list))
+        ok_j_map = (
+            dict(zip(m_need_j, _batch_reproj_ok(xyz_need_j, j, px_j_all[torch.tensor(m_need_j, device=dev, dtype=torch.long)])))
+            if xyz_need_j
+            else {}
+        )
+        ok_i_map = (
+            dict(zip(m_need_i, _batch_reproj_ok(xyz_need_i, i, px_i_all[torch.tensor(m_need_i, device=dev, dtype=torch.long)])))
+            if xyz_need_i
+            else {}
+        )
 
         for m_idx, ki, kj, kind in cand_rows:
-            if kind == 0:
-                if not (ok_j_map.get(m_idx, False) and ok_i_map.get(m_idx, False)):
-                    continue
-            elif kind == 1:
-                if not ok_j_map.get(m_idx, False):
-                    continue
-            else:
-                if not ok_i_map.get(m_idx, False):
-                    continue
-
-            # Re-resolve live track IDs since earlier candidates in the same edge may mutate TrackBank
-            tid_i = track_bank.kp_to_track.get((i, ki))
-            tid_j = track_bank.kp_to_track.get((j, kj))
+            if (kind == 0 and not (ok_j_map.get(m_idx, False) and ok_i_map.get(m_idx, False))) or (
+                kind == 1 and not ok_j_map.get(m_idx, False)
+            ) or (kind == 2 and not ok_i_map.get(m_idx, False)):
+                continue
+            tid_i, tid_j = track_bank.kp_to_track.get((i, ki)), track_bank.kp_to_track.get((j, kj))
             tr_i = track_bank.tracks[tid_i] if (tid_i is not None and 0 <= tid_i < len(track_bank.tracks)) else None
             tr_j = track_bank.tracks[tid_j] if (tid_j is not None and 0 <= tid_j < len(track_bank.tracks)) else None
             if tr_i is None:
                 tid_i = None
             if tr_j is None:
                 tid_j = None
-
-            px_i = px_i_all[m_idx]
-            px_j = px_j_all[m_idx]
+            px_i, px_j = px_i_all[m_idx], px_j_all[m_idx]
             if tid_i is not None and tid_j is not None:
                 if tid_i != tid_j and _no_shared_view_conflict(tr_i, tr_j):
                     if _reproj_ok_single(tr_i.xyz, j, px_j) and _reproj_ok_single(tr_j.xyz, i, px_i):
