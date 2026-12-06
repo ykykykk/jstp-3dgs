@@ -668,8 +668,8 @@ def cmd_extract_mesh(args: argparse.Namespace) -> None:
         max_views=int(getattr(args, "max_views", 200)),
         render_max_edge=int(getattr(args, "render_max_edge", 800)),
         alpha_thresh=float(getattr(args, "alpha_thresh", 0.70)),
-        depth_consistency_neighbors=int(getattr(args, "consistency_neighbors", 2)),
-        depth_consistency_rel_tol=float(getattr(args, "consistency_tol", 0.035)),
+        depth_consistency_neighbors=int(getattr(args, "consistency_neighbors", 6)),
+        depth_consistency_rel_tol=float(getattr(args, "consistency_tol", 0.045)),
         voxel_size=float(getattr(args, "voxel_size", 0.0)),
         sdf_trunc=float(getattr(args, "sdf_trunc", 0.0)),
         depth_trunc=float(getattr(args, "depth_trunc", 0.0)),
@@ -804,8 +804,8 @@ def main(argv=None) -> None:
     pmesh.add_argument("--max-views", type=int, default=200)
     pmesh.add_argument("--render-max-edge", type=int, default=800)
     pmesh.add_argument("--alpha-thresh", type=float, default=0.70)
-    pmesh.add_argument("--consistency-neighbors", type=int, default=2)
-    pmesh.add_argument("--consistency-tol", type=float, default=0.035)
+    pmesh.add_argument("--consistency-neighbors", type=int, default=6)
+    pmesh.add_argument("--consistency-tol", type=float, default=0.045)
     pmesh.add_argument("--voxel-size", type=float, default=0.0, help="TSDF voxel length (0 = auto-calibrated)")
     pmesh.add_argument("--sdf-trunc", type=float, default=0.0, help="TSDF truncation band (0 = 4*voxel_size)")
     pmesh.add_argument("--depth-trunc", type=float, default=0.0, help="Max depth to fuse (0 = auto-calibrated)")

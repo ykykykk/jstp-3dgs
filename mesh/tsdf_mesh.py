@@ -115,13 +115,16 @@ def filter_depth_multiview_consistency(
         pn = pts_w @ w2c_n[:3, :3].T + w2c_n[:3, 3][None, :]
         zn = pn[:, 2]
         in_front = zn > 0.05
-        un = np.rint(fx * (pn[:, 0] / np.maximum(zn, 1e-6)) + cx).astype(np.int32)
-        vn = np.rint(fy * (pn[:, 1] / np.maximum(zn, 1e-6)) + cy).astype(np.int32)
-        in_img = in_front & (un >= 0) & (un < w) & (vn >= 0) & (vn < h)
+        zn_s = np.where(in_front, zn, 1.0)
+        un_f = np.rint(fx * (pn[:, 0] / zn_s) + cx)
+        vn_f = np.rint(fy * (pn[:, 1] / zn_s) + cy)
+        in_img = in_front & np.isfinite(un_f) & np.isfinite(vn_f) & (un_f >= 0) & (un_f < w) & (vn_f >= 0) & (vn_f < h)
         if not np.any(in_img):
             continue
         idx_v = np.nonzero(in_img)[0]
-        dn_sample = d_n[vn[idx_v], un[idx_v]].astype(np.float64)
+        un = un_f[idx_v].astype(np.int32)
+        vn = vn_f[idx_v].astype(np.int32)
+        dn_sample = d_n[vn, un].astype(np.float64)
         ok_n = (dn_sample > 0.05) & (np.abs(dn_sample - zn[idx_v]) <= float(rel_tol) * np.maximum(zn[idx_v], 0.1))
         agree_cnt[idx_v[ok_n]] += 1
 
@@ -357,8 +360,8 @@ def extract_isaac_meshes(
     max_views: int = 200,
     render_max_edge: int = 800,
     alpha_thresh: float = 0.70,
-    depth_consistency_neighbors: int = 2,
-    depth_consistency_rel_tol: float = 0.035,
+    depth_consistency_neighbors: int = 6,
+    depth_consistency_rel_tol: float = 0.045,
     voxel_size: float = 0.0,
     sdf_trunc: float = 0.0,
     depth_trunc: float = 0.0,
@@ -507,9 +510,15 @@ def extract_isaac_meshes(
     )
     K_o3d = o3d.core.Tensor(K_np.astype(np.float64))
 
-    # Pairwise camera distances for nearest-neighbor multi-view depth check
+    # Pairwise camera proximity + viewing-direction alignment (critical for back-and-forth aerial drone surveys!)
     cam_d2 = np.sum((cam_pos[:, None, :] - cam_pos[None, :, :]) ** 2, axis=-1)
-    np.fill_diagonal(cam_d2, np.inf)
+    cam_fwd = np.stack([m[:3, 2] for m in c2w_list], axis=0)
+    cam_fwd = cam_fwd / np.maximum(1e-8, np.linalg.norm(cam_fwd, axis=1, keepdims=True))
+    cos_sim = np.clip(cam_fwd @ cam_fwd.T, -1.0, 1.0)
+    # Penalize opposing-direction cameras so neighbors share overlapping ground footprint
+    dir_score = np.where(cos_sim > 0.35, cos_sim * cos_sim, 1e-4)
+    cam_cost = cam_d2 / dir_score
+    np.fill_diagonal(cam_cost, np.inf)
     k_nbr = min(max(0, int(depth_consistency_neighbors)), max(0, len(frames) - 1))
 
     fused_depths: list[np.ndarray] = []
@@ -519,7 +528,7 @@ def extract_isaac_meshes(
         d_cur = np.where((d_cur > 0.05) & (d_cur <= eff_depth_trunc), d_cur, 0.0).astype(np.float32)
         n_before = int(np.count_nonzero(d_cur > 0.05))
         if k_nbr > 0 and n_before > 0:
-            nbr_ids = np.argsort(cam_d2[vi])[:k_nbr].tolist()
+            nbr_ids = np.argsort(cam_cost[vi])[:k_nbr].tolist()
             d_filt = filter_depth_multiview_consistency(
                 d_cur, c2w_list[vi], K_np,
                 [depths_raw[ni] for ni in nbr_ids],

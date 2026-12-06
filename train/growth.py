@@ -418,7 +418,7 @@ def apply_unified_growth_step(
         if adaptive_growth:
             hi_grad_mask = (~already_split) & vis_ok & (op_work >= float(dead_opacity)) & (avg_pos_abs >= float(pos_grad_thresh))
             elig_idx = hi_grad_mask.nonzero(as_tuple=False).squeeze(-1)
-            step_cap = max(64, int(math.ceil(float(n_orig) * max(0.15, float(growth_ratio)))))
+            step_cap = max(64, int(math.ceil(float(n_orig) * max(0.30, float(growth_ratio)))))
             if elig_idx.numel() == 0 and n_orig < int(0.25 * float(max_gaussians)):
                 vis_live_g = ((~already_split) & vis_ok & (op_work >= float(dead_opacity))).nonzero(as_tuple=False).squeeze(-1)
                 if vis_live_g.numel() > 0:
