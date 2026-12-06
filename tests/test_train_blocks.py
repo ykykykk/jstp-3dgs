@@ -147,7 +147,7 @@ def test_unified_growth_binomial_surfel_safe_and_adam(dev: torch.device) -> None
         adc_interval=10,
         adc_until_step=30,
     )
-    assert res_g["cloned"] > 0 and res_g["relocated"] == 1
+    assert (res_g["cloned"] + res_g["split"]) > 0 and res_g["relocated"] == 1
     # All newly added Gaussians & relocated dead splat must lie strictly in the visible x~0 cluster, ZERO in x=50 ghosts!
     assert int((ef_g.means.data[n2:, 0] > 25.0).sum().item()) == 0, "Invisible ghosts were cloned!"
     assert float(ef_g.means.data[0, 0].item()) < 25.0, "Dead splat was relocated onto invisible ghost!"
@@ -289,10 +289,106 @@ def test_spatial_block_engine_halo_sync(dev: torch.device) -> None:
             assert separated, f"Block interiors overlap along all axes! b0=[{min0},{max0}] b1=[{min1},{max1}]"
 
 
+def test_v2_2dgs_packed_surfel_losses_and_halo_hygiene(dev: torch.device) -> None:
+    from ..core.geometry import SpatialBlock
+    from ..train.block_engine import _extract_boundary_halo_cpu
+    from ..train.losses import _regularization_terms
+
+    # 1. Regression guard for losses.py:152 — flat 16:16:1 surfels MUST get ZERO needle penalty in both 2DGS and 3DGS!
+    ls_test = torch.log(
+        torch.tensor(
+            [
+                [0.08, 0.08, 0.005],  # flat 16:16:1 surfel -> 0 penalty
+                [0.10, 0.004, 0.002], # 1D needle (25:1 tangent aspect) -> strictly positive penalty
+            ],
+            device=dev,
+            dtype=torch.float32,
+        )
+    )
+    ef_dummy = ExplicitGaussianField(
+        torch.zeros((2, 3), device=dev),
+        torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=dev).expand(2, 4).clone(),
+        ls_test.clone(),
+        torch.ones((2, 1), device=dev),
+        torch.zeros((2, 1, 3), device=dev),
+        num_views=2,
+        init_focal=64.0,
+        sh_degree=0,
+    ).to(dev)
+    for smode in ("2dgs", "3dgs"):
+        cfg_n = get_preset_config("smoke").with_overrides(
+            surface_mode=smode, needle_reg_weight=0.10, needle_aspect_thresh=6.0, opacity_reg_weight=0.0, scale_reg_weight=0.0
+        )
+        # Only surfel visible -> penalty must be exact 0.0
+        l_surf = _regularization_terms(
+            cfg_n, ef_dummy, ls_test, ef_dummy.opacity_logits, torch.zeros((), device=dev), 1.0,
+            exp_reg=torch.zeros((), device=dev), vis_mask=torch.tensor([True, False], device=dev),
+        )
+        assert float(l_surf.item()) == 0.0, f"{smode} penalized flat 16:16:1 surfel: {l_surf.item()}"
+        # Only needle visible -> penalty must be strictly positive
+        l_ndl = _regularization_terms(
+            cfg_n, ef_dummy, ls_test, ef_dummy.opacity_logits, torch.zeros((), device=dev), 1.0,
+            exp_reg=torch.zeros((), device=dev), vis_mask=torch.tensor([False, True], device=dev),
+        )
+        assert float(l_ndl.item()) > 0.05, f"{smode} failed to penalize 1D needle: {l_ndl.item()}"
+
+    # 2. Regression guard for Halo giant-splat pollution — giant s=10.0 sky blobs must NEVER leak into boundary halo!
+    n_ok, n_giant = 100, 10
+    m_h = torch.zeros((n_ok + n_giant, 3), dtype=torch.float32)
+    m_h[:, 0] = 0.95  # right next to block interior_max x=1.0
+    ls_h = torch.full((n_ok + n_giant, 3), float(torch.log(torch.tensor(0.01)).item()), dtype=torch.float32)
+    ls_h[n_ok:, :] = float(torch.log(torch.tensor(10.0)).item())  # 1000x giant sky monsters!
+    op_h = torch.full((n_ok + n_giant, 1), 2.5, dtype=torch.float32)
+    baked_h = {
+        "means": m_h,
+        "quats": torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(n_ok + n_giant, 4).clone(),
+        "log_scales": ls_h,
+        "opacity_logits": op_h,
+        "sh_dc": torch.zeros((n_ok + n_giant, 1, 3)),
+        "sh_rest": torch.zeros((n_ok + n_giant, 0, 3)),
+    }
+    blk_h = SpatialBlock(
+        block_id=0,
+        interior_min=torch.tensor([0.0, -1.0, -1.0]),
+        interior_max=torch.tensor([1.0, 1.0, 1.0]),
+        halo_min=torch.tensor([-0.2, -1.2, -1.2]),
+        halo_max=torch.tensor([1.2, 1.2, 1.2]),
+        view_ids=[0],
+    )
+    hc = _extract_boundary_halo_cpu(baked_h, blk_h, torch.tensor([0.0, -1.0, -1.0]), torch.tensor([2.0, 1.0, 1.0]), halo_ratio=0.15, is_2dgs=True)
+    assert hc["means"].size(0) == n_ok, f"Expected {n_ok} clean halo splats, got {hc['means'].size(0)}"
+    assert float(torch.exp(hc["log_scales"]).max().item()) < 0.05, "Giant overdraw splat leaked into boundary halo!"
+
+    # 3. End-to-end 2DGS (depth distortion + normal consistency + thin surfel clamp) AND packed 3DGS training check
+    imgs, m_gt, q_gt, ls_gt, op_gt, sh_gt, poses, _ = _make_render_scene(dev, n_views=6)
+    cal = SceneScaleCalibration().to(dev)
+    cal.fit_from_seed(torch.zeros((2, 3), device=dev), m_gt)
+    for smode in ("2dgs", "3dgs"):
+        ef2 = ExplicitGaussianField(
+            m_gt + 0.03 * torch.randn_like(m_gt), q_gt.clone(), ls_gt.clone(), torch.zeros_like(op_gt), sh_gt * 0.5,
+            num_views=6, init_focal=64.0, sh_degree=1,
+        ).to(dev)
+        for i, T in enumerate(poses):
+            ef2.set_view_pose_w2c(i, T)
+        cfg_m = get_preset_config("smoke").with_overrides(
+            surface_mode=smode, packed_gsplat=True, adaptive_growth=True,
+            consolidation_steps=16, adc_interval=8, adc_until_step=12, max_gaussians=120, sh_degree=1, holdout_every=0,
+            dist_loss_weight=0.01, normal_loss_weight=0.05, dist_start_frac=0.2, normal_start_frac=0.25,
+        )
+        rep_m = SceneTrainer(cfg_m).consolidate(ef2, imgs, cal, admitted_views=list(range(6)), stage2_reproj_px=0.35)
+        assert rep_m.train_psnr > 15.0 and ef2.num_gaussians >= 48
+        if dev.type == "cuda" and _gsplat_available(dev) and smode == "2dgs":
+            assert rep_m.backend_used == "gsplat_2dgs"
+            sc2 = torch.exp(ef2.log_scales.data)
+            # 2DGS surfels must have razor-thin normal axis s_z <= 0.05 * min(s_x, s_y)
+            assert float((sc2[:, 2] / torch.minimum(sc2[:, 0], sc2[:, 1]).clamp_min(1e-8)).max().item()) < 0.05
+
+
 TESTS: list[tuple[str, object, bool]] = [
     ("train_renderer_autograd_chunk_parity", test_renderer_autograd_chunk_and_gsplat_parity, True),
     ("train_unified_growth_surfel_safe_adam", test_unified_growth_binomial_surfel_safe_and_adam, True),
     ("train_geometry_lock_track_anchor_resume", test_trainer_geometry_lock_track_anchor_and_resume, True),
     ("train_refine_poses_and_anchor_latent", test_refine_poses_and_anchor_latent_training, True),
     ("train_block_engine_halo_sync", test_spatial_block_engine_halo_sync, True),
+    ("train_v2_2dgs_packed_losses_halo_hygiene", test_v2_2dgs_packed_surfel_losses_and_halo_hygiene, True),
 ]

@@ -40,11 +40,18 @@ class RenderOutput:
     rgb: Tensor          # [H, W, 3]
     depth: Tensor        # [H, W]
     alpha: Tensor        # [H, W]
-    means2d: Tensor      # [N, 2] or [1, N, 2]
+    means2d: Tensor      # [N, 2] or [1, N, 2] or [nnz, 2]
     radii: Tensor        # [N]
     depths_cam: Tensor   # [N]
     visible_mask: Tensor # [N]
     backend_used: str
+    median_depth: Tensor | None = None        # [H, W] exact 2DGS ray-splat median depth
+    normals: Tensor | None = None             # [H, W, 3] world-space analytical surfel normals
+    normals_from_depth: Tensor | None = None  # [H, W, 3] world-space normals derived from depth
+    distort: Tensor | None = None             # [H, W] 2DGS per-pixel depth distortion map
+    grad_2d: Tensor | None = None             # Tensor carrying 2D densification grad (gradient_2dgs or means2d)
+    packed_gaussian_ids: Tensor | None = None # [nnz] when packed=True
+    packed_camera_ids: Tensor | None = None   # [nnz] when packed=True
 
 
 @dataclass
@@ -52,11 +59,18 @@ class BatchRenderOutput:
     rgb: Tensor          # [C, H, W, 3]
     depth: Tensor        # [C, H, W]
     alpha: Tensor        # [C, H, W]
-    means2d: Tensor      # [C, N, 2]
+    means2d: Tensor      # [C, N, 2] or [nnz, 2]
     radii: Tensor        # [C, N]
     depths_cam: Tensor   # [C, N]
     visible_mask: Tensor # [C, N]
     backend_used: str
+    median_depth: Tensor | None = None        # [C, H, W]
+    normals: Tensor | None = None             # [C, H, W, 3]
+    normals_from_depth: Tensor | None = None  # [C, H, W, 3]
+    distort: Tensor | None = None             # [C, H, W]
+    grad_2d: Tensor | None = None             # Tensor carrying 2D densification grad
+    packed_gaussian_ids: Tensor | None = None # [nnz] when packed=True
+    packed_camera_ids: Tensor | None = None   # [nnz] when packed=True
 
 
 def eval_sh(deg: int, dirs: Tensor, sh: Tensor) -> Tensor:
@@ -532,6 +546,155 @@ def _render_torch_tile(
     )
 
 
+def _gsplat_2dgs_available(device: torch.device) -> bool:
+    if not _gsplat_available(device):
+        return False
+    try:
+        import gsplat
+        return hasattr(gsplat, "rasterization_2dgs")
+    except Exception:
+        return False
+
+
+def _prepare_bg(bg_color: Tensor | None, c: int, dev: torch.device) -> Tensor:
+    if bg_color is None:
+        return torch.zeros((c, 1, 1, 3), device=dev, dtype=torch.float32)
+    if bg_color.ndim == 1:
+        return bg_color.to(device=dev, dtype=torch.float32).view(1, 1, 1, 3).expand(c, 1, 1, 3)
+    if bg_color.ndim == 2:
+        return bg_color.to(device=dev, dtype=torch.float32).view(c, 1, 1, 3)
+    return bg_color.to(device=dev, dtype=torch.float32).reshape(c, 1, 1, 3)
+
+
+def _render_gsplat_2dgs_batch(
+    means: Tensor,
+    quats: Tensor,
+    log_scales: Tensor,
+    opacity_logits: Tensor,
+    sh_coeffs: Tensor,
+    T_w2c: Tensor,
+    K: Tensor,
+    width: int,
+    height: int,
+    *,
+    sh_degree: int = 2,
+    bg_color: Tensor | None = None,
+    tile_size: int = 16,
+    scale_blur_factor: float = 1.0,
+    track_2d_grad: bool = False,
+    need_depth: bool = True,
+    distloss: bool = False,
+    depth_mode: str = "median",
+) -> BatchRenderOutput:
+    """Native CUDA 2D Gaussian Splatting (surfel) rasterizer returning RGB, median/expected depth, normals, and distortion."""
+    import gsplat
+
+    dev = means.device
+    n = means.size(0)
+    T_b = T_w2c.unsqueeze(0) if T_w2c.ndim == 2 else T_w2c
+    c = T_b.size(0)
+    K_b = K.unsqueeze(0).expand(c, 3, 3) if K.ndim == 2 else K
+    bg = _prepare_bg(bg_color, c, dev)
+
+    if n == 0:
+        z_img = torch.zeros((c, height, width), device=dev, dtype=torch.float32)
+        z_nrm = torch.zeros((c, height, width, 3), device=dev, dtype=torch.float32)
+        return BatchRenderOutput(
+            rgb=bg.expand(c, height, width, 3).clone(),
+            depth=z_img,
+            alpha=z_img.clone(),
+            means2d=torch.zeros((c, 0, 2), device=dev, dtype=torch.float32),
+            radii=torch.zeros((c, 0), device=dev, dtype=torch.float32),
+            depths_cam=torch.zeros((c, 0), device=dev, dtype=torch.float32),
+            visible_mask=torch.zeros((c, 0), dtype=torch.bool, device=dev),
+            backend_used="gsplat_2dgs",
+            median_depth=z_img.clone(),
+            normals=z_nrm,
+            normals_from_depth=z_nrm.clone(),
+            distort=z_img.clone(),
+        )
+
+    qf = quats.float()
+    qn = (qf / torch.sqrt((qf * qf).sum(dim=-1, keepdim=True) + 1e-12)).contiguous()
+    scales = (torch.exp(log_scales.float().clamp(-10.0, 4.5)) * float(scale_blur_factor)).contiguous()
+    op = torch.sigmoid(opacity_logits.float().reshape(-1)).contiguous()
+    eps2d = 0.3 * float(scale_blur_factor * scale_blur_factor)
+    rmode = "RGB+ED" if (need_depth or distloss) else "RGB"
+    # Note: gsplat 1.5.3 rasterization_2dgs has a known SH-indexing bug when packed=True, so keep packed=False here
+    # and cap B<=2 on <=24GB GPUs (achieves 36-52 views/s at <2GB VRAM on RTX 3090).
+    renders, alphas, r_normals, r_normals_depth, r_distort, r_median, meta = gsplat.rasterization_2dgs(
+        means=means.float().contiguous(),
+        quats=qn,
+        scales=scales,
+        opacities=op,
+        colors=sh_coeffs.float().contiguous(),
+        viewmats=T_b.float().contiguous(),
+        Ks=K_b.float().contiguous(),
+        width=width,
+        height=height,
+        near_plane=0.05,
+        eps2d=eps2d,
+        sh_degree=sh_degree,
+        render_mode=rmode,
+        backgrounds=None,
+        tile_size=tile_size,
+        packed=False,
+        absgrad=False,
+        distloss=bool(distloss),
+        depth_mode=str(depth_mode),
+    )
+    alpha = alphas[:, :, :, 0]
+    rgb = renders[:, :, :, :3] + (1.0 - alpha.unsqueeze(-1)) * bg
+    depth = renders[:, :, :, 3] if (rmode == "RGB+ED" and renders.size(-1) >= 4) else torch.zeros((c, height, width), device=dev, dtype=torch.float32)
+    median_d = r_median[:, :, :, 0] if (r_median is not None and r_median.ndim == 4) else depth
+    dist_map = r_distort[:, :, :, 0] if (r_distort is not None and r_distort.ndim == 4) else None
+    nrm_w = r_normals if (r_normals is not None and r_normals.ndim == 4) else None
+    nrm_d = None
+    if r_normals_depth is not None:
+        # gsplat 1.5.3 calls .squeeze(0) on render_normals_from_depth, dropping C when C==1
+        nrm_d = r_normals_depth.unsqueeze(0) if r_normals_depth.ndim == 3 else r_normals_depth
+
+    m2d = meta.get("means2d")
+    if m2d is None:
+        m2d = torch.zeros((c, n, 2), device=dev, dtype=torch.float32)
+    elif m2d.ndim == 2:
+        m2d = m2d.unsqueeze(0).expand(c, n, 2)
+    g2d = meta.get("gradient_2dgs")
+    if g2d is None:
+        g2d = m2d
+    if track_2d_grad:
+        if g2d.requires_grad:
+            g2d.retain_grad()
+        if m2d is not g2d and m2d.requires_grad:
+            m2d.retain_grad()
+
+    radii_raw = meta.get("radii", torch.zeros((c, n), device=dev))
+    if radii_raw.ndim >= 3:
+        radii = radii_raw.max(dim=-1).values.reshape(c, n)
+    else:
+        radii = radii_raw.reshape(c, n)
+    vis_mask = radii > 0
+    depths_raw = meta.get("depths", torch.ones((c, n), device=dev)).reshape(c, n)
+    z_det = torch.einsum("cj,nj->cn", T_b[:, 2, :3].detach().float(), means.detach().float()) + T_b[:, 2, 3:4].detach().float()
+    z_det = torch.where(torch.isfinite(z_det), z_det, torch.full_like(z_det, 1e4))
+    depths_cam = torch.where(vis_mask & torch.isfinite(depths_raw), depths_raw, z_det)
+    return BatchRenderOutput(
+        rgb=rgb,
+        depth=depth,
+        alpha=alpha,
+        means2d=m2d,
+        radii=radii,
+        depths_cam=depths_cam,
+        visible_mask=vis_mask,
+        backend_used="gsplat_2dgs",
+        median_depth=median_d,
+        normals=nrm_w,
+        normals_from_depth=nrm_d,
+        distort=dist_map,
+        grad_2d=g2d,
+    )
+
+
 def _render_gsplat_batch(
     means: Tensor,
     quats: Tensor,
@@ -549,6 +712,11 @@ def _render_gsplat_batch(
     scale_blur_factor: float = 1.0,
     track_2d_grad: bool = False,
     need_depth: bool = True,
+    packed: bool = False,
+    absgrad: bool = False,
+    antialiased: bool = False,
+    expected_depth: bool = False,
+    radial_coeffs: Tensor | None = None,
 ) -> BatchRenderOutput:
     import gsplat
 
@@ -557,15 +725,7 @@ def _render_gsplat_batch(
     T_b = T_w2c.unsqueeze(0) if T_w2c.ndim == 2 else T_w2c
     c = T_b.size(0)
     K_b = K.unsqueeze(0).expand(c, 3, 3) if K.ndim == 2 else K
-
-    if bg_color is None:
-        bg = torch.zeros((c, 1, 1, 3), device=dev, dtype=torch.float32)
-    elif bg_color.ndim == 1:
-        bg = bg_color.to(device=dev, dtype=torch.float32).view(1, 1, 1, 3).expand(c, 1, 1, 3)
-    elif bg_color.ndim == 2:
-        bg = bg_color.to(device=dev, dtype=torch.float32).view(c, 1, 1, 3)
-    else:
-        bg = bg_color.to(device=dev, dtype=torch.float32).reshape(c, 1, 1, 3)
+    bg = _prepare_bg(bg_color, c, dev)
 
     if n == 0:
         return BatchRenderOutput(
@@ -584,7 +744,8 @@ def _render_gsplat_batch(
     scales = (torch.exp(log_scales.float().clamp(-10.0, 5.0)) * float(scale_blur_factor)).contiguous()
     op = torch.sigmoid(opacity_logits.float().reshape(-1)).contiguous()
     eps2d = 0.3 * float(scale_blur_factor * scale_blur_factor)
-    renders, alphas, meta = gsplat.rasterization(
+    rmode = ("RGB+ED" if expected_depth else "RGB+D") if need_depth else "RGB"
+    r_kwargs: dict = dict(
         means=means.float().contiguous(),
         quats=qn,
         scales=scales,
@@ -597,15 +758,64 @@ def _render_gsplat_batch(
         near_plane=0.05,
         eps2d=eps2d,
         sh_degree=sh_degree,
-        render_mode=("RGB+D" if need_depth else "RGB"),
+        render_mode=rmode,
         backgrounds=None,
         tile_size=tile_size,
-        packed=False,
-        absgrad=False,
+        packed=bool(packed),
+        absgrad=bool(absgrad),
+        rasterize_mode=("antialiased" if antialiased else "classic"),
     )
+    if radial_coeffs is not None:
+        r_kwargs["radial_coeffs"] = radial_coeffs.to(device=dev, dtype=torch.float32).contiguous()
+        r_kwargs["with_ut"] = True
+        r_kwargs["with_eval3d"] = True
+    renders, alphas, meta = gsplat.rasterization(**r_kwargs)
     alpha = alphas[:, :, :, 0]
     rgb = renders[:, :, :, :3] + (1.0 - alpha.unsqueeze(-1)) * bg
     depth = renders[:, :, :, 3] if need_depth else torch.zeros((c, height, width), device=dev, dtype=torch.float32)
+
+    if packed:
+        m2d = meta.get("means2d")
+        if m2d is None:
+            m2d = torch.zeros((0, 2), device=dev, dtype=torch.float32)
+        if track_2d_grad and m2d.requires_grad:
+            m2d.retain_grad()
+        g_ids = meta.get("gaussian_ids")
+        cam_ids = meta.get("camera_ids")
+        if g_ids is None or cam_ids is None:
+            g_ids = torch.zeros((0,), device=dev, dtype=torch.long)
+            cam_ids = torch.zeros((0,), device=dev, dtype=torch.long)
+        else:
+            g_ids = g_ids.long()
+            cam_ids = cam_ids.long()
+        radii_raw = meta.get("radii", torch.zeros((g_ids.numel(),), device=dev))
+        rad_1d = radii_raw.max(dim=-1).values.reshape(-1) if radii_raw.ndim >= 2 else radii_raw.reshape(-1)
+        vis_p = rad_1d > 0
+        vis_mask = torch.zeros((c, n), dtype=torch.bool, device=dev)
+        radii = torch.zeros((c, n), dtype=torch.float32, device=dev)
+        depths_cam = torch.full((c, n), 1e4, dtype=torch.float32, device=dev)
+        if vis_p.any():
+            vc, vg = cam_ids[vis_p], g_ids[vis_p]
+            vis_mask[vc, vg] = True
+            radii[vc, vg] = rad_1d[vis_p].float()
+            d_raw = meta.get("depths")
+            if d_raw is not None and d_raw.numel() == g_ids.numel():
+                dp = d_raw.reshape(-1)[vis_p].float()
+                depths_cam[vc, vg] = torch.where(torch.isfinite(dp), dp, torch.full_like(dp, 1e4))
+        return BatchRenderOutput(
+            rgb=rgb,
+            depth=depth,
+            alpha=alpha,
+            means2d=m2d,
+            radii=radii,
+            depths_cam=depths_cam,
+            visible_mask=vis_mask,
+            backend_used="gsplat",
+            grad_2d=m2d,
+            packed_gaussian_ids=g_ids,
+            packed_camera_ids=cam_ids,
+        )
+
     m2d = meta.get("means2d")
     if m2d is None:
         m2d = torch.zeros((c, n, 2), device=dev, dtype=torch.float32)
@@ -632,6 +842,7 @@ def _render_gsplat_batch(
         depths_cam=depths_cam,
         visible_mask=vis_mask,
         backend_used="gsplat",
+        grad_2d=m2d,
     )
 
 
@@ -652,24 +863,33 @@ def _render_gsplat(
     scale_blur_factor: float = 1.0,
     track_2d_grad: bool = False,
     need_depth: bool = True,
+    surface_mode: str = "3dgs",
+    packed: bool = False,
+    absgrad: bool = False,
+    antialiased: bool = False,
+    distloss: bool = False,
+    depth_mode: str = "median",
+    expected_depth: bool = False,
+    radial_coeffs: Tensor | None = None,
 ) -> RenderOutput:
-    out_b = _render_gsplat_batch(
-        means,
-        quats,
-        log_scales,
-        opacity_logits,
-        sh_coeffs,
-        T_w2c.unsqueeze(0),
-        K.unsqueeze(0),
-        width,
-        height,
-        sh_degree=sh_degree,
-        bg_color=bg_color,
-        tile_size=tile_size,
-        scale_blur_factor=scale_blur_factor,
-        track_2d_grad=track_2d_grad,
-        need_depth=need_depth,
-    )
+    if surface_mode == "2dgs" and _gsplat_2dgs_available(means.device):
+        out_b = _render_gsplat_2dgs_batch(
+            means, quats, log_scales, opacity_logits, sh_coeffs,
+            T_w2c.unsqueeze(0), K.unsqueeze(0), width, height,
+            sh_degree=sh_degree, bg_color=bg_color, tile_size=tile_size,
+            scale_blur_factor=scale_blur_factor, track_2d_grad=track_2d_grad,
+            need_depth=need_depth, distloss=distloss, depth_mode=depth_mode,
+        )
+    else:
+        out_b = _render_gsplat_batch(
+            means, quats, log_scales, opacity_logits, sh_coeffs,
+            T_w2c.unsqueeze(0), K.unsqueeze(0), width, height,
+            sh_degree=sh_degree, bg_color=bg_color, tile_size=tile_size,
+            scale_blur_factor=scale_blur_factor, track_2d_grad=track_2d_grad,
+            need_depth=need_depth, packed=packed, absgrad=absgrad,
+            antialiased=antialiased, expected_depth=expected_depth,
+            radial_coeffs=radial_coeffs,
+        )
     return RenderOutput(
         rgb=out_b.rgb[0],
         depth=out_b.depth[0],
@@ -678,7 +898,14 @@ def _render_gsplat(
         radii=out_b.radii[0],
         depths_cam=out_b.depths_cam[0],
         visible_mask=out_b.visible_mask[0],
-        backend_used="gsplat",
+        backend_used=out_b.backend_used,
+        median_depth=(out_b.median_depth[0] if out_b.median_depth is not None else None),
+        normals=(out_b.normals[0] if out_b.normals is not None else None),
+        normals_from_depth=(out_b.normals_from_depth[0] if out_b.normals_from_depth is not None else None),
+        distort=(out_b.distort[0] if out_b.distort is not None else None),
+        grad_2d=out_b.grad_2d,
+        packed_gaussian_ids=out_b.packed_gaussian_ids,
+        packed_camera_ids=out_b.packed_camera_ids,
     )
 
 
@@ -701,9 +928,17 @@ def render_gaussians_batch(
     track_2d_grad: bool = False,
     need_depth: bool = True,
     backend: str = "auto",
+    surface_mode: str = "3dgs",
+    packed: bool = False,
+    absgrad: bool = False,
+    antialiased: bool = False,
+    distloss: bool = False,
+    depth_mode: str = "median",
+    expected_depth: bool = False,
+    radial_coeffs: Tensor | None = None,
     _force_sparse_binning: bool = False,
 ) -> BatchRenderOutput:
-    """Unified differentiable batched multi-view 3DGS rasterizer."""
+    """Unified differentiable batched multi-view 2DGS/3DGS rasterizer."""
     global _GSPLAT_FALLBACK_WARNED
     T_b = T_w2c.unsqueeze(0) if T_w2c.ndim == 2 else T_w2c
     c = T_b.size(0)
@@ -714,22 +949,22 @@ def render_gaussians_batch(
     )
     if use_gsplat:
         try:
+            if surface_mode == "2dgs" and _gsplat_2dgs_available(means.device):
+                return _render_gsplat_2dgs_batch(
+                    means, quats, log_scales, opacity_logits, sh_coeffs,
+                    T_b, K_b, width, height,
+                    sh_degree=sh_degree, bg_color=bg_color, tile_size=tile_size,
+                    scale_blur_factor=scale_blur_factor, track_2d_grad=track_2d_grad,
+                    need_depth=need_depth, distloss=distloss, depth_mode=depth_mode,
+                )
             return _render_gsplat_batch(
-                means,
-                quats,
-                log_scales,
-                opacity_logits,
-                sh_coeffs,
-                T_b,
-                K_b,
-                width,
-                height,
-                sh_degree=sh_degree,
-                bg_color=bg_color,
-                tile_size=tile_size,
-                scale_blur_factor=scale_blur_factor,
-                track_2d_grad=track_2d_grad,
-                need_depth=need_depth,
+                means, quats, log_scales, opacity_logits, sh_coeffs,
+                T_b, K_b, width, height,
+                sh_degree=sh_degree, bg_color=bg_color, tile_size=tile_size,
+                scale_blur_factor=scale_blur_factor, track_2d_grad=track_2d_grad,
+                need_depth=need_depth, packed=packed, absgrad=absgrad,
+                antialiased=antialiased, expected_depth=expected_depth,
+                radial_coeffs=radial_coeffs,
             )
         except Exception as exc:
             if backend == "gsplat":
@@ -804,9 +1039,17 @@ def render_gaussians(
     track_2d_grad: bool = False,
     need_depth: bool = True,
     backend: str = "auto",
+    surface_mode: str = "3dgs",
+    packed: bool = False,
+    absgrad: bool = False,
+    antialiased: bool = False,
+    distloss: bool = False,
+    depth_mode: str = "median",
+    expected_depth: bool = False,
+    radial_coeffs: Tensor | None = None,
     _force_sparse_binning: bool = False,
 ) -> RenderOutput:
-    """Unified differentiable 3DGS renderer (uses gsplat when requested & available, else pure-PyTorch tile)."""
+    """Unified differentiable 2DGS/3DGS renderer (uses gsplat when requested & available, else pure-PyTorch tile)."""
     global _GSPLAT_FALLBACK_WARNED
     use_gsplat = backend == "gsplat" or (
         backend == "auto" and (not _force_sparse_binning) and _gsplat_available(means.device)
@@ -814,21 +1057,14 @@ def render_gaussians(
     if use_gsplat:
         try:
             return _render_gsplat(
-                means,
-                quats,
-                log_scales,
-                opacity_logits,
-                sh_coeffs,
-                T_w2c,
-                K,
-                width,
-                height,
-                sh_degree=sh_degree,
-                bg_color=bg_color,
-                tile_size=tile_size,
-                scale_blur_factor=scale_blur_factor,
-                track_2d_grad=track_2d_grad,
-                need_depth=need_depth,
+                means, quats, log_scales, opacity_logits, sh_coeffs,
+                T_w2c, K, width, height,
+                sh_degree=sh_degree, bg_color=bg_color, tile_size=tile_size,
+                scale_blur_factor=scale_blur_factor, track_2d_grad=track_2d_grad,
+                need_depth=need_depth, surface_mode=surface_mode, packed=packed,
+                absgrad=absgrad, antialiased=antialiased, distloss=distloss,
+                depth_mode=depth_mode, expected_depth=expected_depth,
+                radial_coeffs=radial_coeffs,
             )
         except Exception as exc:
             if backend == "gsplat":

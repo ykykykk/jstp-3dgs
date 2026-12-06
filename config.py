@@ -1,11 +1,11 @@
-"""Clean v1.0 configuration and 4 hardware-safe presets (smoke, standard, ultra, mega + legacy aliases)."""
+"""Clean v2.0 configuration (fast 2DGS surfel geometry + packed 3DGS + Isaac Sim mesh extraction presets)."""
 from dataclasses import dataclass, replace
 from typing import Literal
 
 
 @dataclass(frozen=True)
 class JSTP3DGSConfig:
-    """Configuration for zero-COLMAP, zero-3D-GT JSTP-3DGS v1.0."""
+    """Configuration for zero-COLMAP, zero-3D-GT JSTP-3DGS v2.0 (2DGS surfels + fast packed 3DGS + TSDF mesh)."""
 
     # Image ingestion & ordering
     max_images: int = 0
@@ -18,8 +18,11 @@ class JSTP3DGSConfig:
     cache_ram_mb: int = 2048
     compact_encoded_views: bool = False
 
-    # Renderer & SH
+    # Renderer, surface representation & SH
     backend: Literal["auto", "torch_tile", "gsplat"] = "auto"
+    surface_mode: Literal["2dgs", "3dgs"] = "2dgs"
+    packed_gsplat: bool = True
+    antialiased: bool = True
     tile_size: int = 16
     depth_chunk: int = 64
     sh_degree: int = 3
@@ -50,23 +53,29 @@ class JSTP3DGSConfig:
     anchor_spec_dim: int = 32
     anchor_omega_rank: int = 8
 
-    # Stage 3 training, JSTP conflict attribution & unified MCMC growth
+    # Stage 3 training, JSTP conflict attribution, 2DGS geometric priors & adaptive growth
     consolidation_steps: int = 2500
     adc_interval: int = 100
-    adc_until_step: int = 1800
+    adc_until_step: int = 1600
     pos_grad_thresh: float = 0.00020
     app_conflict_thresh: float = 0.35
     transition_max_weight: float = 4.0
     floater_neg_weight: float = 0.04
     near_plane_guard: float = 0.15
     mcmc_dead_opacity: float = 0.05
-    mcmc_noise_scale: float = 0.12
+    mcmc_noise_scale: float = 0.10
     mcmc_growth_ratio: float = 0.10
+    adaptive_growth: bool = True
+    max_splat_scale_frac: float = 0.12
     needle_split_ratio: float = 8.0
     needle_reg_weight: float = 0.02
     needle_aspect_thresh: float = 6.0
-    opacity_reg_weight: float = 0.0005
-    scale_reg_weight: float = 0.0003
+    opacity_reg_weight: float = 0.0010
+    scale_reg_weight: float = 0.0005
+    dist_loss_weight: float = 0.01
+    normal_loss_weight: float = 0.05
+    dist_start_frac: float = 0.20
+    normal_start_frac: float = 0.25
     progressive_sh: bool = True
     coarse_warmup_frac: float = 0.08
     ckpt_interval: int = 500
@@ -83,10 +92,11 @@ class JSTP3DGSConfig:
 
     # Multi-block Halo Sync engine
     num_spatial_blocks: int = 1
-    block_max_gaussians: int = 1_400_000
+    block_max_gaussians: int = 800_000
     block_halo_ratio: float = 0.15
+    halo_max_splats_per_neighbor: int = 48_000
     block_coarse_steps: int = 0
-    block_coarse_max_gaussians: int = 320_000
+    block_coarse_max_gaussians: int = 250_000
     block_context_splats: bool = True
     resume: bool = False
 
@@ -133,10 +143,10 @@ _STANDARD = JSTP3DGSConfig(
     rootsift_max_kpts=4096,
     min_inliers=18,
     local_world_size=256,
-    max_gaussians=300_000,
+    max_gaussians=350_000,
     consolidation_steps=2500,
     adc_interval=100,
-    adc_until_step=1800,
+    adc_until_step=1600,
     ckpt_interval=500,
 )
 
@@ -150,20 +160,22 @@ _ULTRA = JSTP3DGSConfig(
     rootsift_max_kpts=4096,
     min_inliers=18,
     local_world_size=256,
-    max_gaussians=2_250_000,
-    consolidation_steps=7000,
+    max_gaussians=1_000_000,
+    consolidation_steps=4500,
     adc_interval=100,
-    adc_until_step=4800,
+    adc_until_step=2800,
     coarse_warmup_frac=0.06,
     ckpt_interval=1500,
     mcmc_dead_opacity=0.08,
-    mcmc_noise_scale=0.14,
+    mcmc_noise_scale=0.10,
     mcmc_growth_ratio=0.10,
     needle_split_ratio=8.0,
-    needle_reg_weight=0.05,
+    needle_reg_weight=0.04,
     needle_aspect_thresh=6.0,
     opacity_reg_weight=0.0015,
     scale_reg_weight=0.0005,
+    dist_loss_weight=0.01,
+    normal_loss_weight=0.05,
 )
 
 _MEGA = JSTP3DGSConfig(
@@ -183,26 +195,29 @@ _MEGA = JSTP3DGSConfig(
     frontier_max_eval=12,
     wave_admit_size=6,
     ba_global_interval=24,
-    max_gaussians=5_000_000,
+    max_gaussians=3_200_000,
     num_spatial_blocks=4,
-    block_max_gaussians=1_400_000,
+    block_max_gaussians=800_000,
     block_halo_ratio=0.15,
-    block_coarse_steps=1200,
-    block_coarse_max_gaussians=320_000,
+    halo_max_splats_per_neighbor=48_000,
+    block_coarse_steps=1000,
+    block_coarse_max_gaussians=250_000,
     block_context_splats=True,
-    consolidation_steps=3400,
+    consolidation_steps=2600,
     adc_interval=100,
-    adc_until_step=1900,
+    adc_until_step=1500,
     coarse_warmup_frac=0.0,
     ckpt_interval=900,
     mcmc_dead_opacity=0.08,
-    mcmc_noise_scale=0.14,
-    mcmc_growth_ratio=0.12,
+    mcmc_noise_scale=0.10,
+    mcmc_growth_ratio=0.10,
     needle_split_ratio=8.0,
-    needle_reg_weight=0.05,
+    needle_reg_weight=0.04,
     needle_aspect_thresh=6.0,
     opacity_reg_weight=0.0015,
     scale_reg_weight=0.0005,
+    dist_loss_weight=0.01,
+    normal_loss_weight=0.05,
     resume=True,
 )
 
@@ -216,14 +231,15 @@ _GIGA = replace(
     frontier_max_eval=14,
     wave_admit_size=8,
     ba_global_interval=40,
-    max_gaussians=11_200_000,
+    max_gaussians=6_400_000,
     num_spatial_blocks=8,
-    block_max_gaussians=1_400_000,
-    block_coarse_steps=1600,
-    block_coarse_max_gaussians=500_000,
-    consolidation_steps=3000,
+    block_max_gaussians=800_000,
+    halo_max_splats_per_neighbor=48_000,
+    block_coarse_steps=1200,
+    block_coarse_max_gaussians=320_000,
+    consolidation_steps=2600,
     adc_interval=100,
-    adc_until_step=1600,
+    adc_until_step=1500,
     ckpt_interval=600,
 )
 

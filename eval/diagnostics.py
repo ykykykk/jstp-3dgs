@@ -222,9 +222,10 @@ def run_diagnostics(
                         all_fin = False
                     op_c = (1.0 / (1.0 + np.exp(-np.clip(arr["opacity"].astype(np.float64), -30.0, 30.0)))).astype(np.float32)
                     sc_c = np.exp(np.clip(np.stack((arr["scale_0"], arr["scale_1"], arr["scale_2"]), axis=1).astype(np.float32), -15.0, 10.0))
-                    smax_c = sc_c.max(axis=1)
-                    smin_c = np.maximum(sc_c.min(axis=1), 1e-8)
-                    ar_c = smax_c / smin_c
+                    sc_s = np.sort(sc_c, axis=1)
+                    smax_c = sc_s[:, 2]
+                    smid_c = np.maximum(sc_s[:, 1], 1e-8)
+                    ar_c = smax_c / smid_c
                     op_sum += float(op_c.astype(np.float64).sum())
                     dead_cnt += int((op_c < 0.02).sum())
                     cull_cnt += int((op_c < (1.0 / 255.0)).sum())
@@ -279,9 +280,10 @@ def run_diagnostics(
             if n_g > 0:
                 op = torch.sigmoid(ply_data["opacity_logits"].reshape(-1).float())
                 sc = torch.exp(ply_data["log_scales"].float().clamp(-15.0, 10.0))
-                s_max = sc.max(dim=-1).values
-                s_min = sc.min(dim=-1).values.clamp_min(1e-8)
-                ar = s_max / s_min
+                sc_s = sc.sort(dim=-1).values
+                s_max = sc_s[:, 2]
+                s_mid = sc_s[:, 1].clamp_min(1e-8)
+                ar = s_max / s_mid
                 if n_g > 250_000:
                     stride_q = max(1, n_g // 250_000)
                     op_s = op[::stride_q]
@@ -380,6 +382,9 @@ def run_diagnostics(
                 chunk_h = 2 if int(means_f.size(0)) > 400_000 else len(eval_held)
             else:
                 chunk_h = 1
+            surf_mode = str((rep.get("config") or {}).get("surface_mode", "3dgs"))
+            packed_d = bool((rep.get("config") or {}).get("packed_gsplat", True))
+            aa_d = bool((rep.get("config") or {}).get("antialiased", True))
             per_view: list[dict] = []
 
             for h0 in range(0, len(eval_held), chunk_h):
@@ -413,6 +418,7 @@ def run_diagnostics(
                     out_raw = render_gaussians_batch(
                         means_f, quats_f, ls_f, op_f, sh_f, T_sub, K_f, width, height,
                         sh_degree=sh_deg, bg_color=bg_full, need_depth=False, backend=backend,
+                        surface_mode=surf_mode, packed=packed_d, antialiased=aa_d,
                     )
                     raw_psnrs = [psnr_from_rgb(out_raw.rgb[ci], f_imgs[ci]) for ci in range(c_eval)]
                     raw_alphas = [float(out_raw.alpha[ci].mean().item()) for ci in range(c_eval)]
@@ -441,6 +447,7 @@ def run_diagnostics(
                     oh = render_gaussians_batch(
                         means_f, quats_f, ls_f, op_f, sh_f, T_h, Kh, hw, hh,
                         sh_degree=sh_deg, bg_color=bg_half, scale_blur_factor=1.2, need_depth=False, backend=backend,
+                        surface_mode=surf_mode, packed=packed_d, antialiased=aa_d,
                     )
                     ph = _apply_exp(oh.rgb)
                     exp_reg_h = (
@@ -458,6 +465,7 @@ def run_diagnostics(
                     out_c = render_gaussians_batch(
                         means_f, quats_f, ls_f, op_f, sh_f, T_c, K_f, width, height,
                         sh_degree=sh_deg, bg_color=bg_full, need_depth=False, backend=backend,
+                        surface_mode=surf_mode, packed=packed_d, antialiased=aa_d,
                     )
                     pred_c = _apply_exp(out_c.rgb)
                     for ci in range(c_eval):
@@ -476,6 +484,7 @@ def run_diagnostics(
                     oh = render_gaussians_batch(
                         means_f, quats_f, ls_f, op_f, sh_f, T_h, K_f, width, height,
                         sh_degree=sh_deg, bg_color=bg_full, scale_blur_factor=1.0, need_depth=False, backend=backend,
+                        surface_mode=surf_mode, packed=packed_d, antialiased=aa_d,
                     )
                     ph = _apply_exp(oh.rgb)
                     exp_reg_h = (
@@ -493,6 +502,7 @@ def run_diagnostics(
                     out_al = render_gaussians_batch(
                         means_f, quats_f, ls_f, op_f, sh_f, T_fin, K_f, width, height,
                         sh_degree=sh_deg, bg_color=bg_full, need_depth=False, backend=backend,
+                        surface_mode=surf_mode, packed=packed_d, antialiased=aa_d,
                     )
                     pred_al = _apply_exp(out_al.rgb)
                     for ci, vid in enumerate(sub_held):

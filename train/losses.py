@@ -119,6 +119,51 @@ def track_reprojection_anchor_loss(
     return torch.stack(losses).mean()
 
 
+def _field_radial_coeffs(field, c: int, dev: torch.device) -> Tensor | None:
+    """Return [C, 6] radial_coeffs for gsplat when Brown-Conrady k1/k2 distortion is non-zero."""
+    k1 = float(getattr(field, "k1", 0.0) or 0.0)
+    k2 = float(getattr(field, "k2", 0.0) or 0.0)
+    if abs(k1) < 1e-8 and abs(k2) < 1e-8:
+        return None
+    rc = torch.zeros((c, 6), device=dev, dtype=torch.float32)
+    rc[:, 0] = k1
+    rc[:, 1] = k2
+    return rc
+
+
+def _surface_geometry_loss(
+    alpha: Tensor,
+    normals: Tensor | None,
+    normals_from_depth: Tensor | None,
+    distort: Tensor | None,
+    *,
+    dist_weight: float = 0.0,
+    normal_weight: float = 0.0,
+) -> Tensor:
+    """2DGS geometric surface priors: depth distortion (surface compaction) + normal-depth consistency."""
+    loss = alpha.new_zeros(())
+    if dist_weight > 0.0 and distort is not None:
+        d_fin = torch.where(torch.isfinite(distort), distort, torch.zeros_like(distort))
+        loss = loss + float(dist_weight) * d_fin.mean()
+    if normal_weight > 0.0 and normals is not None and normals_from_depth is not None:
+        rn_norm = normals.norm(dim=-1)
+        rnd_norm = normals_from_depth.norm(dim=-1)
+        valid = (
+            (alpha.detach() > 0.25)
+            & (rn_norm.detach() > 1e-3)
+            & (rnd_norm.detach() > 1e-3)
+            & torch.isfinite(rn_norm)
+            & torch.isfinite(rnd_norm)
+        )
+        if valid.any():
+            rn_u = normals / rn_norm.unsqueeze(-1).clamp_min(1e-6)
+            rnd_u = normals_from_depth.detach() / rnd_norm.detach().unsqueeze(-1).clamp_min(1e-6)
+            align_err = (1.0 - (rn_u * rnd_u).sum(dim=-1)).clamp(0.0, 2.0)
+            w_n = alpha.detach().clamp(0.0, 1.0) * valid.float()
+            loss = loss + float(normal_weight) * ((align_err * w_n).sum() / w_n.sum().clamp_min(1.0))
+    return loss
+
+
 def _regularization_terms(
     cfg: JSTP3DGSConfig,
     field,
@@ -136,6 +181,7 @@ def _regularization_terms(
     use_vis = vis_mask is not None and vis_mask.numel() == log_scales.size(0)
     vis_f = vis_mask.to(dtype=log_scales.dtype) if use_vis else None
     vis_cnt = vis_f.sum().clamp_min(1.0) if vis_f is not None else None
+    is_2dgs = getattr(cfg, "surface_mode", "3dgs") == "2dgs"
 
     sh_rest = getattr(field, "sh_rest", None)
     if sh_rest is not None and sh_rest.numel() > 0:
@@ -147,12 +193,21 @@ def _regularization_terms(
         rest_reg = p_loss.new_zeros(())
 
     if log_scales.numel() > 0 and cfg.needle_reg_weight > 0.0:
+        ls_f = log_scales.float()
+        lim = math.log(max(1.5, float(cfg.needle_aspect_thresh)))
+        if is_2dgs:
+            # 2DGS tangent disk aspect: |log(s_x) - log(s_y)| only (zero penalty on flat surfel thickness s_z!)
+            excess = torch.relu((ls_f[:, 0] - ls_f[:, 1]).abs() - lim)
+        else:
+            # Surfel-safe 3DGS needle penalty: penalize 1D needles (s_max / s_mid), NEVER flat 2D disks (s_max ≈ s_mid >> s_min)!
+            ls_sorted = ls_f.sort(dim=-1).values
+            ex_needle = torch.relu((ls_sorted[:, 2] - ls_sorted[:, 1]) - lim)
+            ex_flat = torch.relu((ls_sorted[:, 2] - ls_sorted[:, 0]) - math.log(max(32.0, 5.0 * float(cfg.needle_aspect_thresh))))
+            excess = ex_needle + 0.5 * ex_flat
         if vis_f is not None:
-            ls_f = log_scales.float()
-            excess = torch.relu((ls_f.max(dim=-1).values - ls_f.min(dim=-1).values) - math.log(max(1.5, float(cfg.needle_aspect_thresh))))
             needle_reg = float(cfg.needle_reg_weight) * (excess.square() * vis_f).sum() / vis_cnt
         else:
-            needle_reg = float(cfg.needle_reg_weight) * needle_aspect_penalty(log_scales, max_aspect=float(cfg.needle_aspect_thresh))
+            needle_reg = float(cfg.needle_reg_weight) * excess.square().mean()
     else:
         needle_reg = p_loss.new_zeros(())
 
@@ -164,7 +219,8 @@ def _regularization_terms(
         op_reg = p_loss.new_zeros(())
 
     if log_scales.numel() > 0 and cfg.scale_reg_weight > 0.0:
-        sc_m = torch.exp(log_scales.clamp(-10.0, 4.5)).mean(dim=-1)
+        ls_sc = log_scales[:, :2] if is_2dgs else log_scales
+        sc_m = torch.exp(ls_sc.clamp(-10.0, 4.5)).mean(dim=-1)
         sc_mean = (sc_m * vis_f).sum() / vis_cnt if vis_f is not None else sc_m.mean()
         scale_reg = float(cfg.scale_reg_weight) * (sc_mean / max(1.0, ext_norm))
     else:
@@ -189,6 +245,8 @@ def compute_view_loss(
     opacity_reg_scale: float = 1.0,
     context_gaussians: dict[str, Tensor] | None = None,
     need_depth: bool = False,
+    dist_weight: float = 0.0,
+    normal_weight: float = 0.0,
 ) -> tuple[Tensor, object, Tensor, Tensor, Tensor, Tensor | None]:
     dev = field.means.device
     tgt = images.get_rgb(view_idx, "full" if full_res else "half", dev)
@@ -206,10 +264,16 @@ def compute_view_loss(
     r_means, r_quats, r_ls, r_op, r_sh, n_act = concat_context_gaussians(
         means, quats, log_scales, op_logits, sh_coeffs, context_gaussians, T_w2c=T_w2c, K=K, width=w, height=h
     )
+    surf_mode = getattr(cfg, "surface_mode", "3dgs")
+    want_geom = bool(need_depth or dist_weight > 0.0 or normal_weight > 0.0)
     out = render_gaussians(
         r_means, r_quats, r_ls, r_op, r_sh, T_w2c, K, w, h,
         sh_degree=sh_deg_use, bg_color=bg, tile_size=cfg.tile_size, depth_chunk=cfg.depth_chunk,
-        track_2d_grad=track_2d_grad, need_depth=need_depth, backend=cfg.backend,
+        track_2d_grad=track_2d_grad, need_depth=want_geom, backend=cfg.backend,
+        surface_mode=surf_mode, packed=bool(getattr(cfg, "packed_gsplat", True)),
+        absgrad=True, antialiased=bool(getattr(cfg, "antialiased", True)),
+        distloss=(dist_weight > 0.0), depth_mode="median",
+        radial_coeffs=_field_radial_coeffs(field, 1, dev) if surf_mode != "2dgs" else None,
     )
     pred = field.apply_view_exposure(out.rgb, view_idx)
     p_loss = photometric_loss(pred, tgt)
@@ -223,6 +287,11 @@ def compute_view_loss(
         cfg, field, log_scales, op_logits, p_loss, ext_norm,
         exp_reg=exp_reg, opacity_reg_scale=opacity_reg_scale, vis_mask=out.visible_mask[:n_act],
     )
+    if dist_weight > 0.0 or normal_weight > 0.0:
+        loss = loss + _surface_geometry_loss(
+            out.alpha, out.normals, out.normals_from_depth, out.distort,
+            dist_weight=dist_weight, normal_weight=normal_weight,
+        )
     if include_floater_neg and cfg.floater_neg_weight > 0.0 and out.depths_cam.numel() > 0:
         near_thresh = max(0.08, min(0.6, cfg.near_plane_guard * ext_norm))
         loss = loss + float(cfg.floater_neg_weight) * near_camera_floater_penalty(
@@ -247,6 +316,8 @@ def compute_batch_loss(
     opacity_reg_scale: float = 1.0,
     context_gaussians: dict[str, Tensor] | None = None,
     need_depth: bool = False,
+    dist_weight: float = 0.0,
+    normal_weight: float = 0.0,
 ) -> tuple[Tensor, object, Tensor, Tensor, Tensor, Tensor | None]:
     dev = field.means.device
     tgt_b = images.sample_rgb_batch(view_indices, "full" if full_res else "half", dev)
@@ -264,10 +335,16 @@ def compute_batch_loss(
     r_means, r_quats, r_ls, r_op, r_sh, n_act = concat_context_gaussians(
         means, quats, log_scales, op_logits, sh_coeffs, context_gaussians, T_w2c=T_b, K=K, width=w, height=h
     )
+    surf_mode = getattr(cfg, "surface_mode", "3dgs")
+    want_geom = bool(need_depth or dist_weight > 0.0 or normal_weight > 0.0)
     out_b = render_gaussians_batch(
         r_means, r_quats, r_ls, r_op, r_sh, T_b, K, w, h,
         sh_degree=sh_deg_use, bg_color=bg, tile_size=cfg.tile_size, depth_chunk=cfg.depth_chunk,
-        track_2d_grad=track_2d_grad, need_depth=need_depth, backend=cfg.backend,
+        track_2d_grad=track_2d_grad, need_depth=want_geom, backend=cfg.backend,
+        surface_mode=surf_mode, packed=bool(getattr(cfg, "packed_gsplat", True)),
+        absgrad=True, antialiased=bool(getattr(cfg, "antialiased", True)),
+        distloss=(dist_weight > 0.0), depth_mode="median",
+        radial_coeffs=_field_radial_coeffs(field, len(view_indices), dev) if surf_mode != "2dgs" else None,
     )
     pred_b = field.apply_views_exposure(out_b.rgb, view_indices)
     p_loss = photometric_loss_batch(pred_b, tgt_b, reduction="mean")
@@ -282,6 +359,11 @@ def compute_batch_loss(
         cfg, field, log_scales, op_logits, p_loss, ext_norm,
         exp_reg=exp_reg, opacity_reg_scale=opacity_reg_scale, vis_mask=vis_act_b,
     )
+    if dist_weight > 0.0 or normal_weight > 0.0:
+        loss = loss + _surface_geometry_loss(
+            out_b.alpha, out_b.normals, out_b.normals_from_depth, out_b.distort,
+            dist_weight=dist_weight, normal_weight=normal_weight,
+        )
     if include_floater_neg and cfg.floater_neg_weight > 0.0 and out_b.depths_cam.numel() > 0:
         near_thresh = max(0.08, min(0.6, cfg.near_plane_guard * ext_norm))
         op = torch.sigmoid(op_logits.reshape(-1)).unsqueeze(0).expand(out_b.depths_cam.size(0), n_act)

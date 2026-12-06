@@ -5,6 +5,7 @@ from . import (
     test_cli_eval_viewer,
     test_core_geometry,
     test_field_ply,
+    test_mesh,
     test_sfm,
     test_train_blocks,
 )
@@ -25,6 +26,7 @@ def run_all_invariants(*, fast: bool = False, device: str = "cpu", only: str | N
         *test_sfm.TESTS,
         *test_field_ply.TESTS,
         *test_train_blocks.TESTS,
+        *test_mesh.TESTS,
         *test_cli_eval_viewer.TESTS,
     ]
     filters = [s.strip().lower() for s in only.split(",") if s.strip()] if only else []

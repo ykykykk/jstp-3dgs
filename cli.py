@@ -13,6 +13,7 @@ from .config import PRESETS, get_preset_config
 from .core.data import StreamingImageStore, load_image_set
 from .core.hardware import compute_auto_profile, configure_torch_backends, format_profile_summary, profile_to_dict
 from .eval import eval_poses, run_diagnostics
+from .mesh import extract_isaac_meshes
 from .field.ply_io import (
     export_compressed_ply,
     inspect_ply_header_stats,
@@ -108,6 +109,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         shuffle_input=args.shuffle,
         streaming_data=args.streaming,
         backend=args.backend,
+        surface_mode=getattr(args, "surface_mode", None),
         local_world_size=args.local_world_size,
         num_spatial_blocks=args.num_blocks,
         block_max_gaussians=args.block_max_gaussians,
@@ -350,6 +352,9 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
             depth_chunk=cfg.depth_chunk,
             need_depth=False,
             backend=cfg.backend,
+            surface_mode=cfg.surface_mode,
+            packed=cfg.packed_gsplat,
+            antialiased=cfg.antialiased,
         )
         pred = field.apply_view_exposure(out.rgb, vid)
         pv = round(psnr_from_rgb(pred, rgb_gt), 2)
@@ -479,6 +484,29 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
             (out_dir / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
         except Exception as exc:
             print(f"[Diagnose] warning: post-run diagnostics skipped ({exc!r})", flush=True)
+
+    if getattr(args, "extract_mesh", False) and ply_path.is_file() and tf_path.is_file():
+        try:
+            mesh_res = extract_isaac_meshes(
+                ply_path,
+                tf_path,
+                out_dir / "mesh",
+                surface_mode=cfg.surface_mode,
+                device=str(dev),
+                backend=cfg.backend,
+                up_axis=str(getattr(args, "mesh_up_axis", "z")),
+                metric_scale=float(getattr(args, "metric_scale", 1.0) or 1.0),
+            )
+            report["outputs"]["mesh"] = mesh_res.get("outputs", {})
+            report["mesh_summary"] = {
+                "lidar_triangles": mesh_res["mesh_lidar"]["triangles"],
+                "collision_triangles": mesh_res["mesh_collision"]["triangles"],
+                "lidar_raycast_hit_rate": mesh_res["mesh_lidar"].get("lidar_raycast_hit_rate"),
+                "lidar_median_rel_depth_err": mesh_res["mesh_lidar"].get("lidar_median_rel_depth_err"),
+            }
+            (out_dir / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception as exc:
+            print(f"[Mesh] warning: post-run mesh extraction skipped ({exc!r})", flush=True)
 
     orbit_flag = getattr(args, "render_orbit", None)
     do_orbit = (dev.type == "cuda") if orbit_flag is None else bool(orbit_flag)
@@ -629,6 +657,30 @@ def cmd_compress_ply(args: argparse.Namespace) -> None:
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
+def cmd_extract_mesh(args: argparse.Namespace) -> None:
+    res = extract_isaac_meshes(
+        args.ply,
+        args.transforms,
+        args.out,
+        surface_mode=str(getattr(args, "surface_mode", "2dgs")),
+        device=str(getattr(args, "device", "auto")),
+        backend=str(getattr(args, "backend", "auto")),
+        max_views=int(getattr(args, "max_views", 200)),
+        render_max_edge=int(getattr(args, "render_max_edge", 800)),
+        alpha_thresh=float(getattr(args, "alpha_thresh", 0.70)),
+        depth_consistency_neighbors=int(getattr(args, "consistency_neighbors", 2)),
+        depth_consistency_rel_tol=float(getattr(args, "consistency_tol", 0.035)),
+        voxel_size=float(getattr(args, "voxel_size", 0.0)),
+        sdf_trunc=float(getattr(args, "sdf_trunc", 0.0)),
+        depth_trunc=float(getattr(args, "depth_trunc", 0.0)),
+        lidar_target_faces=int(getattr(args, "lidar_faces", 600_000)),
+        collision_target_faces=int(getattr(args, "collision_faces", 120_000)),
+        up_axis=str(getattr(args, "up_axis", "z")),
+        metric_scale=float(getattr(args, "metric_scale", 1.0)),
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(prog="jstp_3dgs", description="JSTP-native zero-COLMAP 3DGS")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -661,6 +713,10 @@ def main(argv=None) -> None:
     )
     pr.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     pr.add_argument("--backend", default=None, choices=("auto", "torch_tile", "gsplat"))
+    pr.add_argument("--surface-mode", default=None, choices=("2dgs", "3dgs"), help="Gaussian surface mode: 2dgs (fast surfels + exact depth/normals for meshes, default) or 3dgs (packed antialiased)")
+    pr.add_argument("--extract-mesh", action="store_true", help="Automatically extract Isaac Sim LiDAR & PhysX collision meshes after Stage 3")
+    pr.add_argument("--mesh-up-axis", default="z", choices=("z", "y", "none"), help="Up axis for exported meshes (default: z for Isaac Sim)")
+    pr.add_argument("--metric-scale", type=float, default=1.0, help="Optional metric scale multiplier for exported meshes")
     pr.add_argument("--field-type", default=None, choices=("explicit", "anchor_latent"), help="Gaussian field representation (default: explicit)")
     pr.add_argument("--refine-poses", action="store_true", help="Allow Stage 3 camera pose refinement (first 25%% steps with 2D-3D track anchors; default: geometry-locked)")
     pr.add_argument("--optimize-distortion", action="store_true", help="Jointly optimize Brown-Conrady radial distortion (k1, k2) during Stage 2 BA")
@@ -737,6 +793,27 @@ def main(argv=None) -> None:
     pcmp.add_argument("--chunk-size", type=int, default=256)
     pcmp.add_argument("--sh-degree", type=int, default=1, choices=(0, 1, 2, 3))
     pcmp.set_defaults(func=cmd_compress_ply)
+
+    pmesh = sub.add_parser("extract-mesh", help="Extract Isaac Sim RTX LiDAR & PhysX Collision meshes from 2DGS/3DGS via TSDF Fusion")
+    pmesh.add_argument("--ply", required=True, help="Path to reconstructed scene.ply")
+    pmesh.add_argument("--transforms", required=True, help="Path to transforms.json")
+    pmesh.add_argument("--out", required=True, help="Output directory for meshes, alignment transform & preview")
+    pmesh.add_argument("--surface-mode", default="2dgs", choices=("2dgs", "3dgs"))
+    pmesh.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
+    pmesh.add_argument("--backend", default="auto", choices=("auto", "torch_tile", "gsplat"))
+    pmesh.add_argument("--max-views", type=int, default=200)
+    pmesh.add_argument("--render-max-edge", type=int, default=800)
+    pmesh.add_argument("--alpha-thresh", type=float, default=0.70)
+    pmesh.add_argument("--consistency-neighbors", type=int, default=2)
+    pmesh.add_argument("--consistency-tol", type=float, default=0.035)
+    pmesh.add_argument("--voxel-size", type=float, default=0.0, help="TSDF voxel length (0 = auto-calibrated)")
+    pmesh.add_argument("--sdf-trunc", type=float, default=0.0, help="TSDF truncation band (0 = 4*voxel_size)")
+    pmesh.add_argument("--depth-trunc", type=float, default=0.0, help="Max depth to fuse (0 = auto-calibrated)")
+    pmesh.add_argument("--lidar-faces", type=int, default=600_000, help="Max triangles for Isaac RTX LiDAR mesh")
+    pmesh.add_argument("--collision-faces", type=int, default=120_000, help="Max triangles for Isaac PhysX collision mesh")
+    pmesh.add_argument("--up-axis", default="z", choices=("z", "y", "none"), help="Coordinate upright alignment (z = Isaac Sim +Z up)")
+    pmesh.add_argument("--metric-scale", type=float, default=1.0, help="Optional metric scale multiplier")
+    pmesh.set_defaults(func=cmd_extract_mesh)
 
     args = p.parse_args(argv)
     args.func(args)

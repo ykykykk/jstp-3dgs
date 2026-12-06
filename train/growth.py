@@ -97,7 +97,7 @@ def compute_binomial_relocation_state(opacities: Tensor, scales: Tensor, ratios:
 
 
 @torch.no_grad()
-def inject_mcmc_position_noise(field, lr_means: float, noise_scale: float) -> None:
+def inject_mcmc_position_noise(field, lr_means: float, noise_scale: float, *, is_2dgs: bool = False) -> None:
     """SGLD exploratory jitter modulated by sigmoid(-50*(opacity - 0.05)): only uncertain primitives explore."""
     if lr_means <= 0.0 or noise_scale <= 0.0:
         return
@@ -112,6 +112,9 @@ def inject_mcmc_position_noise(field, lr_means: float, noise_scale: float) -> No
     if field.num_gaussians == 0:
         return
     sc = torch.exp(field.log_scales.data.clamp(-10.0, 4.5))
+    if is_2dgs:
+        # Keep 2DGS exploratory jitter tangent-dominant so surfels stay tightly seated on the surface
+        sc = torch.stack((sc[:, 0], sc[:, 1], 0.10 * torch.minimum(sc[:, 0], sc[:, 1])), dim=-1)
     op = torch.sigmoid(field.opacity_logits.data.reshape(-1))
     gate = torch.sigmoid(-50.0 * (op - 0.05)).unsqueeze(-1)
     delta = float(lr_means) * float(noise_scale) * gate * _quat_rotate_vec(field.quats.data, sc * torch.randn_like(field.means.data))
@@ -128,6 +131,7 @@ def _split_explicit_along_major(
     offset_frac: float,
     scale_mult: float,
     uniform_shrink: bool,
+    is_2dgs: bool = False,
     add_lists: tuple[list[Tensor], list[Tensor], list[Tensor], list[Tensor], list[Tensor], list[Tensor]],
 ) -> int:
     n_sp = int(sp_idx.numel())
@@ -136,7 +140,7 @@ def _split_explicit_along_major(
     dev = field.means.device
     Rm = quat_to_rotmat(field.quats.data[sp_idx])
     sc_sp = sc_cur[sp_idx]
-    major_ax = sc_sp.argmax(dim=-1)
+    major_ax = sc_sp[:, :2].argmax(dim=-1) if is_2dgs else sc_sp.argmax(dim=-1)
     ar_sp = torch.arange(n_sp, device=dev)
     local_off = torch.zeros_like(sc_sp)
     local_off[ar_sp, major_ax] = float(offset_frac) * sc_sp[ar_sp, major_ax]
@@ -146,9 +150,15 @@ def _split_explicit_along_major(
     field.means.data[sp_idx] = orig_m - world_off
     log_m = math.log(float(scale_mult))
     if uniform_shrink:
-        field.log_scales.data[sp_idx] = (field.log_scales.data[sp_idx] + log_m).clamp_min(-9.0)
+        if is_2dgs:
+            field.log_scales.data[sp_idx, :2] = (field.log_scales.data[sp_idx, :2] + log_m).clamp_min(-9.0)
+            field.log_scales.data[sp_idx, 2] = torch.minimum(field.log_scales.data[sp_idx, 0], field.log_scales.data[sp_idx, 1]) - 4.0
+        else:
+            field.log_scales.data[sp_idx] = (field.log_scales.data[sp_idx] + log_m).clamp_min(-9.0)
     else:
         field.log_scales.data[sp_idx, major_ax] = (field.log_scales.data[sp_idx, major_ax] + log_m).clamp_min(-9.0)
+        if is_2dgs:
+            field.log_scales.data[sp_idx, 2] = torch.minimum(field.log_scales.data[sp_idx, 0], field.log_scales.data[sp_idx, 1]) - 4.0
     reset_adam_rows(opt, old_per_g, sp_idx)
 
     add_m, add_q, add_s, add_o, add_dc, add_rest = add_lists
@@ -250,8 +260,10 @@ def apply_unified_growth_step(
     app_conflict_thresh: float = 0.35,
     interior_bounds: tuple[Tensor, Tensor] | None = None,
     halo_bounds: tuple[Tensor, Tensor] | None = None,
+    is_2dgs: bool = False,
+    adaptive_growth: bool = True,
 ) -> dict[str, int]:
-    """Unified JSTP conflict-attribution + 3DGS-MCMC relocation, surfel-safe needle split & quota growth."""
+    """Unified JSTP conflict-attribution + error-driven adaptive 2DGS/3DGS growth, surfel-safe needle split & Adam preservation."""
     signals = classify_conflict_signals(
         pos_vec_acc, pos_abs_acc, sh_vec_acc, sh_abs_acc, vis_counts,
         pos_grad_thresh=pos_grad_thresh, conflict_thresh=app_conflict_thresh,
@@ -276,7 +288,7 @@ def apply_unified_growth_step(
     log_s = field.log_scales.data.clamp(-10.0, 4.5)
     op = torch.sigmoid(field.opacity_logits.data.reshape(-1).clamp(-8.0, 8.0))
     scales = torch.exp(log_s)
-    scales_max = scales.max(dim=-1).values
+    scales_max = scales[:, :2].max(dim=-1).values if is_2dgs else scales.max(dim=-1).values
 
     sp_w: Tensor | None = None
     hal_min = hal_max = None
@@ -306,10 +318,10 @@ def apply_unified_growth_step(
     # 1. Binomial relocation of dead/oversized Gaussians strictly onto VISIBLY OBSERVED live parents
     if n_reloc > 0 and live_idx.numel() > 0:
         base_live = vis_live_idx if vis_live_idx.numel() >= min(16, int(live_idx.numel())) else live_idx
-        hi_live = base_live[op[base_live] >= 0.35]
+        hi_live = base_live[op[base_live] >= 0.45]
         pool_live = hi_live if hi_live.numel() >= min(base_live.numel(), max(64, n_reloc)) else base_live
         g_live_mean = geom_score[pool_live].mean().clamp_min(1e-6)
-        w_live = (0.50 * op[pool_live].pow(2) + 0.50 * (geom_score[pool_live] / g_live_mean).clamp(max=8.0)).clamp_min(1e-4)
+        w_live = (0.40 * op[pool_live].pow(2) + 0.60 * (geom_score[pool_live] / g_live_mean).clamp(max=8.0)).clamp_min(1e-4)
         if sp_w is not None:
             w_live = (w_live * sp_w[pool_live]).clamp_min(1e-6)
         sampled_local = torch.multinomial(w_live, n_reloc, replacement=(n_reloc > pool_live.numel()))
@@ -321,10 +333,12 @@ def apply_unified_growth_step(
         o_old_p = op[parent_idx]
         s_old_p = torch.exp(field.log_scales.data[parent_idx].clamp(-10.0, 4.5))
         o_bin_p, s_new_p = compute_binomial_relocation_state(o_old_p, s_old_p, ratios)
-        o_floor_p = torch.minimum(o_old_p, torch.full_like(o_old_p, 0.38))
+        o_floor_p = torch.minimum(o_old_p, torch.full_like(o_old_p, 0.50 if is_2dgs else 0.42))
         o_new_p = torch.maximum(o_bin_p, o_floor_p)
         floored_p = (o_new_p > o_bin_p + 1e-4).unsqueeze(-1)
         s_new_p = torch.where(floored_p, torch.minimum(s_new_p, 0.80 * s_old_p), s_new_p)
+        if is_2dgs:
+            s_new_p[:, 2] = torch.minimum(s_new_p[:, 0], s_new_p[:, 1]) * 0.0183
 
         field.opacity_logits.data[parent_idx] = torch.logit(o_new_p.clamp(0.004, 0.995)).unsqueeze(-1)
         field.log_scales.data[parent_idx] = torch.log(s_new_p.clamp_min(1e-7)).clamp(-10.0, 4.5)
@@ -340,12 +354,18 @@ def apply_unified_growth_step(
         op_work[dead_idx] = op_work[child_src]
         reset_adam_rows(opt, old_per_g, dead_idx)
 
-    # 2a. Surfel-safe anisotropic needle splitting (`s_max / s_mid` targets true 1D needles; `s_max / s_min` only guards >32x degenerate billboards)
+    # 2a. Surfel-safe anisotropic needle splitting
     sc_cur = torch.exp(field.log_scales.data.clamp(-10.0, 4.5))
-    sc_sorted = sc_cur.sort(dim=-1).values
-    s_min_cur, s_mid_cur, s_max_cur = sc_sorted[:, 0].clamp_min(1e-8), sc_sorted[:, 1].clamp_min(1e-8), sc_sorted[:, 2]
-    aspect_needle = s_max_cur / s_mid_cur
-    aspect_flat = s_max_cur / s_min_cur
+    if is_2dgs:
+        s_max_cur = torch.maximum(sc_cur[:, 0], sc_cur[:, 1])
+        s_mid_cur = torch.minimum(sc_cur[:, 0], sc_cur[:, 1]).clamp_min(1e-8)
+        aspect_needle = s_max_cur / s_mid_cur
+        aspect_flat = aspect_needle
+    else:
+        sc_sorted = sc_cur.sort(dim=-1).values
+        s_min_cur, s_mid_cur, s_max_cur = sc_sorted[:, 0].clamp_min(1e-8), sc_sorted[:, 1].clamp_min(1e-8), sc_sorted[:, 2]
+        aspect_needle = s_max_cur / s_mid_cur
+        aspect_flat = s_max_cur / s_min_cur
     billboard_ratio = max(32.0, 4.0 * float(needle_split_ratio))
 
     add_m, add_q, add_s, add_o, add_dc, add_rest = [], [], [], [], [], []
@@ -355,78 +375,104 @@ def apply_unified_growth_step(
     already_split = torch.zeros(n_orig, dtype=torch.bool, device=dev)
     room_total = max(0, int(max_gaussians) - n_orig)
     if needle_split_ratio > 0.0:
-        is_bad_shape = (aspect_needle > float(needle_split_ratio)) | (aspect_flat > billboard_ratio)
+        is_bad_shape = (aspect_needle > float(needle_split_ratio)) | ((not is_2dgs) and (aspect_flat > billboard_ratio))
         needle_idx = (is_bad_shape & (s_max_cur > 1e-4 * float(ext)) & (op_work >= float(dead_opacity)) & vis_ok).nonzero(as_tuple=False).squeeze(-1)
         if needle_idx.numel() > 0:
             if needle_idx.numel() > 1:
-                score_n = torch.maximum(aspect_needle[needle_idx], aspect_flat[needle_idx] / 4.0)
+                score_n = aspect_needle[needle_idx] if is_2dgs else torch.maximum(aspect_needle[needle_idx], aspect_flat[needle_idx] / 4.0)
                 needle_idx = needle_idx[torch.argsort(score_n, descending=True)]
             if room_total > 0:
                 sp_idx = needle_idx[: min(int(needle_idx.numel()), room_total, max(64, n_orig // 12))]
                 n_split += _split_explicit_along_major(
-                    field, opt, old_per_g, sp_idx, sc_cur, offset_frac=0.45, scale_mult=0.55, uniform_shrink=False, add_lists=add_lists
+                    field, opt, old_per_g, sp_idx, sc_cur, offset_frac=0.45, scale_mult=0.55, uniform_shrink=False, is_2dgs=is_2dgs, add_lists=add_lists
                 )
                 already_split[sp_idx] = True
             rem_needles = needle_idx[n_split:]
             if rem_needles.numel() > 0:
-                extreme = rem_needles[(aspect_needle[rem_needles] > max(9.0, float(needle_split_ratio) * 1.05)) | (aspect_flat[rem_needles] > billboard_ratio * 1.1)]
+                extreme = rem_needles[(aspect_needle[rem_needles] > max(9.0, float(needle_split_ratio) * 1.05)) | ((not is_2dgs) and (aspect_flat[rem_needles] > billboard_ratio * 1.1))]
                 if extreme.numel() > 0:
-                    ex_ax = sc_cur[extreme].argmax(dim=-1)
+                    ex_ax = sc_cur[extreme, :2].argmax(dim=-1) if is_2dgs else sc_cur[extreme].argmax(dim=-1)
                     field.log_scales.data[extreme, ex_ax] = (field.log_scales.data[extreme, ex_ax] + math.log(0.70)).clamp_min(-9.0)
 
-    # 2b. Large high-gradient blurry blob splitting (excluding appearance-only conflict splats)
+    # 2b. High-gradient large-surface splitting (sharper detail & solid opacity, excluding appearance-only conflict splats)
     room_blob = max(0, int(max_gaussians) - n_orig - n_split)
+    split_size_thresh = (0.015 if adaptive_growth else 0.05) * float(ext)
     if room_blob // 2 > 0 and n_orig > 0:
         blob_idx = (
-            (~already_split) & (~app_only) & vis_ok & (s_max_cur > 0.05 * float(ext)) & (avg_pos_abs > float(pos_grad_thresh)) & (op_work >= float(dead_opacity))
+            (~already_split) & (~app_only) & vis_ok & (s_max_cur > split_size_thresh) & (avg_pos_abs >= float(pos_grad_thresh)) & (op_work >= float(dead_opacity))
         ).nonzero(as_tuple=False).squeeze(-1)
         if blob_idx.numel() > 0:
             if blob_idx.numel() > 1:
                 blob_idx = blob_idx[torch.argsort(geom_score[blob_idx] * s_max_cur[blob_idx], descending=True)]
-            bl_idx = blob_idx[: min(int(blob_idx.numel()), room_blob // 2, max(16, n_orig // 16))]
+            bl_cap = max(32, n_orig // (8 if adaptive_growth else 16))
+            bl_idx = blob_idx[: min(int(blob_idx.numel()), room_blob // 2, bl_cap)]
             n_split += _split_explicit_along_major(
-                field, opt, old_per_g, bl_idx, sc_cur, offset_frac=0.40, scale_mult=0.625, uniform_shrink=True, add_lists=add_lists
+                field, opt, old_per_g, bl_idx, sc_cur, offset_frac=0.40, scale_mult=0.625, uniform_shrink=True, is_2dgs=is_2dgs, add_lists=add_lists
             )
             already_split[bl_idx] = True
 
-    # 3. Schedule-aware JSTP-weighted quota growth strictly from VISIBLY OBSERVED Gaussians (zero unseen ghost cloning!)
+    # 3. Error/gradient-driven adaptive cloning (no blind r_needed quota flooding -> solid high-opacity surfaces & fast training!)
     room_grow = max(0, int(max_gaussians) - n_orig - n_split)
     n_grow = 0
-    vis_grow_pool = (vis_ok & (op_work >= float(dead_opacity))).nonzero(as_tuple=False).squeeze(-1)
-    if room_grow > 0 and vis_grow_pool.numel() > 0:
-        rem_events = max(1, (int(adc_until_step) - int(step)) // max(1, int(adc_interval)) + 1)
-        rem_eff = max(1, int(math.ceil(0.8 * float(rem_events))))
-        cur_total = max(1, n_orig + n_split)
-        r_needed = (float(max_gaussians) / float(cur_total)) ** (1.0 / float(rem_eff)) - 1.0
-        target_grow = max(1, int(math.ceil(float(cur_total) * max(float(growth_ratio), r_needed))))
+    if room_grow > 0 and n_orig > 0:
+        if adaptive_growth:
+            hi_grad_mask = (~already_split) & vis_ok & (op_work >= float(dead_opacity)) & (avg_pos_abs >= float(pos_grad_thresh))
+            elig_idx = hi_grad_mask.nonzero(as_tuple=False).squeeze(-1)
+            step_cap = max(64, int(math.ceil(float(n_orig) * max(0.15, float(growth_ratio)))))
+            if elig_idx.numel() == 0 and n_orig < int(0.25 * float(max_gaussians)):
+                vis_live_g = ((~already_split) & vis_ok & (op_work >= float(dead_opacity))).nonzero(as_tuple=False).squeeze(-1)
+                if vis_live_g.numel() > 0:
+                    elig_idx = vis_live_g
+                    step_cap = max(1, int(math.ceil(float(n_orig) * min(0.08, float(growth_ratio)))))
+            n_grow = min(room_grow, int(elig_idx.numel()), step_cap)
+        else:
+            vis_grow_pool = (vis_ok & (op_work >= float(dead_opacity))).nonzero(as_tuple=False).squeeze(-1)
+            if vis_grow_pool.numel() > 0:
+                rem_events = max(1, (int(adc_until_step) - int(step)) // max(1, int(adc_interval)) + 1)
+                rem_eff = max(1, int(math.ceil(0.8 * float(rem_events))))
+                cur_total = max(1, n_orig + n_split)
+                r_needed = (float(max_gaussians) / float(cur_total)) ** (1.0 / float(rem_eff)) - 1.0
+                target_grow = max(1, int(math.ceil(float(cur_total) * max(float(growth_ratio), r_needed))))
+                hi_vis = vis_grow_pool[op_work[vis_grow_pool] >= 0.30]
+                elig_idx = hi_vis if hi_vis.numel() >= min(vis_grow_pool.numel(), max(64, target_grow)) else vis_grow_pool
+                n_grow = min(room_grow, int(elig_idx.numel()), target_grow)
+            else:
+                elig_idx = vis_grow_pool
 
-        hi_vis = vis_grow_pool[op_work[vis_grow_pool] >= 0.30]
-        elig_idx = hi_vis if hi_vis.numel() >= min(vis_grow_pool.numel(), max(64, target_grow)) else vis_grow_pool
-        # Never sample with replacement onto the same parent (prevents 3x-6x multi-cloning opacity collapse to 0.38!)
-        n_grow = min(room_grow, int(elig_idx.numel()), target_grow)
         if n_grow > 0:
             g_mean = geom_score[elig_idx].mean().clamp_min(1e-6)
-            w_elig = (0.35 * op_work[elig_idx].pow(2) + 0.65 * (geom_score[elig_idx] / g_mean).clamp(max=8.0)).clamp_min(1e-4)
+            w_elig = (0.25 * op_work[elig_idx].pow(2) + 0.75 * (geom_score[elig_idx] / g_mean).clamp(max=8.0)).clamp_min(1e-4)
             if sp_w is not None:
                 w_elig = (w_elig * sp_w[elig_idx]).clamp_min(1e-6)
             grow_idx = elig_idx[torch.multinomial(w_elig, n_grow, replacement=False)]
-            extra_g = torch.bincount(grow_idx, minlength=n_orig)
-            touched_g = (extra_g > 0).nonzero(as_tuple=False).squeeze(-1)
-            ratios_g = 1 + extra_g[touched_g]
 
-            o_old_g = op_work[touched_g]
-            s_old_g = torch.exp(field.log_scales.data[touched_g].clamp(-10.0, 4.5))
-            o_bin_g, s_new_g = compute_binomial_relocation_state(o_old_g, s_old_g, ratios_g)
-            o_floor_g = torch.minimum(o_old_g, torch.full_like(o_old_g, 0.38))
-            o_new_g = torch.maximum(o_bin_g, o_floor_g)
-            # When opacity hits floor (so optical depth wasn't reduced by binomial law), shrink cloned scales cleanly to sharpen detail!
-            floored_g = (o_new_g > o_bin_g + 1e-4).unsqueeze(-1)
-            s_new_g = torch.where(floored_g, torch.minimum(s_new_g, 0.80 * s_old_g), s_new_g)
-            field.opacity_logits.data[touched_g] = torch.logit(o_new_g.clamp(0.004, 0.995)).unsqueeze(-1)
-            field.log_scales.data[touched_g] = torch.log(s_new_g.clamp_min(1e-7)).clamp(-10.0, 4.5)
+            if adaptive_growth:
+                o_old_g = op_work[grow_idx]
+                o_new_g = torch.where(o_old_g > 0.55, (0.88 * o_old_g).clamp(0.50, 0.995), o_old_g.clamp(0.004, 0.995))
+                field.opacity_logits.data[grow_idx] = torch.logit(o_new_g).unsqueeze(-1)
+                if is_2dgs:
+                    field.log_scales.data[grow_idx, :2] = (field.log_scales.data[grow_idx, :2] + math.log(0.82)).clamp(-10.0, 4.5)
+                    field.log_scales.data[grow_idx, 2] = torch.minimum(field.log_scales.data[grow_idx, 0], field.log_scales.data[grow_idx, 1]) - 4.0
+                else:
+                    field.log_scales.data[grow_idx] = (field.log_scales.data[grow_idx] + math.log(0.82)).clamp(-10.0, 4.5)
+            else:
+                extra_g = torch.bincount(grow_idx, minlength=n_orig)
+                touched_g = (extra_g > 0).nonzero(as_tuple=False).squeeze(-1)
+                ratios_g = 1 + extra_g[touched_g]
+                o_old_g = op_work[touched_g]
+                s_old_g = torch.exp(field.log_scales.data[touched_g].clamp(-10.0, 4.5))
+                o_bin_g, s_new_g = compute_binomial_relocation_state(o_old_g, s_old_g, ratios_g)
+                o_floor_g = torch.minimum(o_old_g, torch.full_like(o_old_g, 0.38))
+                o_new_g = torch.maximum(o_bin_g, o_floor_g)
+                floored_g = (o_new_g > o_bin_g + 1e-4).unsqueeze(-1)
+                s_new_g = torch.where(floored_g, torch.minimum(s_new_g, 0.80 * s_old_g), s_new_g)
+                field.opacity_logits.data[touched_g] = torch.logit(o_new_g.clamp(0.004, 0.995)).unsqueeze(-1)
+                field.log_scales.data[touched_g] = torch.log(s_new_g.clamp_min(1e-7)).clamp(-10.0, 4.5)
 
             sc_grow = torch.exp(field.log_scales.data[grow_idx].clamp(-10.0, 4.5))
-            jitter = _quat_rotate_vec(field.quats.data[grow_idx], 0.15 * sc_grow * torch.randn_like(sc_grow))
+            if is_2dgs:
+                sc_grow = torch.stack((sc_grow[:, 0], sc_grow[:, 1], 0.05 * torch.minimum(sc_grow[:, 0], sc_grow[:, 1])), dim=-1)
+            jitter = _quat_rotate_vec(field.quats.data[grow_idx], 0.18 * sc_grow * torch.randn_like(sc_grow))
             add_m.append(field.means.data[grow_idx] + jitter)
             add_q.append(field.quats.data[grow_idx])
             add_s.append(field.log_scales.data[grow_idx])

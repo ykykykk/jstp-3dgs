@@ -46,9 +46,10 @@ def _extract_boundary_halo_cpu(
     means_global_max: Tensor,
     *,
     halo_ratio: float,
-    max_halo_splats: int = 120_000,
+    max_halo_splats: int = 48_000,
+    is_2dgs: bool = False,
 ) -> dict[str, Tensor]:
-    """Extract refined interior Gaussians near a block's faces for high-res Halo Sync with neighboring blocks."""
+    """Extract clean, non-oversized refined interior Gaussians near a block's faces for fast Halo Sync."""
     m = baked_int["means"]
     n = int(m.size(0))
     if n == 0:
@@ -66,10 +67,19 @@ def _extract_boundary_halo_cpu(
         if float(blk.interior_max[ax].item()) < 1e8:
             near_face |= (blk.interior_max[ax] - m[:, ax]) <= band[ax]
 
-    idx = near_face.nonzero(as_tuple=False).squeeze(-1)
+    # Strictly filter out giant sky/overdraw blobs & near-invisible fog before syncing into neighbor blocks!
+    sc_all = torch.exp(baked_int["log_scales"].float().clamp(-10.0, 4.5))
+    s_max = sc_all[:, :2].max(dim=-1).values if is_2dgs else sc_all.max(dim=-1).values
+    s_med = float(s_max.median().item()) if n > 0 else 0.05
+    max_halo_s = max(0.08, 8.0 * s_med)
+    op_all = torch.sigmoid(baked_int["opacity_logits"].reshape(-1).float())
+    clean_face = near_face & (s_max <= max_halo_s) & (op_all >= 0.12)
+    idx = clean_face.nonzero(as_tuple=False).squeeze(-1)
+    if idx.numel() == 0:
+        idx = (near_face & (s_max <= max(0.25, 16.0 * s_med))).nonzero(as_tuple=False).squeeze(-1)
     if idx.numel() > max_halo_splats:
-        # Prefer highest-opacity boundary splats when capping halo transfer size
-        op = torch.sigmoid(baked_int["opacity_logits"].reshape(-1)[idx])
+        # Prefer highest-opacity crisp boundary splats when capping halo transfer size
+        op = op_all[idx]
         idx = idx[torch.topk(op, k=max_halo_splats).indices]
 
     sh_dc = baked_int["sh_dc"][idx]
@@ -340,8 +350,11 @@ class SpatialBlockEngine:
                     for k in ctx_parts:
                         ctx_parts[k].append(hd[k])
                 if coarse_baked is not None and coarse_sh_all is not None:
-                    # Keep coarse scaffold everywhere outside active trainable splats AND outside finished neighbor interiors
-                    coarse_ctx_mask = (~active_mask) & (~superseded_mask)
+                    # Keep clean (non-oversized) coarse scaffold everywhere outside active trainable splats AND outside finished neighbor interiors
+                    cs_sc = torch.exp(coarse_baked["log_scales"].float().clamp(-10.0, 4.5))
+                    cs_smax = cs_sc[:, :2].max(dim=-1).values if getattr(self.cfg, "surface_mode", "3dgs") == "2dgs" else cs_sc.max(dim=-1).values
+                    cs_med = float(cs_smax.median().item()) if cs_smax.numel() > 0 else 0.05
+                    coarse_ctx_mask = (~active_mask) & (~superseded_mask) & (cs_smax <= max(0.15, 10.0 * cs_med))
                     if coarse_ctx_mask.any():
                         ctx_parts["means"].append(coarse_baked["means"][coarse_ctx_mask])
                         ctx_parts["quats"].append(coarse_baked["quats"][coarse_ctx_mask])
@@ -411,9 +424,12 @@ class SpatialBlockEngine:
 
             baked_int = local_field.extract_interior_baked(blk.interior_min, blk.interior_max, chunk_size=65536)
             save_standard_ply(shard_p, baked_int)
-            # Save compact high-res boundary halo for downstream snake-ordered neighbor blocks
+            # Save compact, scale-sanitized high-res boundary halo for downstream snake-ordered neighbor blocks
             halo_cache = _extract_boundary_halo_cpu(
-                baked_int, blk, means_g_min, means_g_max, halo_ratio=self.cfg.block_halo_ratio
+                baked_int, blk, means_g_min, means_g_max,
+                halo_ratio=self.cfg.block_halo_ratio,
+                max_halo_splats=int(getattr(self.cfg, "halo_max_splats_per_neighbor", 48_000)),
+                is_2dgs=(getattr(self.cfg, "surface_mode", "3dgs") == "2dgs"),
             )
             h_tmp = halo_p.with_name(halo_p.name + ".tmp")
             torch.save(halo_cache, h_tmp)
