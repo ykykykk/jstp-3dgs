@@ -9,7 +9,7 @@ from ..config import get_preset_config
 from ..core.data import ImageItem, ImageSet
 from ..core.geometry import se3_exp
 from ..core.jstp_priors import SceneScaleCalibration
-from ..field import ExplicitGaussianField, load_standard_ply
+from ..field import AnchorLatentGaussianField, ExplicitGaussianField, load_standard_ply
 from ..train import (
     SceneTrainer,
     _gsplat_available,
@@ -56,10 +56,11 @@ def test_renderer_autograd_chunk_and_gsplat_parity(dev: torch.device) -> None:
     for p in (means, quats, ls, op, sh, xi, out.means2d):
         assert p.grad is not None and torch.isfinite(p.grad).all() and float(p.grad.abs().sum().item()) > 0.0
 
-    # Depth-chunk invariance
+    # Depth-chunk invariance (Ampere/Ada TF32 matmul uses 10-bit mantissa -> ~3e-4 vs 6e-8 in strict FP32)
     o1 = render_gaussians(means.detach(), quats.detach(), ls.detach(), op.detach(), sh.detach(), torch.eye(4, device=dev), K, w, h, depth_chunk=1, backend="torch_tile")
     o2 = render_gaussians(means.detach(), quats.detach(), ls.detach(), op.detach(), sh.detach(), torch.eye(4, device=dev), K, w, h, depth_chunk=8, backend="torch_tile")
-    assert float((o1.rgb - o2.rgb).abs().max().item()) < 1e-5
+    chunk_tol = 1e-3 if (dev.type == "cuda" and torch.backends.cuda.matmul.allow_tf32) else 1e-5
+    assert float((o1.rgb - o2.rgb).abs().max().item()) < chunk_tol
 
     if _gsplat_available(dev):
         par = check_gsplat_parity()
@@ -74,13 +75,13 @@ def test_unified_growth_binomial_surfel_safe_and_adam(dev: torch.device) -> None
     o_new, s_new = compute_binomial_relocation_state(o_old, s_old, torch.tensor([2, 3], device=dev))
     assert (o_new < o_old).all() and (s_new < s_old).all() and torch.isfinite(s_new).all()
 
-    # Surfel-safe growth: flat surfel must NOT be split as needle, while true needle IS split
+    # Surfel-safe growth: thin 16:16:1 flat surfel must NOT be split as needle, while true 100:2:1 needle IS split
     n = 32
     m = torch.randn(n, 3, device=dev) * 0.5 + torch.tensor([0.0, 0.0, 3.0], device=dev)
     q = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=dev).expand(n, 4).clone()
     ls = torch.full((n, 3), -2.5, device=dev)
-    ls[0] = torch.log(torch.tensor([0.02, 0.08, 0.08], device=dev))   # clean 4:4:1 surface disk (s_max/s_min = 4.0 <= 8.0)
-    ls[1] = torch.log(torch.tensor([0.001, 0.002, 0.10], device=dev))  # extreme needle (s_max/s_min = 100.0 > 8.0)
+    ls[0] = torch.log(torch.tensor([0.005, 0.08, 0.08], device=dev))   # clean 16:16:1 surface disk (s_max/s_mid=1.0)
+    ls[1] = torch.log(torch.tensor([0.001, 0.002, 0.10], device=dev))  # extreme 1D needle (s_max/s_mid=50.0 > 8.0)
     op = torch.full((n, 1), 1.5, device=dev)
     op[2] = -6.0  # dead splat -> relocated
     ef = ExplicitGaussianField(m, q, ls, op, torch.zeros((n, 1, 3), device=dev), num_views=2, init_focal=64.0, sh_degree=1).to(dev)
@@ -106,13 +107,50 @@ def test_unified_growth_binomial_surfel_safe_and_adam(dev: torch.device) -> None
         adc_until_step=40,
     )
     assert res["relocated"] == 1 and res["split"] == 1 and ef.num_gaussians > n
-    # Clean 4:4:1 disk at index 0 must NOT be split (s_max/s_min <= 4.1), while extreme needle at index 1 was shrunk along major axis!
+    # Clean 16:16:1 disk at index 0 must NOT be split (s_max/s_mid == 1.0), while extreme needle at index 1 was shrunk along major axis!
     s0 = torch.exp(ef.log_scales.data[0]).sort().values
     s1 = torch.exp(ef.log_scales.data[1]).sort().values
-    assert float((s0[2] / s0[0]).item()) < 4.2 and float((s1[2] / s1[1]).item()) < 35.0
+    assert float((s0[2] / s0[1]).item()) < 1.2 and float((s1[2] / s1[1]).item()) < 35.0
     # Adam state must match resized parameters cleanly
     for p in ef.per_gaussian_parameters():
         assert opt.state[p]["exp_avg"].size(0) == ef.num_gaussians
+
+    # Regression guard: invisible behind-wall ghosts (vis_counts == 0, op == 0.60) MUST NEVER be cloned or relocated onto!
+    n2 = 40
+    m2 = torch.zeros((n2, 3), device=dev)
+    m2[:20, 0] = 0.0   # visible cluster
+    m2[20:, 0] = 50.0  # unseen ghost cluster
+    op2 = torch.full((n2, 1), 0.4, device=dev)  # sigmoid(0.4) ~ 0.60
+    op2[0] = -6.0  # dead splat to relocate
+    vis2 = torch.zeros(n2, device=dev)
+    vis2[:20] = 5.0
+    ef_g = ExplicitGaussianField(
+        m2, torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=dev).expand(n2, 4).clone(),
+        torch.full((n2, 3), -2.5, device=dev), op2, torch.zeros((n2, 1, 3), device=dev),
+        num_views=2, init_focal=64.0, sh_degree=0,
+    ).to(dev)
+    opt_g = torch.optim.Adam(ef_g.per_gaussian_parameters(), lr=1e-3)
+    res_g = apply_unified_growth_step(
+        ef_g, opt_g,
+        pos_vec_acc=torch.zeros((n2, 2), device=dev),
+        pos_abs_acc=torch.where(vis2 > 0, torch.full((n2,), 1e-3, device=dev), torch.zeros(n2, device=dev)),
+        sh_vec_acc=torch.zeros((n2, 3), device=dev),
+        sh_abs_acc=torch.zeros(n2, device=dev),
+        vis_counts=vis2,
+        max_scale_allowed=torch.full((n2,), 5.0, device=dev),
+        max_gaussians=80,
+        dead_opacity=0.05,
+        growth_ratio=0.30,
+        needle_split_ratio=8.0,
+        ext=1.0,
+        step=10,
+        adc_interval=10,
+        adc_until_step=30,
+    )
+    assert res_g["cloned"] > 0 and res_g["relocated"] == 1
+    # All newly added Gaussians & relocated dead splat must lie strictly in the visible x~0 cluster, ZERO in x=50 ghosts!
+    assert int((ef_g.means.data[n2:, 0] > 25.0).sum().item()) == 0, "Invisible ghosts were cloned!"
+    assert float(ef_g.means.data[0, 0].item()) < 25.0, "Dead splat was relocated onto invisible ghost!"
 
 
 def test_trainer_geometry_lock_track_anchor_and_resume(dev: torch.device) -> None:
@@ -165,6 +203,55 @@ def test_trainer_geometry_lock_track_anchor_and_resume(dev: torch.device) -> Non
     assert float(ef.opacity_logits.grad[:8].abs().sum().item()) > 0.0
 
 
+def test_refine_poses_and_anchor_latent_training(dev: torch.device) -> None:
+    imgs, m_gt, q_gt, ls_gt, op_gt, sh_gt, poses, K = _make_render_scene(dev, n_views=6)
+    cal = SceneScaleCalibration().to(dev)
+    cal.fit_from_seed(torch.zeros((2, 3), device=dev), m_gt)
+
+    # 1. --refine-poses (freeze_cameras=False) with 2D-3D track anchors: cameras refine safely without runaway drift
+    ef = ExplicitGaussianField(m_gt.clone(), q_gt.clone(), ls_gt.clone(), op_gt.clone(), sh_gt.clone(), num_views=6, init_focal=64.0, sh_degree=0).to(dev)
+    anchors = {}
+    for i, T in enumerate(poses):
+        T_init = T if i == 0 else (se3_exp(torch.tensor([0.02, -0.02, 0.01, 0.02, -0.01, 0.02], device=dev)) @ T)
+        ef.set_view_pose_w2c(i, T_init)
+        pc = m_gt[:16] @ T[:3, :3].t() + T[:3, 3]
+        uv = (pc[:, :2] / pc[:, 2:3]) * 64.0 + torch.tensor([32.0, 24.0], device=dev)
+        anchors[i] = (m_gt[:16].cpu(), uv.cpu())
+    rot_init = ef.cam_rotvec.detach().clone()
+    cfg_ref = get_preset_config("smoke").with_overrides(
+        consolidation_steps=20, adc_interval=10, adc_until_step=16, max_gaussians=80, sh_degree=0, holdout_every=0,
+        freeze_cameras=False, track_anchor_weight=0.2,
+    )
+    rep_ref = SceneTrainer(cfg_ref).consolidate(ef, imgs, cal, admitted_views=list(range(6)), anchor_view=0, track_anchors=anchors)
+    assert not rep_ref.cameras_frozen
+    # Anchor view 0 must stay locked while non-anchor cameras refine cleanly under track_anchor_weight
+    assert float((ef.cam_rotvec.detach()[0] - rot_init[0]).abs().max().item()) < 1e-6
+    delta_non_anc = float((ef.cam_rotvec.detach()[1:] - rot_init[1:]).abs().max().item())
+    assert 1e-5 < delta_non_anc < 0.25, f"Unexpected pose refinement delta={delta_non_anc}"
+
+    # 2. End-to-end AnchorLatentGaussianField training + checkpoint resume + bake parity
+    af = AnchorLatentGaussianField(
+        m_gt + 0.03 * torch.randn_like(m_gt), q_gt, ls_gt, torch.zeros_like(op_gt), sh_gt * 0.5,
+        num_views=6, init_focal=64.0, sh_degree=1, k_children=4,
+    ).to(dev)
+    for i, T in enumerate(poses):
+        af.set_view_pose_w2c(i, T)
+    cfg_a = get_preset_config("smoke").with_overrides(
+        field_type="anchor_latent", consolidation_steps=16, adc_interval=8, adc_until_step=12,
+        max_gaussians=256, sh_degree=1, holdout_every=0, ckpt_interval=8, resume=True,
+    )
+    with tempfile.TemporaryDirectory() as td:
+        ck_a = Path(td) / "anchor_ckpt.pt"
+        SceneTrainer(cfg_a).consolidate(af, imgs, cal, admitted_views=list(range(6)), ckpt_path=ck_a, max_steps_stop=8, stage2_reproj_px=0.3)
+        assert ck_a.is_file()
+        rep_a = SceneTrainer(cfg_a).consolidate(af, imgs, cal, admitted_views=list(range(6)), ckpt_path=ck_a, stage2_reproj_px=0.3)
+    assert rep_a.train_psnr > 16.0 and af.num_gaussians >= 48
+    ef_b = af.bake_to_explicit()
+    r1 = render_gaussians(*af.render_attributes(), poses[0], K, 64, 48, sh_degree=1).rgb
+    r2 = render_gaussians(*ef_b.render_attributes(), poses[0], K, 64, 48, sh_degree=1).rgb
+    assert float((r1 - r2).abs().max().item()) < 1e-5
+
+
 def test_spatial_block_engine_halo_sync(dev: torch.device) -> None:
     imgs, m_gt, q_gt, ls_gt, op_gt, sh_gt, poses, _ = _make_render_scene(dev, n_views=6)
     cal = SceneScaleCalibration().to(dev)
@@ -177,17 +264,35 @@ def test_spatial_block_engine_halo_sync(dev: torch.device) -> None:
         consolidation_steps=12, adc_interval=6, adc_until_step=10, sh_degree=1, resume=True,
     )
     with tempfile.TemporaryDirectory() as td:
-        rep, ply_p = SpatialBlockEngine(cfg_b).consolidate_blocks(ef, imgs, cal, admitted_views=list(range(6)), out_dir=Path(td), stage2_reproj_px=0.35)
+        # Pause cleanly after 1 block (--stop-after-blocks 1), then resume to finish block 2 + merge
+        rep_p, ply_p0 = SpatialBlockEngine(cfg_b).consolidate_blocks(
+            ef, imgs, cal, admitted_views=list(range(6)), out_dir=Path(td), stage2_reproj_px=0.35, stop_after_blocks=1
+        )
+        assert rep_p.num_blocks_merged == 0 and str(ply_p0) in ("", ".")
+        rep, ply_p = SpatialBlockEngine(cfg_b).consolidate_blocks(
+            ef, imgs, cal, admitted_views=list(range(6)), out_dir=Path(td), stage2_reproj_px=0.35, stop_after_blocks=0
+        )
         assert ply_p.is_file() and rep.num_blocks_merged == 2 and rep.cameras_frozen
+        s0_p = Path(td) / "stage3_blocks" / "block_000.ply"
+        s1_p = Path(td) / "stage3_blocks" / "block_001.ply"
         assert (Path(td) / "stage3_blocks" / "block_000_halo.pt").is_file()
         assert (Path(td) / "stage3_blocks" / "block_001_halo.pt").is_file()
+        b0 = load_standard_ply(s0_p)
+        b1 = load_standard_ply(s1_p)
         loaded = load_standard_ply(ply_p)
-        assert loaded["means"].size(0) == rep.final_gaussians and rep.final_gaussians >= 40
+        assert loaded["means"].size(0) == rep.final_gaussians == (b0["means"].size(0) + b1["means"].size(0))
+        # Strict disjoint interior check: block_000 and block_001 bounding boxes must not overlap across the KD split axis!
+        if b0["means"].size(0) > 0 and b1["means"].size(0) > 0:
+            min0, max0 = b0["means"].min(dim=0).values, b0["means"].max(dim=0).values
+            min1, max1 = b1["means"].min(dim=0).values, b1["means"].max(dim=0).values
+            separated = bool(((max0 <= min1 + 1e-5) | (max1 <= min0 + 1e-5)).any().item())
+            assert separated, f"Block interiors overlap along all axes! b0=[{min0},{max0}] b1=[{min1},{max1}]"
 
 
 TESTS: list[tuple[str, object, bool]] = [
     ("train_renderer_autograd_chunk_parity", test_renderer_autograd_chunk_and_gsplat_parity, True),
     ("train_unified_growth_surfel_safe_adam", test_unified_growth_binomial_surfel_safe_and_adam, True),
     ("train_geometry_lock_track_anchor_resume", test_trainer_geometry_lock_track_anchor_and_resume, True),
+    ("train_refine_poses_and_anchor_latent", test_refine_poses_and_anchor_latent_training, True),
     ("train_block_engine_halo_sync", test_spatial_block_engine_halo_sync, True),
 ]

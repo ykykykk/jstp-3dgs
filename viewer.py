@@ -409,7 +409,8 @@ def check_viewer_vram_guard(
     if device.type != "cuda":
         return {"checked": False, "device": str(device)}
 
-    free_bytes, total_bytes = torch.cuda.mem_get_info(device)
+    cuda_idx = device.index if device.index is not None else torch.cuda.current_device()
+    free_bytes, total_bytes = torch.cuda.mem_get_info(cuda_idx)
     ply_bytes = int(p.stat().st_size)
     tot_n = total_splats if total_splats is not None else _infer_ply_vertex_count(p)
     eff_bytes = float(ply_bytes)

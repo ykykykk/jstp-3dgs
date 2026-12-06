@@ -107,6 +107,7 @@ class SpatialBlockEngine:
         anchor_view: int | None = None,
         stage2_reproj_px: float | None = None,
         track_anchors: dict[int, tuple[Tensor, Tensor]] | None = None,
+        stop_after_blocks: int = 0,
     ) -> tuple[ConsolidationReport, Path]:
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -255,6 +256,7 @@ class SpatialBlockEngine:
             else set()
         )
         finished_ids: set[int] = set(completed.keys())
+        blocks_trained_now = 0
 
         for seq_pos, blk in enumerate(ordered_blocks):
             shard_p = shards_dir / f"block_{blk.block_id:03d}.ply"
@@ -476,6 +478,47 @@ class SpatialBlockEngine:
             gc.collect()
             if dev.type == "cuda":
                 torch.cuda.empty_cache()
+
+            blocks_trained_now += 1
+            if int(stop_after_blocks) > 0 and blocks_trained_now >= int(stop_after_blocks) and len(finished_ids) < len(ordered_blocks):
+                print(
+                    f"[Stage 3/3 BlockPause] completed {len(finished_ids)}/{len(ordered_blocks)} blocks "
+                    f"(trained {blocks_trained_now} this run); pausing cleanly for external backup/resume.",
+                    flush=True,
+                )
+                nb_done = float(max(1, len(finished_ids)))
+                held_avg_p = round(sum(agg_stats["heldout_psnr_list"]) / len(agg_stats["heldout_psnr_list"]), 2) if agg_stats["heldout_psnr_list"] else None
+                held_al_p = round(sum(agg_stats["heldout_aligned_list"]) / len(agg_stats["heldout_aligned_list"]), 2) if agg_stats["heldout_aligned_list"] else None
+                return (
+                    ConsolidationReport(
+                        steps_run=self.cfg.consolidation_steps * len(finished_ids),
+                        rigid_lock_events=0,
+                        adc_events=agg_stats["adc_events"],
+                        geom_splits=agg_stats["geom_splits"],
+                        geom_clones=agg_stats["geom_clones"],
+                        pruned=agg_stats["pruned"],
+                        app_conflict_boosts=agg_stats["app_conflict_boosts"],
+                        reciprocal_trials=0,
+                        reciprocal_mutual_pulls=0,
+                        reciprocal_mutual_pushes=0,
+                        agem_projections=0,
+                        final_gaussians=sum(int(completed[k]["num_interior_gaussians"]) for k in completed),
+                        effective_bundle_count=1.0,
+                        train_psnr=round(agg_stats["psnr_sum"] / nb_done, 2),
+                        heldout_psnr=held_avg_p,
+                        heldout_psnr_pose_aligned=held_al_p,
+                        peak_vram_mb=round(agg_stats["peak_vram"], 1),
+                        mean_alpha=round(agg_stats["alpha_sum"] / nb_done, 4),
+                        num_blocks_merged=0,
+                        backend_used=agg_stats["backend_used"],
+                        history=[],
+                        batch_views=agg_stats["batch_views"],
+                        gpu_util_summary={},
+                        mcmc_relocated=agg_stats["mcmc_relocated"],
+                        cameras_frozen=True,
+                    ),
+                    Path(""),
+                )
 
         # Merge shards in deterministic block_id order
         ordered_shards = [shards_dir / f"block_{b.block_id:03d}.ply" for b in sorted(blocks, key=lambda x: x.block_id)]

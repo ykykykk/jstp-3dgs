@@ -145,11 +145,14 @@ def test_streaming_data_and_hardware_profile(dev: torch.device) -> None:
 
 def test_jstp_priors_surfel_needle_and_conflict(dev: torch.device) -> None:
     torch.manual_seed(4)
-    # Clean surface disks (4:4:1, s_max/s_min = 4.0 <= 6.0) have ZERO penalty; extreme needles & 50:50:1 razor pancakes get penalized!
-    disks = torch.log(torch.tensor([[0.025, 0.10, 0.10], [0.10, 0.025, 0.09]], device=dev))
+    # Surfel-safe needle suppression: thin 2D surface discs (16:16:1) incur ZERO penalty;
+    # true 1D needles (200:2:1) incur strong penalty; extreme 100:100:1 billboards trigger mild safety guard!
+    disks = torch.log(torch.tensor([[0.005, 0.08, 0.08], [0.08, 0.005, 0.08]], device=dev))
     assert float(needle_aspect_penalty(disks, max_aspect=6.0).item()) < 1e-6
-    needles = torch.log(torch.tensor([[0.001, 0.002, 0.20], [0.001, 0.10, 0.10]], device=dev))
+    needles = torch.log(torch.tensor([[0.001, 0.002, 0.20]], device=dev))
     assert float(needle_aspect_penalty(needles, max_aspect=6.0).item()) > 1.0
+    extreme_billboards = torch.log(torch.tensor([[0.001, 0.15, 0.15]], device=dev))
+    assert float(needle_aspect_penalty(extreme_billboards, max_aspect=6.0).item()) > 0.1
 
     # Near-camera floater suppression
     d_cam = torch.tensor([0.05, 2.5, 3.0], device=dev)

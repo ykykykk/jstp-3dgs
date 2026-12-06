@@ -116,13 +116,18 @@ class SceneScaleCalibration(nn.Module):
 
 
 def needle_aspect_penalty(log_scales: Tensor, *, max_aspect: float = 6.0) -> Tensor:
-    """Penalize extreme needles & giant razor-thin billboard pancakes (`s_max / s_min > max_aspect`) while preserving clean 6:6:1 surface disks."""
+    """Surfel-safe needle suppression: penalize 1D needles (`s_max / s_mid > max_aspect`) while preserving thin 2D surface discs.
+
+    Also applies a mild safety floor only on degenerate extreme billboards (`s_max / s_min > max(32, 5*max_aspect)`).
+    """
     if log_scales.numel() == 0:
         return log_scales.new_zeros(())
-    ls = log_scales.float()
-    log_aspect = ls.max(dim=-1).values - ls.min(dim=-1).values
-    excess = F.relu(log_aspect - math.log(max(1.5, float(max_aspect))))
-    return excess.square().mean()
+    ls_sorted = torch.sort(log_scales.float(), dim=-1).values
+    ls_min, ls_mid, ls_max = ls_sorted[..., 0], ls_sorted[..., 1], ls_sorted[..., 2]
+    needle_excess = F.relu((ls_max - ls_mid) - math.log(max(1.5, float(max_aspect))))
+    billboard_thresh = max(32.0, 5.0 * float(max_aspect))
+    flat_excess = F.relu((ls_max - ls_min) - math.log(billboard_thresh))
+    return needle_excess.square().mean() + 0.25 * flat_excess.square().mean()
 
 
 def near_camera_floater_penalty(

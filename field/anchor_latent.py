@@ -308,3 +308,55 @@ class AnchorLatentGaussianField(nn.Module):
         bmin, bmax = bbox_min.detach().cpu().view(1, 3), bbox_max.detach().cpu().view(1, 3)
         in_idx = ((m_cpu >= bmin) & (m_cpu < bmax)).all(dim=-1).nonzero(as_tuple=False).squeeze(-1)
         return {k: v.cpu()[in_idx] for k, v in baked.items()}
+
+    def checkpoint_payload_cpu(self) -> dict[str, Tensor]:
+        return {
+            "anchor_means": self.anchor_means.detach().cpu(),
+            "anchor_log_scales": self.anchor_log_scales.detach().cpu(),
+            "anchor_opacity_logits": self.anchor_opacity_logits.detach().cpu(),
+            "anchor_sh_dc": self.anchor_sh_dc.detach().cpu(),
+            "anchor_z": self.anchor_z.detach().cpu(),
+            "child_offsets": self.child_offsets.detach().cpu(),
+            "omega0": self.omega0.detach().cpu(),
+            "omega_P": self.omega_P.detach().cpu(),
+            "omega_Q": self.omega_Q.detach().cpu(),
+            "bundle_tau": self.bundle_tau.detach().cpu(),
+            "head_fc1_weight": self.head_fc1.weight.detach().cpu(),
+            "head_fc1_bias": self.head_fc1.bias.detach().cpu(),
+            "head_fc2_weight": self.head_fc2.weight.detach().cpu(),
+            "head_fc2_bias": self.head_fc2.bias.detach().cpu(),
+            "cam_rotvec": self.cam_rotvec.detach().cpu(),
+            "cam_trans": self.cam_trans.detach().cpu(),
+            "log_focal": self.log_focal.detach().cpu(),
+            "distortion": self.distortion.detach().cpu(),
+            "view_admitted": self.view_admitted.detach().cpu(),
+            "exp_gain": self.exp_gain.detach().cpu(),
+            "exp_bias": self.exp_bias.detach().cpu(),
+        }
+
+    @torch.no_grad()
+    def load_checkpoint_payload(self, payload: dict[str, Tensor], device: torch.device) -> None:
+        self.replace_anchor_tensors(
+            payload["anchor_means"].to(device),
+            payload["anchor_log_scales"].to(device),
+            payload["anchor_opacity_logits"].to(device),
+            payload["anchor_sh_dc"].to(device),
+            payload["anchor_z"].to(device),
+            payload["child_offsets"].to(device),
+        )
+        self.omega0.copy_(payload["omega0"].to(device))
+        self.omega_P.data.copy_(payload["omega_P"].to(device))
+        self.omega_Q.data.copy_(payload["omega_Q"].to(device))
+        self.bundle_tau.data.copy_(payload["bundle_tau"].to(device))
+        self.head_fc1.weight.data.copy_(payload["head_fc1_weight"].to(device))
+        self.head_fc1.bias.data.copy_(payload["head_fc1_bias"].to(device))
+        self.head_fc2.weight.data.copy_(payload["head_fc2_weight"].to(device))
+        self.head_fc2.bias.data.copy_(payload["head_fc2_bias"].to(device))
+        self.cam_rotvec.data.copy_(payload["cam_rotvec"].to(device))
+        self.cam_trans.data.copy_(payload["cam_trans"].to(device))
+        self.log_focal.data.copy_(payload["log_focal"].to(device))
+        if "distortion" in payload:
+            self.distortion.copy_(payload["distortion"].to(device))
+        self.view_admitted.copy_(payload["view_admitted"].to(device))
+        self.exp_gain.data.copy_(payload["exp_gain"].to(device))
+        self.exp_bias.data.copy_(payload["exp_bias"].to(device))

@@ -159,9 +159,12 @@ def test_trackbank_ooc_merge_and_anchors(dev: torch.device) -> None:
 
 def test_world_graph_aligner_single_multi_and_resume(dev: torch.device) -> None:
     imgs = _make_synth_orbit_scene(5, 64, 48, 70.0, dev, add_junk=True)
-    cfg = get_preset_config("smoke").with_overrides(local_world_size=16, max_gaussians=300, min_inliers=8, ransac_iters=128, pnp_iters=128)
+    cfg = get_preset_config("smoke").with_overrides(
+        local_world_size=16, max_gaussians=300, min_inliers=8, ransac_iters=128, pnp_iters=128, optimize_distortion=True
+    )
     field, cal, rep = WorldGraphAligner(cfg).align_and_initialize(imgs)
     assert 5 in rep.rejected_views and len(rep.admitted_views) >= 4 and rep.num_local_worlds == 1
+    assert torch.isfinite(field.distortion).all() and abs(rep.calibrated_k1) < 1.0 and abs(rep.calibrated_k2) < 1.0
 
     # Multi-world + disk resume
     imgs8 = _make_synth_orbit_scene(8, 64, 48, 70.0, dev)

@@ -39,8 +39,13 @@ def test_explicit_and_anchor_latent_fields(dev: torch.device) -> None:
     ef2.load_checkpoint_payload(ck, dev)
     assert ef2.num_gaussians == n and float((ef2.means - ef.means).abs().max().item()) < 1e-6
 
-    af = AnchorLatentGaussianField(m, q, ls, op, dc, num_views=4, init_focal=72.0, sh_degree=2, k_children=4).to(dev)
+    af = AnchorLatentGaussianField(m, q, ls, op, dc, num_views=4, init_focal=72.0, sh_degree=2, k_children=4, k1=-0.04, k2=0.01).to(dev)
     af.set_view_pose_w2c(0, T)
+    ack = af.checkpoint_payload_cpu()
+    af2 = AnchorLatentGaussianField(m[:8], q[:8], ls[:8], op[:8], dc[:8], num_views=4, init_focal=50.0, sh_degree=2, k_children=4).to(dev)
+    af2.load_checkpoint_payload(ack, dev)
+    assert af2.num_anchors == af.num_anchors and float((af2.anchor_means - af.anchor_means).abs().max().item()) < 1e-6
+    assert float((af2.distortion - af.distortion).abs().max().item()) < 1e-6
     ef_baked = af.bake_to_explicit()
     assert ef_baked.num_gaussians == af.num_gaussians
     r_a = render_gaussians(*af.render_attributes(), T, K, 64, 48, sh_degree=2).rgb

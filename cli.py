@@ -161,6 +161,35 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         cal = _move_tensors_to(ckpt["cal"], dev)
         align_rep = ckpt["align_rep"]
         track_anchors = ckpt.get("track_anchors", None)
+        if cfg.field_type == "anchor_latent" and getattr(field, "field_type", "explicit") != "anchor_latent":
+            from .field import AnchorLatentGaussianField
+
+            poses_map = {
+                i: field.view_pose_w2c(i).detach()
+                for i in range(field.num_views)
+                if bool(field.view_admitted[i].item())
+            }
+            af = AnchorLatentGaussianField(
+                means=field.means.detach(),
+                quats=field.quats.detach(),
+                log_scales=field.log_scales.detach(),
+                opacity_logits=field.opacity_logits.detach(),
+                sh_dc=field.sh_dc.detach(),
+                num_views=field.num_views,
+                init_focal=float(torch.exp(field.log_focal[0]).item()),
+                sh_degree=cfg.sh_degree,
+                k_children=cfg.anchor_children,
+                latent_dim=cfg.anchor_latent_dim,
+                spec_dim=cfg.anchor_spec_dim,
+                omega_rank=cfg.anchor_omega_rank,
+                use_exposure=cfg.use_exposure,
+                k1=float(field.distortion[0].item()),
+                k2=float(field.distortion[1].item()),
+                seed=cfg.seed,
+            ).to(dev)
+            for vid, T_v in poses_map.items():
+                af.set_view_pose_w2c(vid, T_v, admitted=True)
+            field = af
     else:
         aligner = WorldGraphAligner(cfg)
         field, cal, align_rep = aligner.align_and_initialize(images, checkpoint_dir=out_dir)
@@ -246,7 +275,32 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         anchor_view=align_rep.seed_pair[0],
         stage2_reproj_px=align_rep.ba_median_reproj_px,
         track_anchors=track_anchors,
+        stop_after_blocks=int(getattr(args, "stop_after_blocks", 0) or 0),
     )
+
+    if str(ply_path) in ("", ".") or not ply_path.is_file():
+        elapsed = round(perf_counter() - t0, 2)
+        mf_path = out_dir / "stage3_blocks" / "manifest.json"
+        blocks_done = 0
+        if mf_path.is_file():
+            try:
+                blocks_done = len(json.loads(mf_path.read_text(encoding="utf-8")).get("blocks", []))
+            except Exception:
+                blocks_done = 0
+        print(
+            json.dumps(
+                {
+                    "status": "ok_partial_blocks",
+                    "elapsed_s": elapsed,
+                    "blocks_completed": blocks_done,
+                    "final_gaussians_so_far": cons_rep.final_gaussians,
+                    "manifest_json": str(mf_path),
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+        return
 
     K_full = field.view_K(images.width, images.height)
     poses_list = [field.view_pose_w2c(i) for i in range(len(images))]
@@ -314,7 +368,8 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
             load_full_preview = cons_rep.final_gaussians <= 300_000
             if not load_full_preview and dev.type == "cuda" and cons_rep.final_gaussians <= 8_000_000:
                 try:
-                    free_b, _ = torch.cuda.mem_get_info(dev)
+                    cuda_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+                    free_b, _ = torch.cuda.mem_get_info(cuda_idx)
                     load_full_preview = free_b >= max(3_500_000_000, 3 * int(ply_path.stat().st_size))
                 except Exception:
                     load_full_preview = False
@@ -459,7 +514,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         f"- **Peak CUDA VRAM**: `{cons_rep.peak_vram_mb} MB`",
         f"- **Images**: `{n_imgs}` (`{img_w}x{img_h}`, focal `{report['focal_px_initial']} -> {report['focal_px_final']} px`, source `{report['focal_source']}`)",
         f"- **Local Worlds / Aligned / Rejected (BA median reproj)**: `{align_rep.num_local_worlds}` / `{len(align_rep.admitted_views)}` / `{len(align_rep.rejected_views)}` (`{align_rep.ba_median_reproj_norm}` norm)",
-        f"- **Reserve Beam Events / BeatTape Loops**: `{align_rep.reserve_events}` / `{align_rep.loop_closures}`",
+        f"- **Reserve Beam Events / Loop Closures**: `{align_rep.reserve_events}` / `{align_rep.loop_closures}`",
         f"- **Spatial Blocks Merged / Final Gaussians / Effective Bundles (N_eff) / Mean Alpha**: `{cons_rep.num_blocks_merged}` / `{cons_rep.final_gaussians}` / `{cons_rep.effective_bundle_count}` / `{cons_rep.mean_alpha}`",
         f"- **Train PSNR / Held-out PSNR (raw / aligned)**: `{cons_rep.train_psnr} dB` / `{cons_rep.heldout_psnr}` / `{cons_rep.heldout_psnr_pose_aligned}`",
         f"- **Rigid Locks / ADC Events / Splits / Clones / Pruned / App Boosts**: `{cons_rep.rigid_lock_events}` / `{cons_rep.adc_events}` / `{cons_rep.geom_splits}` / `{cons_rep.geom_clones}` / `{cons_rep.pruned}` / `{cons_rep.app_conflict_boosts}`",
@@ -630,6 +685,7 @@ def main(argv=None) -> None:
     pr.add_argument("--resume", action="store_true", help="Resume from saved stage/block checkpoints in --out")
     pr.add_argument("--no-diagnose", action="store_true", help="Skip automatic post-run diagnostics.json generation")
     pr.add_argument("--stop-after-stage2", action="store_true", help="Stop after Stage 1+2 camera alignment and save transforms.json")
+    pr.add_argument("--stop-after-blocks", type=int, default=0, help="Stop cleanly after training N new spatial blocks (for per-block external backup/resume)")
     pr.add_argument(
         "--render-orbit",
         action=argparse.BooleanOptionalAction,
