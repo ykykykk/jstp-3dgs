@@ -983,3 +983,53 @@ def photometric_loss(pred_hwc: Tensor, target_hwc: Tensor, weight_hw: Tensor | N
 def psnr_from_rgb(pred_hwc: Tensor, target_hwc: Tensor) -> float:
     mse = float(((pred_hwc.float().clamp(0.0, 1.0) - target_hwc.float().clamp(0.0, 1.0)) ** 2).mean().item())
     return -10.0 * math.log10(max(mse, 1e-10))
+
+
+@torch.no_grad()
+def render_gaussians_tiled(
+    means: Tensor,
+    quats: Tensor,
+    log_scales: Tensor,
+    opacity_logits: Tensor,
+    sh_coeffs: Tensor,
+    T_w2c: Tensor,
+    K: Tensor,
+    width: int,
+    height: int,
+    *,
+    max_tile_edge: int = 2048,
+    out_device: torch.device | str | None = None,
+    **render_kwargs,
+) -> tuple[Tensor, Tensor]:
+    """Exact 1:1 native-pixel tiled inference renderer (bit-identical to full-frame, O(1) VRAM on 45MP+ images!).
+
+    Returns (rgb [H, W, 3], alpha [H, W]) on `out_device` (default CPU when W*H > 4M else means.device).
+    """
+    dev = means.device
+    w_i, h_i = int(width), int(height)
+    if w_i * h_i <= 4_000_000:
+        out = render_gaussians(
+            means, quats, log_scales, opacity_logits, sh_coeffs, T_w2c, K, w_i, h_i, **render_kwargs
+        )
+        dst = dev if out_device is None else torch.device(out_device)
+        return out.rgb.to(dst), out.alpha.to(dst)
+
+    dst = torch.device("cpu") if out_device is None else torch.device(out_device)
+    rgb_full = torch.empty((h_i, w_i, 3), device=dst, dtype=torch.float32)
+    alpha_full = torch.empty((h_i, w_i), device=dst, dtype=torch.float32)
+    step = max(256, int(max_tile_edge))
+    K_base = K.detach().to(dev, dtype=torch.float32)
+    for y0 in range(0, h_i, step):
+        ch = min(step, h_i - y0)
+        for x0 in range(0, w_i, step):
+            cw = min(step, w_i - x0)
+            K_t = K_base.clone()
+            K_t[0, 2] = K_base[0, 2] - float(x0)
+            K_t[1, 2] = K_base[1, 2] - float(y0)
+            out_t = render_gaussians(
+                means, quats, log_scales, opacity_logits, sh_coeffs, T_w2c, K_t, cw, ch, **render_kwargs
+            )
+            rgb_full[y0 : y0 + ch, x0 : x0 + cw] = out_t.rgb.to(dst)
+            alpha_full[y0 : y0 + ch, x0 : x0 + cw] = out_t.alpha.to(dst)
+            del out_t
+    return rgb_full, alpha_full

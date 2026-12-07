@@ -1371,7 +1371,7 @@ class _LocalWorldMixin:
             tr_active_ids: list[int] = []
         else:
             n_blk_est = self.cfg.num_spatial_blocks if self.cfg.num_spatial_blocks > 0 else max(1, math.ceil(self.cfg.max_gaussians / max(1, self.cfg.block_max_gaussians)))
-            seed_cap = min(262_144, max(80_000, n_blk_est * 32_768))
+            seed_cap = min(262_144, max(180_000, n_blk_est * 48_000))
             max_seed_g = min(self.cfg.max_gaussians // 2 if self.cfg.max_gaussians >= 128 else self.cfg.max_gaussians, seed_cap)
             if len(tr_tids_all) > max_seed_g:
                 stride_g = max(1, len(tr_tids_all) // max_seed_g)

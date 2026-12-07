@@ -946,10 +946,19 @@ def align_global_ccr(
         min_parallax_deg=0.8, max_reproj_px=max(3.5, 0.0045 * float(max(w, h))), max_rad=12.0 * ext, device=dev,
     )
 
-    # Prune only truly unsupported / motion-blurred frames (< 6 tracks or > 12 px median reproj)
+    # Prune poorly-supported / high-reproj / spatial-outlier views (resolution-scale-invariant!)
     min_tr_keep = 4 if max(w, h) < 160 else 6
+    reproj_prune_px = max(8.0, 0.004 * float(max(w, h)))
+    spatial_reproj_px = max(4.0, 0.002 * float(max(w, h)))
+    adm_list_pr = sorted(admitted_set)
+    cam_cs_pr = torch.stack([-(poses_w2c[gv][:3, :3].to(dev).t() @ poses_w2c[gv][:3, 3].to(dev)) for gv in adm_list_pr], dim=0)
+    cam_med_pr = cam_cs_pr.median(dim=0).values
+    cam_dists_pr = (cam_cs_pr - cam_med_pr.unsqueeze(0)).norm(dim=-1)
+    cam_rad_pr = max(1e-4, float(cam_dists_pr.median().item()))
+    dist_by_gv = {gv: float(cam_dists_pr[idx].item()) for idx, gv in enumerate(adm_list_pr)}
+
     bad_views: list[int] = []
-    for gv in sorted(admitted_set):
+    for gv in adm_list_pr:
         if gv == anchor_v0 or gv == scale_ref_v:
             continue
         tids_v, pxs_v, xyzs_v = track_bank.get_view_obs(gv, device=dev)
@@ -962,7 +971,8 @@ def align_global_ccr(
         zv = pcv[:, 2]
         uvv = torch.stack((Kv[0, 0] * pcv[:, 0] / zv.clamp_min(0.05) + Kv[0, 2], Kv[1, 1] * pcv[:, 1] / zv.clamp_min(0.05) + Kv[1, 2]), dim=-1)
         med_v = float(torch.where(zv > 0.05, (uvv - pxs_v).norm(dim=-1), torch.full_like(zv, 1e4)).median().item())
-        if med_v > max(12.0, 0.015 * float(max(w, h))):
+        far_outlier = (len(adm_list_pr) >= 24) and (dist_by_gv[gv] > 4.2 * cam_rad_pr) and (len(tids_v) < 40 or med_v > spatial_reproj_px)
+        if med_v > reproj_prune_px or far_outlier:
             bad_views.append(gv)
     if bad_views and len(admitted_set) - len(bad_views) >= 2:
         for bv in bad_views:

@@ -256,16 +256,21 @@ def build_direct_surfel_seed(
     K_sw[1, 1] *= float(sh) / float(orig_h)
     K_sw[1, 2] *= float(sh) / float(orig_h)
 
-    # Load needed images at sweep resolution once (tiny: ~60 frames x 320x180x3 float32 = 40 MB!)
+    # Load needed images at sweep resolution cleanly (per-chunk parallel prefetch avoids evicting 45MP RAM LRU!)
     needed_locs = sorted(set(ref_locs) | {sl for s_list in nbr_map.values() for sl in s_list})
     img_cache: dict[int, Tensor] = {}
-    for b0 in range(0, len(needed_locs), 32):
-        chunk_locs = needed_locs[b0 : b0 + 32]
+    is_huge_img = (orig_w * orig_h) >= 12_000_000
+    load_chunk = 8 if is_huge_img else 32
+    for b0 in range(0, len(needed_locs), load_chunk):
+        chunk_locs = needed_locs[b0 : b0 + load_chunk]
         vids_c = [train_views[loc] for loc in chunk_locs]
+        if is_huge_img and hasattr(images, "prefetch_indices"):
+            images.prefetch_indices(vids_c, max_workers=min(8, len(vids_c)))
         rgb_b = images.sample_rgb_batch(vids_c, "quarter" if max(sw, sh) <= max(orig_w, orig_h) // 2 + 16 else "full", dev)
         rgb_bchw = F.interpolate(rgb_b.permute(0, 3, 1, 2).float(), size=(sh, sw), mode="area")
         for idx_c, loc in enumerate(chunk_locs):
             img_cache[loc] = rgb_bchw[idx_c]  # [3, sh, sw]
+        del rgb_b, rgb_bchw
 
     # Calibrate per-view [d_min, d_max] directly from existing SfM seed points
     sfm_pts = field.means.detach().float()

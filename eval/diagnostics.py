@@ -392,9 +392,12 @@ def run_diagnostics(
                 del ply_data, sh_dc_t, sh_rest_t
                 ply_data = None
                 sh_deg = int(round(math.sqrt(max(1, sh_f.size(1)))) - 1)
-                chunk_h = 2 if int(means_f.size(0)) > 400_000 else len(eval_held)
+                chunk_h = 1 if (width * height > 4_000_000) else (2 if int(means_f.size(0)) > 400_000 else len(eval_held))
             else:
                 chunk_h = 1
+            if width * height > 4_000_000:
+                eval_held = eval_held[:8]
+                T_init_b = T_init_b[: len(eval_held)]
             surf_mode = str((rep.get("config") or {}).get("surface_mode", "3dgs"))
             packed_d = bool((rep.get("config") or {}).get("packed_gsplat", True))
             aa_d = bool((rep.get("config") or {}).get("antialiased", True))
@@ -424,8 +427,12 @@ def run_diagnostics(
                         sh_f = torch.cat((sh_dc_s, sh_rest_s), dim=1).detach() if sh_rest_s.numel() > 0 else sh_dc_s
                         del sub_ply, sh_dc_s, sh_rest_s
                         sh_deg = int(round(math.sqrt(max(1, sh_f.size(1)))) - 1)
-                    h_imgs = images.sample_rgb_batch(sub_held, "half", dev)
-                    f_imgs = images.sample_rgb_batch(sub_held, "full", dev)
+                    if width * height > 4_000_000:
+                        f_imgs = images.sample_rgb_batch(sub_held, "full", torch.device("cpu"))
+                        h_imgs = f_imgs[:, :16, :16, :]
+                    else:
+                        h_imgs = images.sample_rgb_batch(sub_held, "half", dev)
+                        f_imgs = images.sample_rgb_batch(sub_held, "full", dev)
                     al_res = align_heldout_chunk(
                         means_f, quats_f, ls_f, op_f, sh_f, T_sub, K_f, h_imgs, f_imgs,
                         sh_degree=sh_deg, backend=backend, surface_mode=surf_mode,

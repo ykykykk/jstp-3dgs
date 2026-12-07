@@ -252,13 +252,22 @@ def compute_view_loss(
     need_depth: bool = False,
     dist_weight: float = 0.0,
     normal_weight: float = 0.0,
+    crop_box: tuple[int, int, int, int] | None = None,
 ) -> tuple[Tensor, object, Tensor, Tensor, Tensor, Tensor | None]:
     dev = field.means.device
-    tgt = images.get_rgb(view_idx, "full" if full_res else "half", dev)
-    h, w, _ = tgt.shape
     K = field.view_K(images.width, images.height)
-    if not full_res:
-        K = torch.diag(torch.tensor([float(w) / float(images.width), float(h) / float(images.height), 1.0], device=dev)) @ K
+    if crop_box is not None:
+        x0, y0, cw, ch = crop_box
+        tgt = images.get_rgb_crop(view_idx, x0, y0, cw, ch, dev)
+        h, w, _ = tgt.shape
+        K = K.clone()
+        K[0, 2] = K[0, 2] - float(x0)
+        K[1, 2] = K[1, 2] - float(y0)
+    else:
+        tgt = images.get_rgb(view_idx, "full" if full_res else "half", dev)
+        h, w, _ = tgt.shape
+        if not full_res:
+            K = torch.diag(torch.tensor([float(w) / float(images.width), float(h) / float(images.height), 1.0], device=dev)) @ K
     T_w2c = field.view_pose_w2c(view_idx)
 
     sh_deg_use = field.sh_degree if sh_degree_override is None else min(field.sh_degree, max(0, int(sh_degree_override)))

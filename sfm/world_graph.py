@@ -96,7 +96,8 @@ class WorldGraphAligner(_LocalWorldMixin, _GlobalStitchMixin):
             if dev.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(dev)
             t_s1 = perf_counter()
-            feats = extract_view_features(images, max_keypoints=self.cfg.rootsift_max_kpts, max_side=1600, device=dev)
+            # Hard-requirement native full-res: max_side=0 preserves exact native pixels (zero downscaling!)
+            feats = extract_view_features(images, max_keypoints=self.cfg.rootsift_max_kpts, max_side=0, device=dev)
             if v >= 256 and hasattr(images, "clear_ram_cache"):
                 images.clear_ram_cache()
                 gc.collect()

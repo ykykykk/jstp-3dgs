@@ -9,6 +9,7 @@
   - Step 0 直接在训练关键帧上执行 64 平面逆深度 `5×5` RGB ZNCC 平面扫描 + 几何深度一致性过滤 + 切平面正交标架法向定向 + GPU 体素哈希去重（~5s 生成数十万已定向 2D 面元），替代传统稀疏点盲目生长；配合 `B=4` Packed 2DGS 光栅化（无 CUDA 时自动降级纯 PyTorch `torch_tile`）、跨视角梯度冲突归因自适应 MCMC 增长、蛇形 Halo Sync 千万级分块流式合并与自动径向预去畸变。
 - **Stage 4（`GPU-Direct-TSDF`：纯 PyTorch GPU 稀疏哈希 TSDF + 对偶 Surface Nets，`mesh/gpu_tsdf.py`）**：
   - 全程在 PyTorch GPU 完成多视角深度一致性滤波、紧致 `2³` 稀疏块 64-bit 哈希 TSDF 融合、零查表保证右手外法向绕序的 **GPU Dual Surface Nets** 等值面提取、GPU Shiloach-Vishkin 指针跳跃浮空碎块剔除、GPU Taubin 保体积平滑与网格预聚类，并零依赖导出原生 OpenUSD（`scene_isaac.usda` / `mesh_lidar.usda` / `mesh_collision.usda`，保留 Open3D CPU `VoxelBlockGrid` 作为 `--tsdf-backend open3d` 回退）。
+- **零降采样原生全分辨率架构（硬性默认）**：`standard / ultra / mega / giga` 预设默认 `image_width=0, image_height=0`（自动锁死原图原生分辨率、关闭热身降采样、Stage 1 `max_side=0` 原图提取）；面对 4K / 8K / 45MP（`8192×5460`）超大原图，自动切换**主点平移 `K_crop` 1:1 原生像素象限监督 + 零误差分块拼接评估（与整图光栅化误差 `1.13e-6`）+ 自适应大内存 LRU 与异步解码预取**，在不降低任何输入图像分辨率的前提下稳控显存。
 - **多尺度 ArUco 真实尺度标定**：按 ID 区间自动识别 `0.10–2.00 m` 标定板、生成 300-DPI A4/A3 嵌套打印纸、自动剔除墙面/离群标定板、流式 `Sim(3)` 变换 PLY（含 `l=1..3` 球谐 Wigner-D 旋转）。
 
 > **项目定位说明**：`jstp_3dgs` 属于作者个人项目系列前缀；本仓库本质是一套**纯多视角几何 SfM + 2DGS + GPU Surface Nets / OpenUSD** 工程管线（`core/jstp_priors.py` 中保留了 5 个轻量级几何与梯度启发式先验），并非基于神经网络学习的世界模型。
@@ -38,6 +39,7 @@
 | **Mip-NeRF 360 Garden** | 185 (`900×600`) | 2DGS (`ultra`) | 零 COLMAP 全对齐 | `23.78 dB`（4.8 min） | `4.4 GB` (3090) | `599,999` 面 · `96.19%` / `0.199%` |
 | **Mill-19 Rubble 航拍** | 1,678 (`1200×900`) | `CCR-SfM` + 2DGS (`giga`) | `1,678/1,678` · CCR 相对参考 ATE `0.003%` / `0.037°` · `0.386 px` | `20.53 dB`（7.15M 高斯） | `4.7 GB` (3090) | `1,200,000` 面 · `98.92%` / `0.358%` |
 | **实拍手持办公室 (`office.mp4`)** | 192 (`960×540`) | `v3.0.0` (`ultra`) | `192/192` 全闭环 · CCR `57.4s` · BA `0.379 px` | **`26.25 dB`**（训练 **`28.23`**） | `4.7 GB` (3090) | `599,999` 面 (`33.5s`) · `83.60%` / `0.363%` |
+| **DJI Zenmuse P1 45MP 航拍** | 503 (**原生 `8192×5460`**) | `v3.0.1` (`ultra`, 零降采样 1:1 象限) | **`502/503` (99.8%)** · CCR `249.6s` · BA `3.78 px` (`0.46 px@1K`) | `19.51 dB`（45MP 原图全像素评估，`2.94M` 面元） | `10.4 GB` (3090) | **`599,999` 面 (`32.1s`) · `97.84%` / `0.222%` · 外法向 `0.901`** |
 
 ---
 
@@ -84,7 +86,7 @@ mesh/                # gpu_tsdf (v3.0 GPU 稀疏哈希 TSDF + Dual Surface Nets 
 eval/                # heldout_align (早停位姿对齐), diagnostics (全量健康诊断), pose_eval (离线 COLMAP 对比)
 viewer.py            # 本地交互式 viser 查看器 + 360° 环绕视频 (render-orbit)
 cli.py               # 统一 CLI 入口
-tests/               # 7 个测试套件（28 项数学、CCR-SfM、DirectSurfel、GPU Surface Nets、Mesh、ArUco 闭环不变量）+ runner.py
+tests/               # 7 个测试套件（29 项数学、CCR-SfM、DirectSurfel、原生分块等价、GPU Surface Nets、Mesh、ArUco 不变量）+ runner.py
 ```
 
 ---
@@ -92,7 +94,7 @@ tests/               # 7 个测试套件（28 项数学、CCR-SfM、DirectSurfel
 ## 常用命令
 
 ```powershell
-# 1. 全量 28 项不变量校验（支持 --device cuda / cpu / --fast / --only）
+# 1. 全量 29 项不变量校验（支持 --device cuda / cpu / --fast / --only）
 python -m jstp_3dgs verify --device cuda
 
 # 2. 环境与光栅化后端诊断

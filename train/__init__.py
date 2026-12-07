@@ -27,6 +27,7 @@ from .renderer import (
     psnr_from_rgb,
     render_gaussians,
     render_gaussians_batch,
+    render_gaussians_tiled,
 )
 from .trainer import ConsolidationReport, SceneTrainer
 
@@ -54,6 +55,7 @@ __all__ = [
     "psnr_from_rgb",
     "render_gaussians",
     "render_gaussians_batch",
+    "render_gaussians_tiled",
     "reset_adam_rows",
     "residual_guided_surfel_reseed",
     "track_reprojection_anchor_loss",

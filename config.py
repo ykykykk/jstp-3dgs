@@ -7,10 +7,10 @@ from typing import Literal
 class JSTP3DGSConfig:
     """Configuration for zero-COLMAP, zero-3D-GT JSTP-3DGS v3.0 (CCR-SfM + DirectSurfel-2DGS + GPU-Direct-TSDF/USD)."""
 
-    # Image ingestion & ordering
+    # Image ingestion & ordering (0, 0 = hard-requirement native full resolution, zero downscaling)
     max_images: int = 0
-    image_width: int = 800
-    image_height: int = 534
+    image_width: int = 0
+    image_height: int = 0
     image_indices: tuple[int, ...] | None = None
     shuffle_input: bool = False
     seed: int = 42
@@ -76,7 +76,7 @@ class JSTP3DGSConfig:
     dist_start_frac: float = 0.20
     normal_start_frac: float = 0.25
     progressive_sh: bool = True
-    coarse_warmup_frac: float = 0.08
+    coarse_warmup_frac: float = 0.0
     ckpt_interval: int = 500
 
     # Camera lock policy: None = auto-lock when Stage 2 reproj < 1.5px (eliminates pose_drift)
@@ -138,8 +138,8 @@ _SMOKE = JSTP3DGSConfig(
 
 _STANDARD = JSTP3DGSConfig(
     max_images=0,
-    image_width=800,
-    image_height=534,
+    image_width=0,
+    image_height=0,
     sh_degree=3,
     top_k_neighbors=16,
     max_matches_per_pair=1024,
@@ -155,8 +155,8 @@ _STANDARD = JSTP3DGSConfig(
 
 _ULTRA = JSTP3DGSConfig(
     max_images=0,
-    image_width=1200,
-    image_height=800,
+    image_width=0,
+    image_height=0,
     sh_degree=3,
     top_k_neighbors=16,
     max_matches_per_pair=1024,
@@ -167,7 +167,7 @@ _ULTRA = JSTP3DGSConfig(
     consolidation_steps=2400,
     adc_interval=100,
     adc_until_step=1600,
-    coarse_warmup_frac=0.06,
+    coarse_warmup_frac=0.0,
     ckpt_interval=800,
     mcmc_dead_opacity=0.05,
     mcmc_noise_scale=0.10,
@@ -183,8 +183,8 @@ _ULTRA = JSTP3DGSConfig(
 
 _MEGA = JSTP3DGSConfig(
     max_images=0,
-    image_width=1200,
-    image_height=800,
+    image_width=0,
+    image_height=0,
     sh_degree=3,
     streaming_data=True,
     cache_ram_mb=8192,

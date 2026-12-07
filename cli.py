@@ -31,6 +31,7 @@ from .train import (
     get_backend_diagnostics,
     psnr_from_rgb,
     render_gaussians,
+    render_gaussians_tiled,
 )
 from .viewer import launch_cloud_viewer, render_orbit_video
 
@@ -99,12 +100,19 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
     if args.indices:
         img_indices = tuple(int(x.strip()) for x in args.indices.split(",") if x.strip())
 
-    cfg = get_preset_config(args.preset).with_overrides(
+    base_cfg = get_preset_config(args.preset)
+    adc_until_ov = (
+        max(1, int(round(float(args.consolidation_steps) * 0.65)))
+        if args.consolidation_steps is not None
+        else None
+    )
+    cfg = base_cfg.with_overrides(
         max_images=args.max_images,
         image_width=args.width,
         image_height=args.height,
         image_indices=img_indices,
         consolidation_steps=args.consolidation_steps,
+        adc_until_step=adc_until_ov,
         max_gaussians=args.max_gaussians,
         holdout_every=args.holdout_every,
         shuffle_input=args.shuffle,
@@ -319,11 +327,14 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
     )
 
     # Render up to 6 visual verification previews (target | rendered | 3x error)
-    # without blowing memory on massive multi-block PLYs.
+    # without blowing memory on massive multi-block PLYs or ultra-high-res 45MP native images.
     gt_previews = []
     pred_previews = []
+    gt_crops_1to1 = []
+    pred_crops_1to1 = []
     per_view_psnr = []
-    if cons_rep.num_blocks_merged > 1:
+    is_ultrares_prev = (images.width * images.height) > 4_000_000
+    if cons_rep.num_blocks_merged > 1 or is_ultrares_prev:
         preview_vids = _select_preview_views(align_rep.admitted_views, max_views=6)
         grid_vids = set(preview_vids)
     else:
@@ -337,6 +348,50 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         op_logits: torch.Tensor,
         sh_coeffs: torch.Tensor,
     ) -> None:
+        if is_ultrares_prev:
+            gt_cpu = images.get_rgb(vid, "full", torch.device("cpu"))
+            bg_c = gt_cpu.mean(dim=(0, 1)).to(dev)
+            pred_cpu, _ = render_gaussians_tiled(
+                means,
+                quats,
+                log_scales,
+                op_logits,
+                sh_coeffs,
+                poses_list[vid],
+                K_full,
+                images.width,
+                images.height,
+                sh_degree=field.sh_degree,
+                bg_color=bg_c,
+                tile_size=cfg.tile_size,
+                depth_chunk=cfg.depth_chunk,
+                need_depth=False,
+                backend=cfg.backend,
+                surface_mode=cfg.surface_mode,
+                packed=cfg.packed_gsplat,
+                antialiased=cfg.antialiased,
+                out_device="cpu",
+            )
+            if field.use_exposure:
+                gain_c = field.exp_gain[vid].detach().cpu().clamp(0.5, 1.8).view(1, 1, 3)
+                bias_c = field.exp_bias[vid].detach().cpu().clamp(-0.35, 0.35).view(1, 1, 3)
+                pred_cpu = (pred_cpu * gain_c + bias_c).clamp(0.0, 1.0)
+            pv = round(psnr_from_rgb(pred_cpu, gt_cpu), 2)
+            per_view_psnr.append({"view_idx": vid, "name": images.get_meta(vid).name, "psnr": pv})
+            if vid in grid_vids and len(gt_previews) < 6:
+                # Keep full-view preview thumbnails compact in RAM while ALSO saving exact 1:1 native pixel crops!
+                tw = 1024
+                th = max(16, int(round(images.height * (float(tw) / float(images.width)))))
+                gt_th = torch.nn.functional.interpolate(gt_cpu.permute(2, 0, 1).unsqueeze(0), size=(th, tw), mode="area")[0].permute(1, 2, 0)
+                pr_th = torch.nn.functional.interpolate(pred_cpu.permute(2, 0, 1).unsqueeze(0), size=(th, tw), mode="area")[0].permute(1, 2, 0)
+                gt_previews.append(gt_th)
+                pred_previews.append(pr_th)
+                cw_z, ch_z = min(images.width, 960), min(images.height, 640)
+                x0_z, y0_z = (images.width - cw_z) // 2, (images.height - ch_z) // 2
+                gt_crops_1to1.append(gt_cpu[y0_z : y0_z + ch_z, x0_z : x0_z + cw_z].clone())
+                pred_crops_1to1.append(pred_cpu[y0_z : y0_z + ch_z, x0_z : x0_z + cw_z].clone())
+            del gt_cpu, pred_cpu
+            return
         rgb_gt = images.get_rgb(vid, device=dev)
         out = render_gaussians(
             means,
@@ -427,6 +482,11 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
     preview_path = None
     if gt_previews:
         preview_path = save_comparison_grid(out_dir / "preview_comparison.png", gt_previews, pred_previews)
+    preview_1to1_path = None
+    if gt_crops_1to1:
+        preview_1to1_path = save_comparison_grid(
+            out_dir / "preview_native_1to1.png", gt_crops_1to1, pred_crops_1to1, max_col_width=0
+        )
 
     elapsed = round(perf_counter() - t0, 2)
     meta0 = images.get_meta(0)
@@ -460,6 +520,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
             "ply": str(ply_path),
             "transforms_json": str(tf_path),
             "preview_png": str(preview_path) if preview_path else None,
+            "preview_native_1to1_png": str(preview_1to1_path) if preview_1to1_path else None,
         },
     }
     diag_json_path: str | None = None
@@ -845,8 +906,8 @@ def main(argv=None) -> None:
     pr.add_argument("--optimize-distortion", action="store_true", help="Jointly optimize Brown-Conrady radial distortion (k1, k2) during Stage 2 BA")
     pr.add_argument("--max-images", type=int, default=None)
     pr.add_argument("--indices", default=None, help="Comma-separated 0-based image indices, e.g. 0,1,2,3")
-    pr.add_argument("--width", type=int, default=None)
-    pr.add_argument("--height", type=int, default=None)
+    pr.add_argument("--width", type=int, default=None, help="Optional resize width (default: 0 = exact native full resolution)")
+    pr.add_argument("--height", type=int, default=None, help="Optional resize height (default: 0 = exact native full resolution)")
     pr.add_argument("--consolidation-steps", type=int, default=None)
     pr.add_argument("--max-gaussians", type=int, default=None)
     pr.add_argument("--holdout-every", type=int, default=None)

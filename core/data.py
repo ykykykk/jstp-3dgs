@@ -146,6 +146,14 @@ class ImageSet:
         dev = self.device if device is None else device
         return t if t.device == dev else t.to(dev)
 
+    def get_rgb_crop(
+        self, idx: int, x0: int, y0: int, cw: int, ch: int, device: torch.device | None = None
+    ) -> Tensor:
+        """Return exact 1:1 native-pixel sub-window [ch, cw, 3] float32 in [0, 1] (zero downscaling)."""
+        dev = self.device if device is None else device
+        sub = self.items[idx].rgb[y0 : y0 + ch, x0 : x0 + cw]
+        return sub.contiguous() if sub.device == dev else sub.to(dev).contiguous()
+
     def get_K(self, idx: int, scale: str = "full", device: torch.device | None = None) -> Tensor:
         dev = self.device if device is None else device
         if scale == "full":
@@ -302,9 +310,18 @@ def _system_available_ram_mb() -> float | None:
 
 def _decode_resized_u8(path: str, width: int, height: int) -> Tensor:
     with Image.open(path) as raw_im:
+        # Only use libjpeg DCT draft when caller explicitly requested >=2x downscale; NEVER on native full-res!
+        if raw_im.format == "JPEG" and width > 0 and height > 0:
+            draft_side = max(int(width), int(height)) * 2
+            if min(raw_im.size) >= draft_side:
+                try:
+                    raw_im.draft("RGB", (draft_side, draft_side))
+                except Exception:
+                    pass
         im = ImageOps.exif_transpose(raw_im).convert("RGB")
-        resized = im.resize((width, height), Image.Resampling.LANCZOS)
-        arr_u8 = np.array(resized, dtype=np.uint8, copy=True)
+        if width > 0 and height > 0 and im.size != (width, height):
+            im = im.resize((width, height), Image.Resampling.LANCZOS)
+        arr_u8 = np.array(im, dtype=np.uint8, copy=True)
     return torch.from_numpy(np.ascontiguousarray(arr_u8))
 
 
@@ -329,12 +346,14 @@ class StreamingImageStore:
         self.q_w = max(16, width // 4)
         self.q_h = max(16, height // 4)
         eff_ram_mb = int(cache_ram_mb)
-        if eff_ram_mb > 256:
-            avail_mb = _system_available_ram_mb()
-            if avail_mb is not None and avail_mb > 0:
-                safe_cap_mb = max(256, int(avail_mb * 0.30))
-                if eff_ram_mb > safe_cap_mb:
-                    eff_ram_mb = safe_cap_mb
+        avail_mb = _system_available_ram_mb()
+        # For ultra-high-res native images (>=12MP, e.g. 45MP DJI), auto-size LRU cache up to 40% free RAM (max 24GB)
+        if width * height >= 12_000_000 and eff_ram_mb <= 4096 and avail_mb is not None and avail_mb > 8192:
+            eff_ram_mb = min(24576, max(eff_ram_mb, int(avail_mb * 0.40)))
+        elif eff_ram_mb > 256 and avail_mb is not None and avail_mb > 0:
+            safe_cap_mb = max(256, int(avail_mb * 0.35))
+            if eff_ram_mb > safe_cap_mb:
+                eff_ram_mb = safe_cap_mb
         self.max_cache_bytes = max(width * height * 3, eff_ram_mb * 1024 * 1024)
         self._lru_u8: OrderedDict[int, Tensor] = OrderedDict()
         self.cache_bytes = 0
@@ -504,6 +523,19 @@ class StreamingImageStore:
             return _downsample_hwc(rgb, self.q_h, self.q_w)
         raise ValueError(f"Unknown image scale {scale!r}")
 
+    def get_rgb_crop(
+        self, idx: int, x0: int, y0: int, cw: int, ch: int, device: torch.device | None = None
+    ) -> Tensor:
+        """Return exact 1:1 native-pixel sub-window [ch, cw, 3] float32 in [0, 1] (zero downscaling, minimal PCIe)."""
+        dev = self.device if device is None else device
+        if self._gpu_full_u8 is not None:
+            self.lru_hits += 1
+            sub = self._gpu_full_u8[idx, y0 : y0 + ch, x0 : x0 + cw].float() / 255.0
+            return sub.contiguous() if sub.device == dev else sub.to(dev).contiguous()
+        t_u8 = self._load_u8(idx)
+        crop_u8 = t_u8[y0 : y0 + ch, x0 : x0 + cw].contiguous()
+        return crop_u8.to(device=dev, dtype=torch.float32) / 255.0
+
     def get_K(self, idx: int, scale: str = "full", device: torch.device | None = None) -> Tensor:
         dev = self.device if device is None else device
         K_full = self.metas[idx].K(1.0, dev)
@@ -666,8 +698,8 @@ def _select_indices(total: int, max_images: int, explicit: tuple[int, ...] | Non
 def load_image_set(
     images_dir: str | Path,
     *,
-    width: int = 288,
-    height: int = 192,
+    width: int = 0,
+    height: int = 0,
     max_images: int = 0,
     image_indices: tuple[int, ...] | None = None,
     shuffle_input: bool = False,
@@ -676,7 +708,7 @@ def load_image_set(
     streaming: bool | None = None,
     cache_ram_mb: int = 2048,
 ) -> ImageSet | StreamingImageStore:
-    """Load ONLY direct image files inside images_dir (auto-switches to StreamingImageStore for large sets)."""
+    """Load ONLY direct image files inside images_dir (width/height <= 0 preserves exact native full resolution)."""
     root = Path(images_dir).resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Images directory not found: {root}")
@@ -693,7 +725,21 @@ def load_image_set(
         rng = random.Random(seed)
         rng.shuffle(chosen)
 
-    use_streaming = (len(chosen) > 32) if streaming is None else bool(streaming)
+    # Hard-requirement native full-resolution detection whenever width <= 0 or height <= 0
+    if width <= 0 or height <= 0:
+        with Image.open(chosen[0]) as first_im:
+            nat_w, nat_h = first_im.size
+            orient = first_im.getexif().get(274, 1) if hasattr(first_im, "getexif") else 1
+            if orient in (5, 6, 7, 8):
+                nat_w, nat_h = nat_h, nat_w
+        if width <= 0 and height <= 0:
+            width, height = int(nat_w), int(nat_h)
+        elif width <= 0:
+            width = max(16, int(round(nat_w * (float(height) / max(1.0, float(nat_h))))))
+        else:
+            height = max(16, int(round(nat_h * (float(width) / max(1.0, float(nat_w))))))
+
+    use_streaming = (len(chosen) > 32 or (width * height >= 8_000_000)) if streaming is None else bool(streaming)
     if use_streaming:
         metas: list[ImageMeta] = []
         for idx, p in enumerate(chosen):
@@ -726,10 +772,18 @@ def load_image_set(
 
     for idx, p in enumerate(chosen):
         with Image.open(p) as raw_im:
-            im = ImageOps.exif_transpose(raw_im).convert("RGB")
             fx, fsrc, ts = _parse_exif_focal(raw_im, width)
-            resized = im.resize((width, height), Image.Resampling.LANCZOS)
-            arr = np.asarray(resized, dtype=np.float32) / 255.0
+            if raw_im.format == "JPEG":
+                draft_side = max(int(width), int(height)) * 2
+                if min(raw_im.size) >= draft_side:
+                    try:
+                        raw_im.draft("RGB", (draft_side, draft_side))
+                    except Exception:
+                        pass
+            im = ImageOps.exif_transpose(raw_im).convert("RGB")
+            if im.size != (width, height):
+                im = im.resize((width, height), Image.Resampling.LANCZOS)
+            arr = np.asarray(im, dtype=np.float32) / 255.0
 
         rgb = torch.from_numpy(np.ascontiguousarray(arr)).to(device=device, dtype=torch.float32)
         rgb_half = _downsample_hwc(rgb, half_h, half_w)

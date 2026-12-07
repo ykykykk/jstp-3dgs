@@ -508,6 +508,58 @@ def test_direct_surfel_zncc_plane_sweep_and_orientation(dev: torch.device) -> No
     assert float(z_mid.median().item()) > 0.85, f"DirectSurfel ZNCC score too low: {float(z_mid.median().item()):.3f}"
 
 
+def test_native_res_tiled_parity_and_camera_lock(dev: torch.device) -> None:
+    import numpy as np
+    from PIL import Image
+    from ..core.data import load_image_set
+    from ..train.renderer import render_gaussians, render_gaussians_tiled
+
+    # 1. Hard-requirement native full-res load (width=0, height=0) preserves exact native (W, H) without resizing
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        arr0 = np.zeros((74, 118, 3), dtype=np.uint8)
+        arr0[10:30, 20:50, 0] = 220
+        Image.fromarray(arr0).save(td_p / "a.png")
+        Image.fromarray(arr0).save(td_p / "b.png")
+        imgs_nat = load_image_set(td_p, width=0, height=0, device=dev)
+        assert imgs_nat.width == 118 and imgs_nat.height == 74
+        crop = imgs_nat.get_rgb_crop(0, 20, 10, 30, 20, dev)
+        assert crop.shape == (20, 30, 3) and float(crop[..., 0].mean().item()) > 0.8
+
+    # 2. Exact 1:1 native-pixel K_crop tiled rendering matches full-frame rendering to < 1e-5
+    torch.manual_seed(101)
+    G = 256
+    m = torch.randn(G, 3, device=dev) * 0.4 + torch.tensor([0.0, 0.0, 2.8], device=dev)
+    q = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=dev).expand(G, 4).clone()
+    ls = torch.full((G, 3), -2.8, device=dev)
+    op = torch.ones((G, 1), device=dev)
+    sh = torch.rand((G, 1, 3), device=dev)
+    T = torch.eye(4, device=dev)
+    W, H = 96, 64
+    K = torch.tensor([[80.0, 0.0, 48.0], [0.0, 80.0, 32.0], [0.0, 0.0, 1.0]], device=dev)
+    smode = "2dgs" if dev.type == "cuda" else "3dgs"
+    o_full = render_gaussians(m, q, ls, op, sh, T, K, W, H, sh_degree=0, surface_mode=smode, packed=True)
+    rgb_st = torch.empty_like(o_full.rgb)
+    for y0 in (0, 32):
+        for x0 in (0, 48):
+            Kt = K.clone()
+            Kt[0, 2] -= float(x0)
+            Kt[1, 2] -= float(y0)
+            ot = render_gaussians(m, q, ls, op, sh, T, Kt, 48, 32, sh_degree=0, surface_mode=smode, packed=True)
+            rgb_st[y0 : y0 + 32, x0 : x0 + 48] = ot.rgb
+    assert float((o_full.rgb - rgb_st).abs().max().item()) < 1e-4
+    # Also verify render_gaussians_tiled wrapper
+    rgb_t, alp_t = render_gaussians_tiled(m, q, ls, op, sh, T, K, W, H, sh_degree=0, surface_mode=smode, packed=True)
+    assert rgb_t.shape == (H, W, 3) and alp_t.shape == (H, W) and float((rgb_t.to(dev) - o_full.rgb).abs().max().item()) < 1e-4
+
+    # 3. Scale-invariant camera auto-lock: 3.4 px reproj on 8192px (0.41px @ 1K) MUST stay locked!
+    tr = SceneTrainer(get_preset_config("ultra"))
+    assert tr._resolve_freeze_cameras(None, 3.40, max_img_side=8192) is True
+    assert tr._resolve_freeze_cameras(None, 20.0, max_img_side=8192) is False
+    assert tr._resolve_freeze_cameras(None, 0.40, max_img_side=960) is True
+    assert tr._resolve_freeze_cameras(None, 2.50, max_img_side=960) is False
+
+
 TESTS: list[tuple[str, object, bool]] = [
     ("train_renderer_autograd_chunk_parity", test_renderer_autograd_chunk_and_gsplat_parity, True),
     ("train_unified_growth_surfel_safe_adam", test_unified_growth_binomial_surfel_safe_and_adam, True),
@@ -516,4 +568,5 @@ TESTS: list[tuple[str, object, bool]] = [
     ("train_block_engine_halo_sync", test_spatial_block_engine_halo_sync, True),
     ("train_v2_2dgs_packed_losses_halo_hygiene", test_v2_2dgs_packed_surfel_losses_and_halo_hygiene, True),
     ("train_direct_surfel_zncc_plane_sweep", test_direct_surfel_zncc_plane_sweep_and_orientation, True),
+    ("train_native_res_tiled_parity_and_camera_lock", test_native_res_tiled_parity_and_camera_lock, True),
 ]

@@ -1,4 +1,5 @@
 """SceneTrainer: sync-free GPU 2DGS/3DGS trainer with geometry-locked cameras & adaptive MCMC growth."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import copy
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ from .renderer import (
     _gsplat_available,
     psnr_from_rgb,
     render_gaussians,
+    render_gaussians_tiled,
 )
 
 
@@ -108,7 +110,7 @@ class SceneTrainer:
         self.cfg = cfg
 
     def _resolve_freeze_cameras(
-        self, freeze_cameras: bool | None, stage2_reproj_px: float | None
+        self, freeze_cameras: bool | None, stage2_reproj_px: float | None, *, max_img_side: int = 1000
     ) -> bool:
         if freeze_cameras is not None:
             return bool(freeze_cameras)
@@ -117,7 +119,9 @@ class SceneTrainer:
             return bool(cfg_freeze)
         if bool(getattr(self.cfg, "refine_poses", False)):
             return False
-        if stage2_reproj_px is not None and float(stage2_reproj_px) >= 1.5:
+        # Scale-invariant angular gate (~0.002 * max_side, min 1.5 px): 16.4 px at 8192 px == 2.0 px at 1000 px!
+        lock_thresh_px = max(1.5, 0.002 * float(max(1, int(max_img_side))))
+        if stage2_reproj_px is not None and float(stage2_reproj_px) >= lock_thresh_px:
             return False
         # Default: keep Stage 2 float64 LM BA poses geometry-locked to eliminate pose_drift!
         return True
@@ -146,7 +150,9 @@ class SceneTrainer:
         dev = images.device
         if not self.cfg.use_exposure:
             field.use_exposure = False
-        eff_freeze = self._resolve_freeze_cameras(freeze_cameras, stage2_reproj_px)
+        eff_freeze = self._resolve_freeze_cameras(
+            freeze_cameras, stage2_reproj_px, max_img_side=max(images.width, images.height)
+        )
         rng = torch.Generator(device="cpu").manual_seed(self.cfg.seed)
         eff_pose_reg = float(self.cfg.pose_reg_weight if pose_reg_weight is None else max(float(pose_reg_weight), float(self.cfg.pose_reg_weight)))
         track_w = float(getattr(self.cfg, "track_anchor_weight", 0.05))
@@ -166,21 +172,31 @@ class SceneTrainer:
         else:
             train_views, heldout_views = list(admitted_views), []
 
+        is_ultrares = (images.width * images.height) > 4_000_000
+
         # Scale-equivariant view-transition sampling weights
         with torch.no_grad():
             poses_tr = torch.stack([field.view_pose_w2c(i) for i in train_views], dim=0)
             cam_cs_tr = -torch.einsum("nji,nj->ni", poses_tr[:, :3, :3].float(), poses_tr[:, :3, 3].float())
             cam_rad_tr = float((cam_cs_tr - cam_cs_tr.mean(dim=0, keepdim=True)).norm(dim=-1).median().item()) if cam_cs_tr.size(0) >= 2 else 1.0
-            thumb_parts = []
-            for b0 in range(0, len(train_views), 64):
-                qb = images.sample_rgb_batch(train_views[b0 : b0 + 64], "quarter", dev)
-                if qb.size(1) != 32 or qb.size(2) != 48:
-                    qb = F.interpolate(qb.permute(0, 3, 1, 2), size=(32, 48), mode="area").permute(0, 2, 3, 1)
-                thumb_parts.append(qb.cpu() if len(train_views) > 256 else qb)
-            w_tr = measured_view_transition_weights(
-                poses_tr, torch.cat(thumb_parts, dim=0).to(dev), torch.ones(len(train_views), dtype=torch.bool, device=dev),
-                max_weight=self.cfg.transition_max_weight, floor=1.0,
-            )
+            if is_ultrares:
+                # Pose-only transition weights avoid decoding hundreds of 45MP photos just to build 32x48 thumbnails
+                dummy_th = torch.zeros((len(train_views), 4, 4, 3), device=dev, dtype=torch.float32)
+                w_tr = measured_view_transition_weights(
+                    poses_tr, dummy_th, torch.ones(len(train_views), dtype=torch.bool, device=dev),
+                    max_weight=self.cfg.transition_max_weight, floor=1.0,
+                )
+            else:
+                thumb_parts = []
+                for b0 in range(0, len(train_views), 64):
+                    qb = images.sample_rgb_batch(train_views[b0 : b0 + 64], "quarter", dev)
+                    if qb.size(1) != 32 or qb.size(2) != 48:
+                        qb = F.interpolate(qb.permute(0, 3, 1, 2), size=(32, 48), mode="area").permute(0, 2, 3, 1)
+                    thumb_parts.append(qb.cpu() if len(train_views) > 256 else qb)
+                w_tr = measured_view_transition_weights(
+                    poses_tr, torch.cat(thumb_parts, dim=0).to(dev), torch.ones(len(train_views), dtype=torch.bool, device=dev),
+                    max_weight=self.cfg.transition_max_weight, floor=1.0,
+                )
 
         profile = compute_auto_profile(dev, cfg=self.cfg, num_views=len(images), width=images.width, height=images.height, has_gsplat=_gsplat_available(dev))
         configure_torch_backends(profile)
@@ -189,7 +205,9 @@ class SceneTrainer:
         surf_mode = getattr(self.cfg, "surface_mode", "3dgs")
         is_2dgs = (surf_mode == "2dgs") and _gsplat_available(dev)
         b_cap = profile.consolidate_cam_batch
-        if dev.type == "cuda" and self.cfg.consolidate_batch_views == 0:
+        if is_ultrares:
+            b_cap = 1
+        elif dev.type == "cuda" and self.cfg.consolidate_batch_views == 0:
             if is_2dgs:
                 # Packed 2DGS runs at ~4.2 GB VRAM at B=4 on >=20 GB GPUs (97% GPU util, 2x faster convergence)
                 b_cap = min(b_cap, 4 if profile.vram_gb >= 20.0 else 2)
@@ -197,6 +215,32 @@ class SceneTrainer:
                 b_cap = min(b_cap, 4)
         b_views = max(1, min(b_cap, len(train_views)))
         lr_g_scale = min(2.0, math.sqrt(float(b_views))) if b_views >= 2 else 1.0
+
+        # Exact 1:1 native-pixel tile grid for >4MP photos (zero downscaling, bit-identical rays!)
+        # On >=20GB GPUs, use larger <=12MP quadrants (e.g. 2x2 = 4096x2730 on 45MP -> 2.25x pixels/step, 4x fewer tiles!)
+        native_tiles: list[tuple[int, int, int, int]] | None = None
+        if is_ultrares:
+            max_tile_px = 12_000_000.0 if (dev.type == "cuda" and profile.vram_gb >= 20.0) else 5_500_000.0
+            nx = max(1, int(math.ceil(math.sqrt(float(images.width * images.height) / max_tile_px))))
+            ny = nx
+            cw_step = (images.width + nx - 1) // nx
+            ch_step = (images.height + ny - 1) // ny
+            native_tiles = []
+            for ty in range(ny):
+                y0 = ty * ch_step
+                ch = min(ch_step, images.height - y0)
+                if ch <= 0:
+                    continue
+                for tx in range(nx):
+                    x0 = tx * cw_step
+                    cw = min(cw_step, images.width - x0)
+                    if cw > 0:
+                        native_tiles.append((x0, y0, cw, ch))
+            print(
+                f"[Stage 3/3 NativeRes] {images.width}x{images.height} exact 1:1 native-pixel supervision "
+                f"({len(native_tiles)} tiles of ~{cw_step}x{ch_step}, zero downscaling)",
+                flush=True,
+            )
 
         global_scale = max(1.0, float(cal.extent_unit.item()), 2.0 * cam_rad_tr)
         if interior_bounds is not None and field.num_gaussians > 0:
@@ -300,13 +344,14 @@ class SceneTrainer:
                 and hasattr(field, "replace_gaussian_tensors")
             ):
                 try:
-                    surfel_cap = min(450_000, max(50_000, int(self.cfg.max_gaussians) // 3))
+                    surfel_cap = min(650_000 if len(train_views) >= 256 else 450_000, max(50_000, int(self.cfg.max_gaussians) // 3))
+                    kf_cap = min(96 if len(train_views) >= 256 else 64, len(train_views))
                     seed = build_direct_surfel_seed(
                         images,
                         field,
                         train_views,
                         ext=ext_val,
-                        max_keyframes=min(64, len(train_views)),
+                        max_keyframes=kf_cap,
                         sweep_max_side=min(448, max(images.width, images.height)),
                         num_planes=64,
                         zncc_thresh=0.58,
@@ -352,8 +397,38 @@ class SceneTrainer:
             else 0
         )
 
+        # Pre-schedule stratified full-coverage native-res view+tile stream (guarantees 100% scene coverage!)
+        ultrares_sched: list[tuple[int, int]] | None = None
+        prefetch_pool: ThreadPoolExecutor | None = None
+        prefetch_fut = None
+        if is_ultrares and native_tiles:
+            n_tiles = len(native_tiles)
+            tiles_per_burst = min(2, n_tiles)
+            n_rem = max(1, self.cfg.consolidation_steps - start_step + 1)
+            ultrares_sched = []
+            # Cycle through shuffled permutations of ALL train_views without replacement so no corner is starved!
+            tile_perm_cursor: dict[int, list[int]] = {}
+            while len(ultrares_sched) < n_rem:
+                v_order = [train_views[i] for i in torch.randperm(len(train_views), generator=rng).tolist()]
+                for vid_s in v_order:
+                    rem_t = tile_perm_cursor.get(vid_s)
+                    if not rem_t:
+                        rem_t = torch.randperm(n_tiles, generator=rng).tolist()
+                    take_t = rem_t[:tiles_per_burst]
+                    tile_perm_cursor[vid_s] = rem_t[tiles_per_burst:]
+                    for ti_s in take_t:
+                        ultrares_sched.append((vid_s, ti_s))
+                        if len(ultrares_sched) >= n_rem:
+                            break
+                    if len(ultrares_sched) >= n_rem:
+                        break
+            if hasattr(images, "prefetch_indices") and ultrares_sched:
+                prefetch_pool = ThreadPoolExecutor(max_workers=1)
+                prefetch_fut = prefetch_pool.submit(images.prefetch_indices, [ultrares_sched[0][0]], 1)
+
         # Disable autograd on camera params while frozen so gsplat skips camera backward kernels completely!
-        with GpuUtilMonitor(dev, interval_s=0.5) as gpu_mon, _camera_grad_guard(field):
+        try:
+          with GpuUtilMonitor(dev, interval_s=0.5) as gpu_mon, _camera_grad_guard(field):
             for step in range(start_step, self.cfg.consolidation_steps + 1):
                 t_frac = float(step - 1) / float(max(1, self.cfg.consolidation_steps - 1))
                 cos_w = 0.5 * (1.0 + math.cos(math.pi * t_frac))
@@ -388,12 +463,12 @@ class SceneTrainer:
                 else:
                     cur_sh_deg = field.sh_degree
 
-                use_full_res = not (
+                use_full_res = True if is_ultrares else (not (
                     self.cfg.coarse_warmup_frac > 0.0
                     and images.width >= 512
                     and self.cfg.consolidation_steps >= 100
                     and t_frac < self.cfg.coarse_warmup_frac
-                )
+                ))
                 op_reg_scale = 1.0 if step <= self.cfg.adc_until_step else 0.0
                 if is_2dgs:
                     post_adc = step > self.cfg.adc_until_step
@@ -489,13 +564,29 @@ class SceneTrainer:
                             sh_vec_acc.add_(sh_sub)
                             sh_abs_acc.add_(sh_sub.norm(dim=-1))
                 else:
-                    vid = train_views[int(torch.multinomial(w_probs, 1, generator=rng).item())]
+                    crop_box_step: tuple[int, int, int, int] | None = None
+                    diag_step = min(diag_half, 720.0) if is_ultrares else diag_half
+                    if ultrares_sched is not None and native_tiles:
+                        s_off = step - start_step
+                        vid, t_idx = ultrares_sched[s_off]
+                        if prefetch_fut is not None:
+                            prefetch_fut.result()
+                            prefetch_fut = None
+                        if prefetch_pool is not None and (s_off + 1) < len(ultrares_sched):
+                            nxt_vid = ultrares_sched[s_off + 1][0]
+                            if nxt_vid != vid:
+                                prefetch_fut = prefetch_pool.submit(images.prefetch_indices, [nxt_vid], 1)
+                        crop_box_step = native_tiles[t_idx]
+                        # Resolution-invariant ADC gradient scale (prevents 45MP tiles from saturating G at step 700!)
+                        diag_step = min(math.hypot(float(crop_box_step[2]), float(crop_box_step[3])) * 0.5, 720.0)
+                    else:
+                        vid = train_views[int(torch.multinomial(w_probs, 1, generator=rng).item())]
                     bg_rand = torch.full((3,), 0.12 + 0.76 * float(torch.rand(1, generator=rng).item()), device=dev, dtype=torch.float32)
                     loss, out, pred_eval_t, tgt_eval_t, _, active_idx = compute_view_loss(
                         self.cfg, field, images, vid, cal, full_res=use_full_res, track_2d_grad=True,
                         include_floater_neg=True, bg_color=bg_rand, sh_degree_override=cur_sh_deg, ext_val=ext_val,
                         opacity_reg_scale=op_reg_scale, context_gaussians=context_gaussians, need_depth=False,
-                        dist_weight=dist_w, normal_weight=norm_w,
+                        dist_weight=dist_w, normal_weight=norm_w, crop_box=crop_box_step,
                     )
                     runtime_backend = out.backend_used
                     if cam_active_step:
@@ -524,11 +615,11 @@ class SceneTrainer:
                                 g_ids_a = g_ids_all[keep_p]
                                 raw_p = g2d_s.grad.detach()[keep_p]
                                 fin_p = torch.isfinite(raw_p).all(dim=-1)
-                                vec_p = torch.where(fin_p.unsqueeze(-1), raw_p * diag_half, torch.zeros_like(raw_p))
+                                vec_p = torch.where(fin_p.unsqueeze(-1), raw_p * diag_step, torch.zeros_like(raw_p))
                                 abs_raw = getattr(g2d_s, "absgrad", None)
                                 if abs_raw is not None and abs_raw.shape == g2d_s.shape:
                                     ar_p = abs_raw.detach()[keep_p]
-                                    abs_p = torch.where(fin_p & torch.isfinite(ar_p).all(dim=-1), ar_p.norm(dim=-1) * diag_half, vec_p.norm(dim=-1))
+                                    abs_p = torch.where(fin_p & torch.isfinite(ar_p).all(dim=-1), ar_p.norm(dim=-1) * diag_step, vec_p.norm(dim=-1))
                                 else:
                                     abs_p = vec_p.norm(dim=-1)
                                 tgt_g = active_idx[g_ids_a] if active_idx is not None else g_ids_a
@@ -540,7 +631,7 @@ class SceneTrainer:
                             if m2g.ndim == 3 and m2g.size(0) == 1:
                                 m2g = m2g[0]
                             m2g = m2g[:n_act_g]
-                            m2g_n = torch.where(vis_l.unsqueeze(-1) & torch.isfinite(m2g), m2g * diag_half, torch.zeros_like(m2g))
+                            m2g_n = torch.where(vis_l.unsqueeze(-1) & torch.isfinite(m2g), m2g * diag_step, torch.zeros_like(m2g))
                             if active_idx is not None:
                                 pos_vec_acc.index_add_(0, active_idx, m2g_n)
                                 pos_abs_acc.index_add_(0, active_idx, m2g_n.norm(dim=-1))
@@ -689,6 +780,14 @@ class SceneTrainer:
                     break
 
             util_summary = gpu_mon.summary()
+        finally:
+            if prefetch_fut is not None:
+                try:
+                    prefetch_fut.result()
+                except Exception:
+                    pass
+            if prefetch_pool is not None:
+                prefetch_pool.shutdown(wait=False)
 
         if reached_end and ckpt_path is not None and ckpt_path.is_file():
             try:
@@ -731,17 +830,36 @@ class SceneTrainer:
                 if not vids:
                     return None, 0.0
                 psnrs, alphas = [], []
-                for ev_vid in _sample_eval_vids(vids, 16):
-                    gt_rgb = images.get_rgb(ev_vid, "full", dev)
-                    out = render_gaussians(
-                        means_e, quats_e, ls_e, op_e, sh_e, field.view_pose_w2c(ev_vid), K_full, images.width, images.height,
-                        sh_degree=field.sh_degree, bg_color=gt_rgb.mean(dim=(0, 1)), tile_size=self.cfg.tile_size,
-                        depth_chunk=self.cfg.depth_chunk, need_depth=False, backend=self.cfg.backend,
-                        surface_mode=surf_mode, packed=bool(getattr(self.cfg, "packed_gsplat", True)),
-                        antialiased=bool(getattr(self.cfg, "antialiased", True)),
-                    )
-                    psnrs.append(psnr_from_rgb(field.apply_view_exposure(out.rgb, ev_vid), gt_rgb))
-                    alphas.append(float(out.alpha.mean().item()))
+                max_ev = 8 if is_ultrares else 16
+                for ev_vid in _sample_eval_vids(vids, max_ev):
+                    if is_ultrares:
+                        gt_cpu = images.get_rgb(ev_vid, "full", torch.device("cpu"))
+                        bg_c = gt_cpu.mean(dim=(0, 1)).to(dev)
+                        pred_cpu, alp_cpu = render_gaussians_tiled(
+                            means_e, quats_e, ls_e, op_e, sh_e, field.view_pose_w2c(ev_vid), K_full, images.width, images.height,
+                            sh_degree=field.sh_degree, bg_color=bg_c, tile_size=self.cfg.tile_size,
+                            depth_chunk=self.cfg.depth_chunk, need_depth=False, backend=self.cfg.backend,
+                            surface_mode=surf_mode, packed=bool(getattr(self.cfg, "packed_gsplat", True)),
+                            antialiased=bool(getattr(self.cfg, "antialiased", True)), out_device="cpu",
+                        )
+                        if field.use_exposure:
+                            gain_c = field.exp_gain[ev_vid].detach().cpu().clamp(0.5, 1.8).view(1, 1, 3)
+                            bias_c = field.exp_bias[ev_vid].detach().cpu().clamp(-0.35, 0.35).view(1, 1, 3)
+                            pred_cpu = (pred_cpu * gain_c + bias_c).clamp(0.0, 1.0)
+                        psnrs.append(psnr_from_rgb(pred_cpu, gt_cpu))
+                        alphas.append(float(alp_cpu.mean().item()))
+                        del gt_cpu, pred_cpu, alp_cpu
+                    else:
+                        gt_rgb = images.get_rgb(ev_vid, "full", dev)
+                        out = render_gaussians(
+                            means_e, quats_e, ls_e, op_e, sh_e, field.view_pose_w2c(ev_vid), K_full, images.width, images.height,
+                            sh_degree=field.sh_degree, bg_color=gt_rgb.mean(dim=(0, 1)), tile_size=self.cfg.tile_size,
+                            depth_chunk=self.cfg.depth_chunk, need_depth=False, backend=self.cfg.backend,
+                            surface_mode=surf_mode, packed=bool(getattr(self.cfg, "packed_gsplat", True)),
+                            antialiased=bool(getattr(self.cfg, "antialiased", True)),
+                        )
+                        psnrs.append(psnr_from_rgb(field.apply_view_exposure(out.rgb, ev_vid), gt_rgb))
+                        alphas.append(float(out.alpha.mean().item()))
                 return round(sum(psnrs) / len(psnrs), 2), round(sum(alphas) / len(alphas), 4)
 
             train_res, mean_alpha = _eval_split(train_views)
@@ -753,13 +871,17 @@ class SceneTrainer:
             from ..eval.heldout_align import align_heldout_chunk
 
             means_f, quats_f, ls_f, op_f, sh_f, K_f = means_e.detach(), quats_e.detach(), ls_e.detach(), op_e.detach(), sh_e.detach(), K_full.detach()
-            eval_held = _sample_eval_vids(heldout_views, 16)
-            chunk_h = max(1, min(2 if is_2dgs else 4, b_views))
+            eval_held = _sample_eval_vids(heldout_views, 8 if is_ultrares else 16)
+            chunk_h = 1 if is_ultrares else max(1, min(2 if is_2dgs else 4, b_views))
             all_psnrs_al: list[float] = []
             for h0 in range(0, len(eval_held), chunk_h):
                 sub_held = eval_held[h0 : h0 + chunk_h]
-                h_imgs = images.sample_rgb_batch(sub_held, "half", dev)
-                f_imgs = images.sample_rgb_batch(sub_held, "full", dev)
+                if is_ultrares:
+                    f_imgs = images.sample_rgb_batch(sub_held, "full", torch.device("cpu"))
+                    h_imgs = f_imgs[:, :16, :16, :]
+                else:
+                    h_imgs = images.sample_rgb_batch(sub_held, "half", dev)
+                    f_imgs = images.sample_rgb_batch(sub_held, "full", dev)
                 T_init_b = torch.stack([field.view_pose_w2c(hv).detach() for hv in sub_held], dim=0)
                 al_res = align_heldout_chunk(
                     means_f, quats_f, ls_f, op_f, sh_f, T_init_b, K_f, h_imgs, f_imgs,

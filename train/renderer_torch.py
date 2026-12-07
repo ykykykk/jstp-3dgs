@@ -243,10 +243,16 @@ def _render_torch_tile(
     zv = p_vis[:, 2]
     xy_vis = means2d_all[idx_sorted]
 
-    lim_x = 1.3 * (0.5 * float(width) / fx.detach().clamp_min(1.0))
-    lim_y = 1.3 * (0.5 * float(height) / fy.detach().clamp_min(1.0))
-    xz = (p_vis[:, 0] / zv).clamp(-lim_x, lim_x)
-    yz = (p_vis[:, 1] / zv).clamp(-lim_y, lim_y)
+    # Exact principal-point-aware Jacobian frustum clamp (identical to +-1.3*0.5*W/fx when centered, exact for K_crop tiles!)
+    fx_c = fx.detach().clamp_min(1.0)
+    fy_c = fy.detach().clamp_min(1.0)
+    cx_d, cy_d = cx.detach(), cy.detach()
+    lim_x_lo = (-cx_d - 0.15 * float(width)) / fx_c
+    lim_x_hi = (float(width) - cx_d + 0.15 * float(width)) / fx_c
+    lim_y_lo = (-cy_d - 0.15 * float(height)) / fy_c
+    lim_y_hi = (float(height) - cy_d + 0.15 * float(height)) / fy_c
+    xz = (p_vis[:, 0] / zv).clamp(lim_x_lo, lim_x_hi)
+    yz = (p_vis[:, 1] / zv).clamp(lim_y_lo, lim_y_hi)
     tx = xz * zv
     ty = yz * zv
     zero_v = torch.zeros_like(zv)

@@ -692,20 +692,36 @@ def save_comparison_grid(
     path: str | Path,
     gt_list: list[Tensor],
     pred_list: list[Tensor],
+    *,
+    max_col_width: int = 1024,
 ) -> Path:
     """Save vertical stack of [Target | Rendered | 3x AbsError] rows for visual inspection."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    rows = []
+    rows_pil: list[Image.Image] = []
     for gt, pred in zip(gt_list, pred_list, strict=True):
         g = gt.detach().cpu().clamp(0.0, 1.0)
         p = pred.detach().cpu().clamp(0.0, 1.0)
-        err = ((g - p).abs() * 3.0).clamp(0.0, 1.0)
-        row = torch.cat((g, p, err), dim=1)
-        rows.append(row)
-    grid = torch.cat(rows, dim=0)
-    u8 = (grid.numpy() * 255.0).round().astype(np.uint8)
-    Image.fromarray(u8).save(out_path)
+        h0, w0, _ = g.shape
+        # Only scale the saved visual-inspection PNG thumbnail when inputs are ultra-high-res (e.g. 8192x5460)
+        if max_col_width > 0 and w0 > max_col_width:
+            tw = int(max_col_width)
+            th = max(16, int(round(h0 * (float(tw) / float(w0)))))
+            g_b = torch.nn.functional.interpolate(g.permute(2, 0, 1).unsqueeze(0), size=(th, tw), mode="area")[0].permute(1, 2, 0)
+            p_b = torch.nn.functional.interpolate(p.permute(2, 0, 1).unsqueeze(0), size=(th, tw), mode="area")[0].permute(1, 2, 0)
+            err_b = ((g_b - p_b).abs() * 3.0).clamp(0.0, 1.0)
+            row = torch.cat((g_b, p_b, err_b), dim=1)
+        else:
+            err = ((g - p).abs() * 3.0).clamp(0.0, 1.0)
+            row = torch.cat((g, p, err), dim=1)
+        u8 = (row.numpy() * 255.0).round().astype(np.uint8)
+        rows_pil.append(Image.fromarray(u8))
+    if rows_pil:
+        rw, rh = rows_pil[0].size
+        canvas = Image.new("RGB", (rw, rh * len(rows_pil)))
+        for idx, rp in enumerate(rows_pil):
+            canvas.paste(rp, (0, idx * rh))
+        canvas.save(out_path)
     return out_path
 
 
