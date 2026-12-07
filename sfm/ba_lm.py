@@ -179,7 +179,7 @@ def _solve_schur_spd(
     dofs6: Tensor | None,
     *,
     pcg_thresh: int = 2400,
-    max_pcg_iters: int = 250,
+    max_pcg_iters: int = 600,
 ) -> Tensor:
     """Solve reduced SPD camera+intrinsics system S dc = g_s via 6x6 block-Jacobi PCG or Cholesky."""
     k_cam = int(S.size(0))

@@ -239,10 +239,10 @@ _GIGA = replace(
     halo_max_splats_per_neighbor=64_000,
     block_coarse_steps=1400,
     block_coarse_max_gaussians=450_000,
-    consolidation_steps=3600,
+    consolidation_steps=4200,
     adc_interval=100,
     adc_until_step=2400,
-    ckpt_interval=900,
+    ckpt_interval=1050,
 )
 
 # 4 primary v1.0 presets + backward-compatible legacy CLI aliases

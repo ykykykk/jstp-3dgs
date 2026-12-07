@@ -1550,6 +1550,247 @@ class WorldGraphAligner:
             dev=dev,
         )
 
+    def _expand_spatial_cross_strip_edges(
+        self,
+        images,
+        feats: list[ViewFeatures],
+        edges: dict[tuple[int, int], _PairEdge],
+        global_poses: dict[int, Tensor],
+        admitted_sorted: list[int],
+        view_to_worlds: dict[int, list[int]],
+        *,
+        stage1_ckpt: Path | None,
+        stage1_offloaded: bool,
+        compact: bool,
+        store_dev: torch.device,
+        dev: torch.device,
+        f_override: float | None,
+    ) -> int:
+        """GPU spatial cross-strip / cross-world RootSIFT re-matching to close aerial loop gaps."""
+        n_adm = len(admitted_sorted)
+        if n_adm < 48:
+            return 0
+        t0 = perf_counter()
+        world_sets = {vid: set(w_ids) for vid, w_ids in view_to_worlds.items()}
+        C = torch.stack([-(global_poses[vid][:3, :3].float().t() @ global_poses[vid][:3, 3].float()) for vid in admitted_sorted], dim=0).to(dev)
+        fwd = F.normalize(torch.stack([global_poses[vid][:3, :3].float().t()[:, 2] for vid in admitted_sorted], dim=0).to(dev), dim=-1)
+
+        # Count existing cross-strip edges per view so starved strips (e.g. edge flight lines) get priority!
+        cross_deg: dict[int, int] = {vid: 0 for vid in admitted_sorted}
+        for ei, ej in edges.keys():
+            if ei in cross_deg and ej in cross_deg:
+                if abs(ei - ej) > 25 or (world_sets.get(ei) != world_sets.get(ej)):
+                    cross_deg[ei] += 1
+                    cross_deg[ej] += 1
+
+        d2_mat = torch.cdist(C, C).square()
+        cos_mat = (fwd @ fwd.t()).clamp(-1.0, 1.0)
+        idx_t = torch.tensor(admitted_sorted, device=dev, dtype=torch.long)
+        order_loc = sorted(range(n_adm), key=lambda li: (cross_deg[admitted_sorted[li]], li))
+
+        k_spatial = 8
+        cap_pairs = min(6000, 5 * n_adm)
+        cand_set: set[tuple[int, int]] = set()
+        cand_pairs: list[tuple[int, int]] = []
+        for li in order_loc:
+            vi = admitted_sorted[li]
+            wi_s = world_sets.get(vi)
+            valid_dir = cos_mat[li] > 0.35
+            valid_dir[li] = False
+            far_t = (idx_t - vi).abs() > 25
+            if wi_s is not None:
+                diff_w = torch.tensor([world_sets.get(vj) != wi_s for vj in admitted_sorted], device=dev, dtype=torch.bool)
+                mask = valid_dir & (far_t | diff_w)
+            else:
+                mask = valid_dir & far_t
+            if not mask.any():
+                continue
+            cost = torch.where(mask, d2_mat[li] / (cos_mat[li].clamp_min(0.35).square()), torch.full_like(d2_mat[li], 1e30))
+            k_take = min(k_spatial * 2, int(mask.sum().item()))
+            top_locs = torch.topk(cost, k=k_take, largest=False).indices.tolist()
+            added_for_i = 0
+            for lj in top_locs:
+                vj = admitted_sorted[lj]
+                pair = (vi, vj) if vi < vj else (vj, vi)
+                if pair in edges or pair in cand_set:
+                    continue
+                cand_set.add(pair)
+                cand_pairs.append(pair)
+                added_for_i += 1
+                if added_for_i >= k_spatial or len(cand_pairs) >= cap_pairs:
+                    break
+            if len(cand_pairs) >= cap_pairs:
+                break
+
+        del C, fwd, d2_mat, cos_mat, idx_t
+        if not cand_pairs:
+            return 0
+
+        need_views = sorted({u for p in cand_pairs for u in p})
+        vid_to_loc = {u: idx_u for idx_u, u in enumerate(need_views)}
+        local_pairs = [(vid_to_loc[i], vid_to_loc[j]) for i, j in cand_pairs]
+
+        if stage1_offloaded and stage1_ckpt is not None and stage1_ckpt.is_file():
+            s1_f = torch.load(stage1_ckpt, map_location="cpu", weights_only=False)
+            raw_f_all = s1_f.pop("features")
+            del s1_f
+            sub_feats = deserialize_view_features([raw_f_all[u] for u in need_views], dev=dev, compact=compact, consume=True)
+            del raw_f_all
+            gc.collect()
+            _trim_linux_heap()
+        else:
+            sub_feats = [feats[u] for u in need_views]
+
+        matched = match_rootsift_pairs_gpu(
+            [vf.kpts_xy for vf in sub_feats],
+            [vf.kpts_desc for vf in sub_feats],
+            [vf.kpts_score for vf in sub_feats],
+            local_pairs,
+            dev=dev,
+            ratio_thresh=0.80,
+            min_cos=0.68,
+            max_matches=self.cfg.max_matches_per_pair,
+            batch_size=32,
+        )
+        if stage1_offloaded:
+            sub_feats.clear()
+            del sub_feats
+            gc.collect()
+            _trim_linux_heap()
+
+        w, h = images.width, images.height
+        f_thresh_px = max(2.0, 0.0028 * float(max(w, h)))
+        min_edge_inl = self.cfg.min_inliers
+        k_map: dict[int, Tensor] = {u: _focal_for_view(images, u, f_override, dev) for u in need_views}
+        n_added = 0
+        for (i, j), loc_p in zip(cand_pairs, local_pairs):
+            if loc_p not in matched:
+                continue
+            idx_i, idx_j, pts_i_d, pts_j_d, w_d = matched[loc_p]
+            pts_i_d, pts_j_d, w_d = pts_i_d.to(dev), pts_j_d.to(dev), w_d.to(dev)
+            if pts_i_d.size(0) < max(8, min_edge_inl):
+                continue
+            F_mat, inl_f, n_inl_f = estimate_fundamental_ransac(
+                pts_i_d, pts_j_d, w_d, iters=self.cfg.ransac_iters, thresh_px=f_thresh_px, min_inliers=min_edge_inl, seed=self.cfg.seed + i * 131 + j
+            )
+            if F_mat is not None and n_inl_f >= min_edge_inl:
+                pi_in, pj_in, w_in = pts_i_d[inl_f], pts_j_d[inl_f], w_d[inl_f]
+                idx_i_in = idx_i[inl_f.to(idx_i.device)]
+                idx_j_in = idx_j[inl_f.to(idx_j.device)]
+                edges[(i, j)] = _PairEdge(
+                    i=i,
+                    j=j,
+                    pts_i_px=pi_in.to(store_dev),
+                    pts_j_px=pj_in.to(store_dev),
+                    pts_i_norm=pixel_to_norm(pi_in, k_map[i]).to(store_dev),
+                    pts_j_norm=pixel_to_norm(pj_in, k_map[j]).to(store_dev),
+                    weights=w_in.to(store_dev),
+                    beams=[
+                        RelativePoseBeam(
+                            T_21=torch.eye(4, dtype=torch.float32, device=store_dev),
+                            inlier_mask=torch.ones(n_inl_f, dtype=torch.bool, device=store_dev),
+                            inliers=n_inl_f,
+                            score=float(w_in.sum().item()),
+                            parallax_deg=0.0,
+                        )
+                    ],
+                    idx_i=idx_i_in.to(store_dev),
+                    idx_j=idx_j_in.to(store_dev),
+                    F_mat=F_mat.to(store_dev),
+                    num_inliers=n_inl_f,
+                    homography_ratio=1.0,
+                )
+                n_added += 1
+
+        del matched
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+        print(
+            f"[Stage 2/3 SpatialLoopMatch] tested={len(cand_pairs)} | added_F_edges={n_added} | total_F_edges={len(edges)} ({perf_counter() - t0:.1f}s)",
+            flush=True,
+        )
+        return n_added
+
+    @torch.no_grad()
+    def _triangulate_cross_strip_ties(
+        self,
+        global_tracks: TrackBank,
+        edges: dict[tuple[int, int], _PairEdge],
+        view_to_worlds: dict[int, list[int]],
+        global_poses: dict[int, Tensor],
+        K_fn: Callable[[int], Tensor],
+        *,
+        ext: float,
+        max_reproj_px: float,
+        max_per_edge: int = 32,
+        tr_store_dev: torch.device,
+        tr_feat_dtype: torch.dtype | None,
+        dev: torch.device,
+    ) -> int:
+        """Triangulate direct multi-strip 3D tie-tracks from F-verified cross-strip edges not yet in TrackBank."""
+        first_tr = next((tr for tr in global_tracks.tracks if tr is not None), None)
+        if first_tr is None:
+            return 0
+        dummy_feat = torch.zeros_like(first_tr.feat, device=tr_store_dev, dtype=(tr_feat_dtype or first_tr.feat.dtype))
+        world_sets = {vid: set(w_ids) for vid, w_ids in view_to_worlds.items()}
+        k_cache: dict[int, Tensor] = {}
+        n_added = 0
+
+        for (i, j) in sorted(edges):
+            if i not in global_poses or j not in global_poses:
+                continue
+            wi_s, wj_s = world_sets.get(i), world_sets.get(j)
+            if abs(i - j) <= 25 and (wi_s is not None and wj_s is not None and wi_s == wj_s and len(wi_s) == 1):
+                continue
+            edge = edges[(i, j)]
+            if edge.idx_i is None or edge.idx_j is None or edge.idx_i.numel() == 0:
+                continue
+            ki_l, kj_l = edge.idx_i.tolist(), edge.idx_j.tolist()
+            w_l = edge.weights.tolist()
+            free_rows = [
+                (w_l[m], m, int(ki_l[m]), int(kj_l[m]))
+                for m in range(min(len(ki_l), len(kj_l), len(w_l)))
+                if int(ki_l[m]) >= 0
+                and int(kj_l[m]) >= 0
+                and (i, int(ki_l[m])) not in global_tracks.kp_to_track
+                and (j, int(kj_l[m])) not in global_tracks.kp_to_track
+            ]
+            if not free_rows:
+                continue
+            free_rows.sort(reverse=True)
+            free_rows = free_rows[:max_per_edge]
+            sel_m = torch.tensor([r[1] for r in free_rows], dtype=torch.long)
+            pi = edge.pts_i_px[sel_m].to(dev, dtype=torch.float32)
+            pj = edge.pts_j_px[sel_m].to(dev, dtype=torch.float32)
+            Ki = k_cache.setdefault(i, K_fn(i).to(dev, dtype=torch.float32))
+            Kj = k_cache.setdefault(j, K_fn(j).to(dev, dtype=torch.float32))
+            eff_f = max(20.0, float(Ki[0, 0].item()))
+            pts_tri, ok_tri = triangulate_points(
+                pixel_to_norm(pi, Ki),
+                pixel_to_norm(pj, Kj),
+                global_poses[i].to(dev),
+                global_poses[j].to(dev),
+                min_parallax_deg=1.0,
+                max_reproj_norm=float(max_reproj_px) / eff_f,
+            )
+            ok_tri = ok_tri & torch.isfinite(pts_tri).all(dim=-1) & (pts_tri.norm(dim=-1) < 12.0 * float(ext))
+            if not ok_tri.any():
+                continue
+            for loc_k in ok_tri.nonzero(as_tuple=False).squeeze(-1).tolist():
+                _, _, ki_v, kj_v = free_rows[loc_k]
+                if (i, ki_v) in global_tracks.kp_to_track or (j, kj_v) in global_tracks.kp_to_track:
+                    continue
+                global_tracks.add_track(
+                    _Track(
+                        xyz=pts_tri[loc_k].to(tr_store_dev).detach(),
+                        feat=dummy_feat,
+                        obs={i: pi[loc_k].to(tr_store_dev).detach(), j: pj[loc_k].to(tr_store_dev).detach()},
+                        obs_kp={i: ki_v, j: kj_v},
+                    )
+                )
+                n_added += 1
+        return n_added
+
     def align_and_initialize(
         self,
         images,
@@ -1754,9 +1995,21 @@ class WorldGraphAligner:
             gc.collect()
             _trim_linux_heap()
 
-        anchor_w = max(range(len(world_results)), key=lambda wi: len(world_results[wi]["admitted_views"]))
+        f_cal_worlds = [
+            float(wr.get("calibrated_focal_px", 0.0))
+            for wr in world_results
+            if abs(float(wr.get("calibrated_focal_px", 0.0)) - float(wr.get("focal_sweep_px", 0.0))) > 0.5
+        ]
+        f_med_cal = float(torch.tensor(f_cal_worlds).median().item()) if f_cal_worlds else 0.0
+        anchor_w = max(
+            range(len(world_results)),
+            key=lambda wi: (
+                len(world_results[wi]["admitted_views"]),
+                -abs(float(world_results[wi].get("calibrated_focal_px", f_med_cal)) - f_med_cal) if f_med_cal > 0.0 else 0.0,
+            ),
+        )
         meta_anc = images.get_meta(world_results[anchor_w]["seed_pair"][0]) if hasattr(images, "get_meta") else images.items[world_results[anchor_w]["seed_pair"][0]]
-        f_base_world = float(world_results[anchor_w].get("calibrated_focal_px", meta_anc.fx_init))
+        f_base_world = f_med_cal if f_med_cal > 0.0 else float(world_results[anchor_w].get("calibrated_focal_px", meta_anc.fx_init))
         use_f_override = f_base_world if getattr(meta_anc, "focal_source", "default") == "default" else None
 
         view_to_worlds: dict[int, list[int]] = {}
@@ -1833,7 +2086,7 @@ class WorldGraphAligner:
             gc.collect()
             _trim_linux_heap()
 
-        global_sim3 = optimize_sim3_pose_graph(len(world_results), bridge_edges, anchor_world=anchor_w, steps=100, lr=0.03)
+        global_sim3 = optimize_sim3_pose_graph(len(world_results), bridge_edges, anchor_world=anchor_w, steps=400, lr=0.04)
         conn_adj: dict[int, set[int]] = {wi: set() for wi in range(len(world_results))}
         for wa, wb, *_ in bridge_edges:
             conn_adj[wa].add(wb)
@@ -1917,7 +2170,13 @@ class WorldGraphAligner:
             gc.collect()
             _trim_linux_heap()
 
-        n_em, n_eo = fuse_cross_world_edges(global_tracks, edges, view_to_worlds, global_poses, lambda vid: _focal_for_view(images, vid, use_f_override, dev), max_reproj_px=max(12.0, 0.012 * float(images.width)), device=dev)
+        # Pass 1 (Coarse): accept wide F-verified cross-world matches (up to 6% width) so 3-4 deg Sim(3) seams fuse!
+        n_em, n_eo = fuse_cross_world_edges(
+            global_tracks, edges, view_to_worlds, global_poses,
+            lambda vid: _focal_for_view(images, vid, use_f_override, dev),
+            max_reproj_px=max(55.0, 0.060 * float(images.width)),
+            device=dev,
+        )
         print(f"[Stage 2/3 CrossWorldMerge] worlds={len(conn_list)} | tracks={len(global_tracks)} | edge_merges={n_em} | edge_obs={n_eo}", flush=True)
 
         # Canonical scale calibration on stitched global world
@@ -1940,13 +2199,17 @@ class WorldGraphAligner:
         ext = max(1.0, float(cal.extent_unit.item()) / base_u)
         axes = F.normalize(torch.stack([global_poses[vid][:3, 2].float() for vid in admitted_sorted], dim=0), dim=-1) if len(admitted_sorted) >= 2 else None
         min_dot = float((axes @ axes.t()).min().clamp(-1.0, 1.0).item()) if axes is not None else 1.0
-        do_focal_ba = getattr(meta_anc, "focal_source", "default") == "default" and len(admitted_sorted) >= 12 and min_dot <= 0.707
+        do_focal_ba = getattr(meta_anc, "focal_source", "default") == "default" and len(admitted_sorted) >= 12 and min_dot <= 0.94
 
         f_scale_box: list[float] = []
         t_ba1 = perf_counter()
         f_before_ba1 = use_f_override if use_f_override is not None else float(meta_anc.fx_init)
+        # GlobalBA1: wide robust Cauchy loop-closure solve (do NOT prematurely prune cross-strip tracks before seam closes!)
         ba_reproj = self._run_sparse_ba(
-            global_poses, images, global_tracks, admitted_set, anchor_view=anchor_v0, scale_ref_view=anchor_v1, focal_override=use_f_override, max_iters=20, huber_delta_px=max(2.0, 0.003 * float(images.width)), loss_type="cauchy", max_rad=12.0 * ext, max_filter_px=max(3.5, 0.005 * float(images.width)), optimize_focal=do_focal_ba, focal_scale_out=f_scale_box
+            global_poses, images, global_tracks, admitted_set, anchor_view=anchor_v0, scale_ref_view=anchor_v1,
+            focal_override=use_f_override, max_iters=35, huber_delta_px=max(4.0, 0.005 * float(images.width)),
+            loss_type="cauchy", max_rad=12.0 * ext, max_filter_px=max(28.0, 0.030 * float(images.width)),
+            optimize_focal=do_focal_ba, focal_scale_out=f_scale_box,
         )
         calibrated_focal = f_base_world if use_f_override is not None else float(meta_anc.fx_init)
         if do_focal_ba and f_scale_box:
@@ -1955,9 +2218,57 @@ class WorldGraphAligner:
                 use_f_override = calibrated_focal
         print(f"[Stage 2/3 GlobalBA1] views={len(admitted_set)} | reproj_px={ba_reproj * f_before_ba1:.2f} | f={calibrated_focal:.1f}px ({perf_counter() - t_ba1:.1f}s)", flush=True)
 
-        n_em2, n_eo2 = fuse_cross_world_edges(global_tracks, edges, view_to_worlds, global_poses, lambda vid: _focal_for_view(images, vid, use_f_override, dev), max_reproj_px=max(4.5, 0.005 * float(images.width)), device=dev)
-        if n_em2 > 0 or n_eo2 > 0:
-            print(f"[Stage 2/3 CrossWorldMergePostBA] tracks={len(global_tracks)} | edge_merges={n_em2} | edge_obs={n_eo2}", flush=True)
+        # Pass 2: Spatial cross-strip re-matching + full cross-strip fusion & tie-track triangulation + GlobalBA2
+        self._expand_spatial_cross_strip_edges(
+            images, feats, edges, global_poses, admitted_sorted, view_to_worlds,
+            stage1_ckpt=stage1_ckpt, stage1_offloaded=stage1_offloaded, compact=compact,
+            store_dev=store_dev, dev=dev, f_override=use_f_override,
+        )
+        n_em2, n_eo2 = fuse_cross_world_edges(
+            global_tracks, edges, {}, global_poses,
+            lambda vid: _focal_for_view(images, vid, use_f_override, dev),
+            max_reproj_px=max(24.0, 0.025 * float(images.width)),
+            device=dev,
+        )
+        n_ties = self._triangulate_cross_strip_ties(
+            global_tracks, edges, view_to_worlds, global_poses,
+            lambda vid: _focal_for_view(images, vid, use_f_override, dev),
+            ext=ext, max_reproj_px=max(16.0, 0.018 * float(images.width)),
+            max_per_edge=32, tr_store_dev=tr_store_dev, tr_feat_dtype=tr_feat_dtype, dev=dev,
+        )
+        if n_em2 > 0 or n_eo2 > 0 or n_ties > 0:
+            print(f"[Stage 2/3 CrossWorldMergePostBA] tracks={len(global_tracks)} | edge_merges={n_em2} | edge_obs={n_eo2} | cross_ties={n_ties}", flush=True)
+
+        retriangulate_tracks(
+            global_tracks, global_poses, lambda vid: _focal_for_view(images, vid, use_f_override, dev),
+            min_parallax_deg=0.8, max_reproj_px=max(10.0, 0.010 * float(images.width)), max_rad=12.0 * ext, device=dev,
+        )
+        global_tracks._view_obs_cache.clear()
+        global_tracks._all_active_cache = None
+
+        f_scale_box_mid: list[float] = []
+        t_ba_mid = perf_counter()
+        f_before_bam = use_f_override if use_f_override is not None else calibrated_focal
+        ba_reproj = self._run_sparse_ba(
+            global_poses, images, global_tracks, admitted_set, anchor_view=anchor_v0, scale_ref_view=anchor_v1,
+            focal_override=use_f_override, max_iters=30, huber_delta_px=max(1.5, 0.002 * float(images.width)),
+            loss_type="cauchy", max_rad=12.0 * ext, max_filter_px=max(6.0, 0.006 * float(images.width)),
+            optimize_focal=do_focal_ba, focal_scale_out=f_scale_box_mid,
+        )
+        if do_focal_ba and f_scale_box_mid:
+            calibrated_focal = max(0.45 * float(images.width), min(2.0 * float(images.width), calibrated_focal * float(f_scale_box_mid[0])))
+            if use_f_override is not None:
+                use_f_override = calibrated_focal
+        print(f"[Stage 2/3 GlobalBA2] views={len(admitted_set)} | reproj_px={ba_reproj * f_before_bam:.2f} | f={calibrated_focal:.1f}px ({perf_counter() - t_ba_mid:.1f}s)", flush=True)
+
+        n_em3, n_eo3 = fuse_cross_world_edges(
+            global_tracks, edges, {}, global_poses,
+            lambda vid: _focal_for_view(images, vid, use_f_override, dev),
+            max_reproj_px=max(4.5, 0.004 * float(images.width)),
+            device=dev,
+        )
+        if n_em3 > 0 or n_eo3 > 0:
+            print(f"[Stage 2/3 CrossWorldMergeTight] tracks={len(global_tracks)} | edge_merges={n_em3} | edge_obs={n_eo3}", flush=True)
 
         # Global Post-Stitch PnP recovery pass over remaining unadmitted views
         if len(admitted_set) < v:
@@ -2061,13 +2372,13 @@ class WorldGraphAligner:
         t_ba2 = perf_counter()
         f_before_ba2 = use_f_override if use_f_override is not None else calibrated_focal
         ba_reproj = self._run_sparse_ba(
-            global_poses, images, global_tracks, admitted_set, anchor_view=anchor_v0, scale_ref_view=anchor_v1, focal_override=use_f_override, max_iters=18, huber_delta_px=max(1.2, 0.002 * float(images.width)), loss_type="huber", max_rad=12.0 * ext, max_filter_px=max(3.0, 0.004 * float(images.width)), optimize_focal=do_focal_ba, optimize_distortion=self.cfg.optimize_distortion, focal_scale_out=f_scale_box2, distortion_out=dist_box2
+            global_poses, images, global_tracks, admitted_set, anchor_view=anchor_v0, scale_ref_view=anchor_v1, focal_override=use_f_override, max_iters=25, huber_delta_px=max(1.0, 0.0012 * float(images.width)), loss_type="huber", max_rad=12.0 * ext, max_filter_px=max(2.5, 0.003 * float(images.width)), optimize_focal=do_focal_ba, optimize_distortion=self.cfg.optimize_distortion, focal_scale_out=f_scale_box2, distortion_out=dist_box2
         )
         if do_focal_ba and f_scale_box2:
             calibrated_focal = max(0.45 * float(images.width), min(2.0 * float(images.width), calibrated_focal * float(f_scale_box2[0])))
         k1_g = float(dist_box2[0]) if len(dist_box2) >= 2 else 0.0
         k2_g = float(dist_box2[1]) if len(dist_box2) >= 2 else 0.0
-        print(f"[Stage 2/3 GlobalBA2] views={len(admitted_set)} | reproj_px={ba_reproj * f_before_ba2:.2f} | f={calibrated_focal:.1f}px ({perf_counter() - t_ba2:.1f}s)", flush=True)
+        print(f"[Stage 2/3 GlobalBA3] views={len(admitted_set)} | reproj_px={ba_reproj * f_before_ba2:.2f} | f={calibrated_focal:.1f}px ({perf_counter() - t_ba2:.1f}s)", flush=True)
 
         num_global_tracks = len(global_tracks)
         field = self._build_seed_field(

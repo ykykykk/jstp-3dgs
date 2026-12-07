@@ -800,7 +800,11 @@ def optimize_sim3_pose_graph(
     e_ts = e_t.norm(dim=-1).clamp_min(1.0).unsqueeze(-1)
 
     opt = torch.optim.Adam([ls_p, rot_p, t_p], lr=lr)
-    for _ in range(max(1, steps)):
+    n_st = max(1, int(steps))
+    for st in range(n_st):
+        if n_st >= 20:
+            cos_f = 0.02 + 0.98 * 0.5 * (1.0 + math.cos(math.pi * float(st) / float(n_st - 1)))
+            opt.param_groups[0]["lr"] = float(lr) * cos_f
         opt.zero_grad(set_to_none=True)
         ls_e = torch.where(anc_mask, z_s, ls_p)
         R_all = rodrigues_to_mat(torch.where(anc_mask.unsqueeze(-1), z_3, rot_p))

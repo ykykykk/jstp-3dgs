@@ -508,6 +508,25 @@ def _prepare_resident_splats(ply_path: str | Path, device: torch.device, max_spl
     del sh_dc, sh_rest, data
     gc.collect()
 
+    # Auto-detect 2DGS thin surfels vs 3DGS ellipsoids (checks sibling report.json first, then physical flatness s_z/min(s_x,s_y))
+    detected_mode = "3dgs"
+    rep_p = Path(ply_path).parent / "report.json"
+    if rep_p.is_file():
+        try:
+            rep_d = json.loads(rep_p.read_text(encoding="utf-8"))
+            sm_rep = str((rep_d.get("config") or {}).get("surface_mode", "")).lower()
+            if sm_rep in ("2dgs", "3dgs"):
+                detected_mode = sm_rep
+        except Exception:
+            pass
+    if detected_mode != "2dgs" and log_scales_g.size(0) > 0:
+        with torch.no_grad():
+            step_s = max(1, int(log_scales_g.size(0)) // 16384)
+            ls_sub = log_scales_g[::step_s]
+            ratio_z = torch.exp((ls_sub[:, 2] - torch.minimum(ls_sub[:, 0], ls_sub[:, 1])).clamp(-12.0, 6.0))
+            if float(ratio_z.median().item()) < 0.08:
+                detected_mode = "2dgs"
+
     return {
         "means": means_g,
         "quats": quats_g,
@@ -518,6 +537,7 @@ def _prepare_resident_splats(ply_path: str | Path, device: torch.device, max_spl
         "num_gaussians": int(means_g.size(0)),
         "total_ply_gaussians": int(n_raw),
         "max_sh_degree": _sh_degree_from_coeffs(int(sh_coeffs.size(1))),
+        "surface_mode": detected_mode,
         "device": device,
         "vram_guard": vram_info,
     }
@@ -566,6 +586,7 @@ def _render_single_frame(
     sh_degree: int = 3,
     bg_rgb: tuple[float, float, float] = (0.0, 0.0, 0.0),
     backend: str = "auto",
+    surface_mode: str | None = None,
 ) -> np.ndarray:
     """Render one view into [H, W, 3] uint8 under torch.inference_mode()."""
     dev = scene["device"]
@@ -576,6 +597,7 @@ def _render_single_frame(
     K_t = torch.from_numpy(np.asarray(K_np, dtype=np.float32)).to(device=dev)
     bg_t = torch.tensor(bg_rgb, device=dev, dtype=torch.float32)
     eff_sh = min(int(sh_degree), int(scene["max_sh_degree"]))
+    eff_surf = str(surface_mode or scene.get("surface_mode", "3dgs")).lower()
 
     with torch.inference_mode():
         out = render_gaussians(
@@ -592,6 +614,9 @@ def _render_single_frame(
             bg_color=bg_t,
             need_depth=(render_mode.upper() == "DEPTH"),
             backend=backend,
+            surface_mode=eff_surf,
+            packed=(eff_surf != "2dgs"),
+            antialiased=True,
         )
         mode_u = render_mode.upper()
         if mode_u == "DEPTH":
@@ -961,6 +986,11 @@ def launch_cloud_viewer(
 
     with server.gui.add_folder("JSTP 3DGS Viewer"):
         mode_dd = server.gui.add_dropdown("Render Mode", options=("RGB", "Depth", "Alpha"), initial_value="RGB")
+        surf_dd = server.gui.add_dropdown(
+            "Surface Mode",
+            options=("2dgs", "3dgs"),
+            initial_value=str(scene.get("surface_mode", "3dgs")),
+        )
         res_slider = server.gui.add_slider("Resolution Scale", min=0.25, max=1.0, step=0.05, initial_value=1.0)
         sh_slider = server.gui.add_slider(
             "SH Degree",
@@ -1082,6 +1112,7 @@ def launch_cloud_viewer(
                 render_mode=str(mode_dd.value),
                 sh_degree=int(sh_slider.value),
                 bg_rgb=_BG_MAP.get(str(bg_dd.value).lower(), (0.0, 0.0, 0.0)),
+                surface_mode=str(surf_dd.value),
             )
             shot_dir = p_ply.parent / "viewer_screenshots"
             shot_dir.mkdir(parents=True, exist_ok=True)
@@ -1115,6 +1146,7 @@ def launch_cloud_viewer(
             render_mode=str(mode_dd.value),
             sh_degree=int(sh_slider.value),
             bg_rgb=_BG_MAP.get(str(bg_dd.value).lower(), (0.0, 0.0, 0.0)),
+            surface_mode=str(surf_dd.value),
         )
 
     viewer_params = inspect.signature(nerfview.Viewer.__init__).parameters
