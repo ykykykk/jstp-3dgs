@@ -395,14 +395,14 @@ def build_direct_surfel_seed(
                 vn_ok = valid_map[nl][vn.clamp(0, sh - 1), un.clamp(0, sw - 1)]
                 match = inb & vn_ok & ((zn - dn_samp).abs() <= float(rel_depth_tol) * zn)
                 agree += match.int()
-            min_ag = 2 if len(nbr_r_ids) >= 3 else 1
+            min_ag = 3 if (is_huge_img and len(nbr_r_ids) >= 4) else (2 if len(nbr_r_ids) >= 3 else 1)
             keep_c = agree >= min_ag
             if not keep_c.any():
                 continue
             P_flat, N_flat, D_flat, C_flat = P_flat[keep_c], N_flat[keep_c], D_flat[keep_c], C_flat[keep_c]
 
         # Footprint scale directly from pixel size at depth D (calibrated to 2DGS disc radius!)
-        s_xy = (0.75 * D_flat / max(20.0, fx)).clamp(min=0.0005 * ext, max=0.06 * ext)
+        s_xy = (0.65 * D_flat / max(20.0, fx)).clamp(min=0.0004 * ext, max=0.04 * ext)
         pts_parts.append(P_flat)
         nrm_parts.append(N_flat)
         col_parts.append(C_flat)

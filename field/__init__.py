@@ -3,6 +3,7 @@ from .explicit import ExplicitGaussianField, sh_coeff_count
 from .ply_io import (
     PlyMemmapReader,
     _read_ply_header,
+    clean_and_orient_ply_for_export,
     export_compressed_ply,
     inspect_ply_header_stats,
     load_compressed_ply,
@@ -20,6 +21,7 @@ __all__ = [
     "ExplicitGaussianField",
     "PlyMemmapReader",
     "_read_ply_header",
+    "clean_and_orient_ply_for_export",
     "export_compressed_ply",
     "inspect_ply_header_stats",
     "load_compressed_ply",

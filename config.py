@@ -33,7 +33,7 @@ class JSTP3DGSConfig:
     beam_width: int = 3
     max_matches_per_pair: int = 1024
     rootsift_max_kpts: int = 4096
-    optimize_distortion: bool = False
+    optimize_distortion: bool = True
     min_inliers: int = 18
     ransac_iters: int = 512
     pnp_iters: int = 384
@@ -118,6 +118,7 @@ _SMOKE = JSTP3DGSConfig(
     image_height=86,
     sh_degree=2,
     direct_surfel_init=False,
+    optimize_distortion=False,
     top_k_neighbors=4,
     beam_width=2,
     max_matches_per_pair=160,

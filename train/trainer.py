@@ -217,10 +217,10 @@ class SceneTrainer:
         lr_g_scale = min(2.0, math.sqrt(float(b_views))) if b_views >= 2 else 1.0
 
         # Exact 1:1 native-pixel tile grid for >4MP photos (zero downscaling, bit-identical rays!)
-        # On >=20GB GPUs, use larger <=12MP quadrants (e.g. 2x2 = 4096x2730 on 45MP -> 2.25x pixels/step, 4x fewer tiles!)
+        # ~3.2MP native crops (e.g. 4x4 of 2048x1365 on 45MP) run 4-5x faster per Adam step -> much tighter convergence!
         native_tiles: list[tuple[int, int, int, int]] | None = None
         if is_ultrares:
-            max_tile_px = 12_000_000.0 if (dev.type == "cuda" and profile.vram_gb >= 20.0) else 5_500_000.0
+            max_tile_px = 3_200_000.0 if (dev.type == "cuda" and profile.vram_gb >= 12.0) else 2_200_000.0
             nx = max(1, int(math.ceil(math.sqrt(float(images.width * images.height) / max_tile_px))))
             ny = nx
             cw_step = (images.width + nx - 1) // nx
@@ -252,7 +252,8 @@ class SceneTrainer:
                 block_diag = float((b_max - b_min).clamp_min(1e-3).norm().item())
             spatial_scale = max(1.0, min(global_scale, max(1.25 * block_diag, 1.5 * cam_rad_tr)))
         else:
-            spatial_scale = global_scale
+            # Cap spatial_scale relative to median scene extent so huge aerial footprints don't overshoot surfel LR
+            spatial_scale = min(global_scale, max(1.0, 3.0 * float(cal.extent_unit.item())))
         lr_means_init = 0.00016 * spatial_scale * lr_g_scale
         lr_means_final = 0.0000016 * spatial_scale * lr_g_scale
         cam_lr_max, cam_lr_min = 0.00025, 0.00002
@@ -344,7 +345,11 @@ class SceneTrainer:
                 and hasattr(field, "replace_gaussian_tensors")
             ):
                 try:
-                    surfel_cap = min(650_000 if len(train_views) >= 256 else 450_000, max(50_000, int(self.cfg.max_gaussians) // 3))
+                    hi_res_mvs = max(images.width, images.height) >= 2048
+                    surfel_cap = min(
+                        (400_000 if len(train_views) >= 256 else 320_000) if hi_res_mvs else (450_000 if len(train_views) >= 256 else 350_000),
+                        max(50_000, int(self.cfg.max_gaussians) // (4 if hi_res_mvs else 3)),
+                    )
                     kf_cap = min(96 if len(train_views) >= 256 else 64, len(train_views))
                     seed = build_direct_surfel_seed(
                         images,
@@ -352,10 +357,10 @@ class SceneTrainer:
                         train_views,
                         ext=ext_val,
                         max_keyframes=kf_cap,
-                        sweep_max_side=min(448, max(images.width, images.height)),
-                        num_planes=64,
-                        zncc_thresh=0.58,
-                        rel_depth_tol=0.03,
+                        sweep_max_side=min(560 if hi_res_mvs else 448, max(images.width, images.height)),
+                        num_planes=96 if hi_res_mvs else 72,
+                        zncc_thresh=0.68 if hi_res_mvs else 0.62,
+                        rel_depth_tol=0.012 if hi_res_mvs else 0.020,
                         max_new_surfels=surfel_cap,
                         dev=dev,
                     )
@@ -403,7 +408,7 @@ class SceneTrainer:
         prefetch_fut = None
         if is_ultrares and native_tiles:
             n_tiles = len(native_tiles)
-            tiles_per_burst = min(2, n_tiles)
+            tiles_per_burst = min(3, n_tiles) if n_tiles >= 9 else min(2, n_tiles)
             n_rem = max(1, self.cfg.consolidation_steps - start_step + 1)
             ultrares_sched = []
             # Cycle through shuffled permutations of ALL train_views without replacement so no corner is starved!
@@ -691,14 +696,17 @@ class SceneTrainer:
                         else:
                             ref_center, cam_rad = m_ref.median(dim=0).values, ext_val
                         radial_mult = ((m_ref - ref_center.unsqueeze(0)).norm(dim=-1) / max(ext_val, cam_rad)).clamp_min(1.0)
-                        max_scale_allowed = (0.08 * ext_val * radial_mult).clamp(max=max(0.15, 2.0 * max_scale_frac * ext_val))
+                        max_scale_allowed = (0.06 * ext_val * radial_mult).clamp(max=max(0.08, 1.5 * max_scale_frac * ext_val))
 
                         eff_pos_thresh = (
                             float(getattr(self.cfg, "pos_grad_thresh_2dgs", 0.00006))
                             if is_2dgs
                             else float(self.cfg.pos_grad_thresh)
                         )
-                        eff_split_rad = float(getattr(self.cfg, "split_rad_px", 5.0)) if is_2dgs else max(6.0, float(getattr(self.cfg, "split_rad_px", 5.0)))
+                        tile_side = max(native_tiles[0][2], native_tiles[0][3]) if (is_ultrares and native_tiles) else max(images.width, images.height)
+                        base_sr = float(getattr(self.cfg, "split_rad_px", 5.0))
+                        scaled_sr = max(base_sr, 0.004 * float(tile_side))
+                        eff_split_rad = scaled_sr if is_2dgs else max(6.0, scaled_sr)
                         g_res = apply_unified_growth_step(
                             field, opt,
                             pos_vec_acc=pos_vec_acc, pos_abs_acc=pos_abs_acc, sh_vec_acc=sh_vec_acc, sh_abs_acc=sh_abs_acc, vis_counts=vis_counts,

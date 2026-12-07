@@ -651,6 +651,8 @@ def transform_transforms_json_sim3(
     src_tf: str | Path,
     dst_tf: str | Path,
     S_4x4: np.ndarray,
+    *,
+    mark_metric_sim3: bool = True,
 ) -> Path:
     """Apply exact Sim(3) transform S = [[s*R, t], [0, 1]] to all camera c2w matrices in transforms.json."""
     src_p = Path(src_tf)
@@ -680,12 +682,271 @@ def transform_transforms_json_sim3(
         new_frames.append(fr_out)
 
     obj["frames"] = new_frames
-    obj["sim3_applied"] = np.asarray(S_4x4, dtype=np.float64).tolist()
-    obj["metric_scale_applied"] = float(scale)
+    if mark_metric_sim3:
+        obj["sim3_applied"] = np.asarray(S_4x4, dtype=np.float64).tolist()
+        obj["metric_scale_applied"] = float(scale)
+    else:
+        obj["upright_aligned"] = True
+        obj["upright_se3_applied"] = np.asarray(S_4x4, dtype=np.float64).tolist()
     tmp_p = dst_p.with_name(dst_p.name + ".tmp")
     tmp_p.write_text(json.dumps(obj, indent=2), encoding="utf-8")
     os.replace(tmp_p, dst_p)
     return dst_p
+
+
+def _rot_a_to_b_np(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Exact 3x3 SO(3) rotation mapping unit vector a -> unit vector b."""
+    u = np.asarray(a, dtype=np.float64).reshape(3)
+    u = u / max(1e-12, float(np.linalg.norm(u)))
+    v = np.asarray(b, dtype=np.float64).reshape(3)
+    v = v / max(1e-12, float(np.linalg.norm(v)))
+    c = float(np.clip(np.dot(u, v), -1.0, 1.0))
+    if c > 1.0 - 1e-9:
+        return np.eye(3, dtype=np.float64)
+    if c < -1.0 + 1e-9:
+        ortho = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(u[0]) < 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        axis = np.cross(u, ortho)
+        axis = axis / max(1e-12, float(np.linalg.norm(axis)))
+        K = np.array([[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]], dtype=np.float64)
+        return np.eye(3, dtype=np.float64) + 2.0 * (K @ K)
+    axis = np.cross(u, v)
+    s = float(np.linalg.norm(axis))
+    K = np.array([[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]], dtype=np.float64)
+    return np.eye(3, dtype=np.float64) + K + (K @ K) * ((1.0 - c) / max(1e-12, s * s))
+
+
+def clean_and_orient_ply_for_export(
+    ply_path: str | Path,
+    transforms_path: str | Path,
+    *,
+    surface_mode: str = "2dgs",
+    upright_align: bool = True,
+    prune_outliers: bool = True,
+    chunk_size: int = 250_000,
+) -> dict:
+    """Clean sky-dome/giant/underground floaters, clamp WebGL-safe 2DGS scale_2, and align PLY + transforms upright (-Y up).
+
+    Streams in bounded O(1) RAM so multi-million-splat PLYs clean and rotate cleanly in seconds.
+    """
+    from ..core.aruco_calib import compute_sh_rotation_matrices
+    from ..core.camera_paths import compute_scene_frame, load_transforms_json
+
+    ply_p = Path(ply_path)
+    tf_p = Path(transforms_path)
+    n_total, props, payload_off = _read_ply_header(ply_p)
+    if n_total <= 0 or not tf_p.is_file():
+        return {"num_before": int(n_total), "num_after": int(n_total), "pruned": 0, "upright_aligned": False}
+
+    tf_info = load_transforms_json(tf_p)
+    c2w_list = tf_info.get("c2w_list") or []
+    if len(c2w_list) < 2:
+        return {"num_before": int(n_total), "num_after": int(n_total), "pruned": 0, "upright_aligned": False}
+
+    dtype = np.dtype([(p, "<f4") for p in props])
+    f_rest_cols = [p for p in props if p.startswith("f_rest_")]
+    n_rest = len(f_rest_cols)
+    k_rest = n_rest // 3
+    max_deg = 3 if k_rest >= 15 else (2 if k_rest >= 8 else (1 if k_rest >= 3 else 0))
+    has_normals = all(c in props for c in ("nx", "ny", "nz"))
+
+    # Pass 0: bounded stride sample to compute robust scene centroid, scale stats, and universal upright vector
+    stride = max(1, n_total // 250_000)
+    mm = np.memmap(ply_p, dtype=dtype, mode="r", offset=payload_off, shape=(n_total,))
+    try:
+        samp = np.array(mm[::stride], copy=True)
+    finally:
+        _close_memmap(mm)
+        del mm
+
+    s_xyz = np.stack((samp["x"], samp["y"], samp["z"]), axis=1).astype(np.float64)
+    s_op = 1.0 / (1.0 + np.exp(-np.clip(samp["opacity"].astype(np.float64), -30.0, 30.0)))
+    s_smax = np.exp(np.maximum(samp["scale_0"].astype(np.float64), samp["scale_1"].astype(np.float64)))
+    s_fin = np.isfinite(s_xyz).all(axis=1) & np.isfinite(s_op) & np.isfinite(s_smax)
+    solid = s_fin & (s_op > 0.30)
+    if int(solid.sum()) < 32:
+        solid = s_fin
+    if int(solid.sum()) < 8:
+        return {"num_before": int(n_total), "num_after": int(n_total), "pruned": 0, "upright_aligned": False}
+
+    xyz_solid = s_xyz[solid]
+    med_pt = np.median(xyz_solid, axis=0)
+    frame = compute_scene_frame(xyz_solid, c2w_list)
+    up_src = np.asarray(frame["up"], dtype=np.float64)
+    up_src = up_src / max(1e-12, float(np.linalg.norm(up_src)))
+    is_aerial = bool(frame.get("is_aerial", False))
+
+    cam_pos = np.stack([m[:3, 3] for m in c2w_list], axis=0)
+    d_solid = np.linalg.norm(xyz_solid - med_pt[None, :], axis=1)
+    r95 = max(1e-3, float(np.percentile(d_solid, 95)))
+    r_cam = float(np.linalg.norm(cam_pos - med_pt[None, :], axis=1).max())
+    r_keep = max(2.2 * r95, 1.8 * r_cam, 1.0)
+    s_med = max(1e-6, float(np.median(s_smax[solid])))
+    s_max_cap = max(18.0 * s_med, 0.06 * r95)
+
+    h_lo, h_hi = -1e18, 1e18
+    if is_aerial:
+        in_core_s = d_solid <= r_keep
+        xyz_h = xyz_solid[in_core_s] if int(in_core_s.sum()) >= 32 else xyz_solid
+        h_solid = (xyz_h - med_pt[None, :]) @ up_src
+        h_cams = (cam_pos - med_pt[None, :]) @ up_src
+        h_p05, h_p25, h_p75, h_p95 = [float(v) for v in np.percentile(h_solid, [5, 25, 75, 95])]
+        h_iqr = max(0.05, h_p75 - h_p25)
+        h_span = min(max(0.05, h_p95 - h_p05), 4.0 * h_iqr)
+        h_cam_lo = float(np.percentile(h_cams, 5))
+        if h_cam_lo > h_p95:
+            h_hi = min(h_cam_lo - 0.15 * max(0.1, h_cam_lo - h_p95), h_p95 + max(1.5 * h_span, 3.0 * h_iqr))
+        else:
+            h_hi = h_p95 + max(1.5 * h_span, 3.0 * h_iqr)
+        h_lo = h_p05 - max(0.65 * h_span, 2.0 * h_iqr)
+
+    # Check sample prune fraction so synthetic/tiny scenes never lose too many splats
+    do_prune = bool(prune_outliers) and (n_total >= 1000)
+    if do_prune:
+        samp_dist = np.linalg.norm(s_xyz - med_pt[None, :], axis=1)
+        samp_keep = s_fin & (samp_dist <= r_keep) & (s_op >= 0.04) & (s_smax <= s_max_cap)
+        if is_aerial:
+            samp_h = (s_xyz - med_pt[None, :]) @ up_src
+            samp_keep &= (samp_h >= h_lo) & (samp_h <= h_hi)
+        if float(samp_keep.mean()) < 0.65:
+            # Fallback to conservative sky-dome-only filter if scene distribution is unusual
+            do_prune_strict = False
+        else:
+            do_prune_strict = True
+    else:
+        do_prune_strict = False
+
+    # Rigid SE(3) aligning up_src -> COLMAP/SuperSplat standard -Y up (0, -1, 0), centered at (0, 0, 0)
+    if upright_align:
+        R64 = _rot_a_to_b_np(up_src, np.array([0.0, -1.0, 0.0], dtype=np.float64))
+        t64 = -(R64 @ med_pt)
+    else:
+        R64 = np.eye(3, dtype=np.float64)
+        t64 = np.zeros(3, dtype=np.float64)
+    S_up = np.eye(4, dtype=np.float64)
+    S_up[:3, :3] = R64
+    S_up[:3, 3] = t64
+    R32 = R64.astype(np.float32)
+    q_r = _rotmat_to_quat_wxyz_np(R64)
+    need_rot = upright_align and (float(np.linalg.norm(R64 - np.eye(3))) > 1e-6 or float(np.linalg.norm(t64)) > 1e-6)
+    sh_mats = {b: M.astype(np.float32) for b, M in compute_sh_rotation_matrices(R64, max_degree=max_deg).items()} if (need_rot and max_deg > 0) else {}
+
+    # Stream-clean & transform payload into a temp binary body, then assemble final PLY atomically
+    body_tmp = ply_p.with_name(ply_p.name + ".clean_body.tmp")
+    out_tmp = ply_p.with_name(ply_p.name + ".clean.tmp")
+    step_c = max(1, int(chunk_size))
+    n_kept = 0
+    is_2dgs = str(surface_mode).lower() == "2dgs"
+
+    with open(ply_p, "rb") as fin, open(body_tmp, "wb") as fbody:
+        fin.seek(payload_off)
+        rem = n_total
+        while rem > 0:
+            take = min(step_c, rem)
+            arr = np.fromfile(fin, dtype=dtype, count=take)
+            if len(arr) == 0:
+                break
+            rem -= len(arr)
+
+            raw_f = arr.view("<f4").reshape(len(arr), len(props))
+            keep = np.isfinite(raw_f).all(axis=1)
+            if do_prune:
+                xyz_c = np.stack((arr["x"], arr["y"], arr["z"]), axis=1).astype(np.float64)
+                dist_c = np.linalg.norm(xyz_c - med_pt[None, :], axis=1)
+                keep &= (dist_c <= r_keep)
+                if do_prune_strict:
+                    op_c = 1.0 / (1.0 + np.exp(-np.clip(arr["opacity"].astype(np.float64), -30.0, 30.0)))
+                    smax_c = np.exp(np.maximum(arr["scale_0"].astype(np.float64), arr["scale_1"].astype(np.float64)))
+                    keep &= (op_c >= 0.04) & (smax_c <= s_max_cap)
+                    if is_aerial:
+                        h_c = (xyz_c - med_pt[None, :]) @ up_src
+                        keep &= (h_c >= h_lo) & (h_c <= h_hi)
+
+            if not np.any(keep):
+                continue
+            out_arr = np.array(arr[keep], copy=True)
+            m = len(out_arr)
+
+            # WebGL/SuperSplat-safe thickness floor for 2DGS surfels (10:1 flat disc, avoids fp16 razor streaks)
+            if is_2dgs:
+                min_s01 = np.minimum(out_arr["scale_0"], out_arr["scale_1"])
+                out_arr["scale_2"] = np.maximum(out_arr["scale_2"], min_s01 - np.float32(2.302585))
+
+            if need_rot:
+                xyz = np.stack((out_arr["x"], out_arr["y"], out_arr["z"]), axis=1).astype(np.float64)
+                xyz_new = (xyz @ R64.T + t64[None, :]).astype(np.float32)
+                out_arr["x"], out_arr["y"], out_arr["z"] = xyz_new[:, 0], xyz_new[:, 1], xyz_new[:, 2]
+
+                if has_normals:
+                    nrm = np.stack((out_arr["nx"], out_arr["ny"], out_arr["nz"]), axis=1).astype(np.float32)
+                    if np.any(nrm != 0.0):
+                        nrm_new = nrm @ R32.T
+                        out_arr["nx"], out_arr["ny"], out_arr["nz"] = nrm_new[:, 0], nrm_new[:, 1], nrm_new[:, 2]
+
+                q_in = np.stack((out_arr["rot_0"], out_arr["rot_1"], out_arr["rot_2"], out_arr["rot_3"]), axis=1).astype(np.float64)
+                q_new = _quat_left_mul_wxyz_np(q_r, q_in)
+                out_arr["rot_0"], out_arr["rot_1"], out_arr["rot_2"], out_arr["rot_3"] = (
+                    q_new[:, 0], q_new[:, 1], q_new[:, 2], q_new[:, 3]
+                )
+
+                if n_rest > 0 and max_deg > 0:
+                    f_flat = np.stack([out_arr[c] for c in f_rest_cols], axis=1).astype(np.float32, copy=False)
+                    sh_c = f_flat.reshape(m, 3, k_rest)
+                    sh_rot = sh_c.copy()
+                    if k_rest >= 3 and 1 in sh_mats:
+                        sh_rot[:, :, 0:3] = np.einsum("ij,ncj->nci", sh_mats[1], sh_c[:, :, 0:3])
+                    if k_rest >= 8 and 2 in sh_mats:
+                        sh_rot[:, :, 3:8] = np.einsum("ij,ncj->nci", sh_mats[2], sh_c[:, :, 3:8])
+                    if k_rest >= 15 and 3 in sh_mats:
+                        sh_rot[:, :, 8:15] = np.einsum("ij,ncj->nci", sh_mats[3], sh_c[:, :, 8:15])
+                    sh_flat_out = sh_rot.reshape(m, n_rest)
+                    for ci, cname in enumerate(f_rest_cols):
+                        out_arr[cname] = sh_flat_out[:, ci]
+
+            fbody.write(np.ascontiguousarray(out_arr, dtype=dtype).tobytes())
+            n_kept += m
+
+    header_lines = [
+        "ply",
+        "format binary_little_endian 1.0",
+        f"element vertex {n_kept}",
+        *[f"property float {p}" for p in props],
+        "end_header\n",
+    ]
+    header_bytes = "\n".join(header_lines).encode("ascii")
+    copy_buf = 16 * 1024 * 1024
+    try:
+        with open(out_tmp, "wb") as fout, open(body_tmp, "rb") as fbody:
+            fout.write(header_bytes)
+            while True:
+                blk = fbody.read(copy_buf)
+                if not blk:
+                    break
+                fout.write(blk)
+        os.replace(out_tmp, ply_p)
+    finally:
+        if body_tmp.exists():
+            try:
+                body_tmp.unlink()
+            except Exception:
+                pass
+        if out_tmp.exists():
+            try:
+                out_tmp.unlink()
+            except Exception:
+                pass
+
+    if need_rot:
+        transform_transforms_json_sim3(tf_p, tf_p, S_up, mark_metric_sim3=False)
+
+    return {
+        "num_before": int(n_total),
+        "num_after": int(n_kept),
+        "pruned": int(n_total - n_kept),
+        "is_aerial": bool(is_aerial),
+        "upright_aligned": bool(need_rot),
+        "r_keep": round(float(r_keep), 3),
+        "s_max_cap": round(float(s_max_cap), 5),
+    }
 
 
 def save_comparison_grid(

@@ -16,6 +16,7 @@ from .core.hardware import compute_auto_profile, configure_torch_backends, forma
 from .eval import eval_poses, run_diagnostics
 from .mesh import extract_isaac_meshes
 from .field.ply_io import (
+    clean_and_orient_ply_for_export,
     export_compressed_ply,
     inspect_ply_header_stats,
     load_ply_frustum_subset,
@@ -488,6 +489,23 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
             out_dir / "preview_native_1to1.png", gt_crops_1to1, pred_crops_1to1, max_col_width=0
         )
 
+    # Clean sky-dome/underground/giant floaters, clamp WebGL-safe 2DGS scale_2, and align PLY + transforms upright (-Y up)
+    export_clean_info: dict = {}
+    if ply_path.is_file() and tf_path.is_file():
+        export_clean_info = clean_and_orient_ply_for_export(
+            ply_path,
+            tf_path,
+            surface_mode=cfg.surface_mode,
+        )
+        if export_clean_info.get("num_after", 0) > 0:
+            cons_rep.final_gaussians = int(export_clean_info["num_after"])
+            print(
+                f"[ExportClean] {export_clean_info['num_before']:,} -> {export_clean_info['num_after']:,} gaussians "
+                f"(pruned={export_clean_info['pruned']:,} | aerial={export_clean_info.get('is_aerial', False)} | "
+                f"upright_aligned={export_clean_info.get('upright_aligned', False)})",
+                flush=True,
+            )
+
     elapsed = round(perf_counter() - t0, 2)
     meta0 = images.get_meta(0)
     diag = get_backend_diagnostics()
@@ -515,6 +533,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         },
         "alignment": asdict(align_rep),
         "consolidation": asdict(cons_rep),
+        "export_clean": export_clean_info,
         "per_view_psnr": per_view_psnr,
         "outputs": {
             "ply": str(ply_path),

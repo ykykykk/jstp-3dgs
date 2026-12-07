@@ -184,10 +184,36 @@ def compute_scene_frame(means_np: np.ndarray, c2w_list: list[np.ndarray] | None)
 
     if c2w_list:
         mats = np.stack(c2w_list, axis=0)
-        # OpenCV camera +Y points DOWN, so world up is -mean(R[:, 1])
-        up = _normalize(-mats[:, :3, 1].mean(axis=0), fallback=(0.0, -1.0, 0.0))
         cam_pos = mats[:, :3, 3]
         cam_dir = mats[:, :3, 2]
+        # OpenCV camera +Y points DOWN, so handheld world up is -mean(R[:, 1]).
+        # For aerial nadir/oblique drone flights where cameras look down from a flight plane,
+        # -mean(R[:, 1]) cancels across flight/oblique directions; detect the flight-plane normal instead!
+        up_cam_y_raw = -mats[:, :3, 1].mean(axis=0)
+        coh_y = float(np.linalg.norm(up_cam_y_raw))
+        neg_fwd_raw = -cam_dir.mean(axis=0)
+        coh_z = float(np.linalg.norm(neg_fwd_raw))
+        is_aerial = False
+        up = _normalize(up_cam_y_raw, fallback=(0.0, -1.0, 0.0))
+
+        if len(mats) >= 6 and coh_y < 0.72 and coh_z > 0.60:
+            neg_fwd_u = neg_fwd_raw / max(1e-12, coh_z)
+            c_centered = cam_pos - cam_pos.mean(axis=0, keepdims=True)
+            _, s_vals, vh_c = torch.linalg.svd(torch.from_numpy(c_centered), full_matrices=False)
+            sv = s_vals.numpy()
+            if len(sv) >= 3 and sv[1] > 1e-8 and (sv[2] / sv[1]) < 0.20:
+                n_plane = _normalize(vh_c[2].numpy(), fallback=tuple(neg_fwd_u.tolist()))
+                if abs(float(np.dot(n_plane, neg_fwd_u))) > 0.65:
+                    # Orient normal from terrain toward cameras (sky-up)
+                    ref_vec = (cam_pos.mean(axis=0) - pt_med) if len(pts) >= 10 else neg_fwd_u
+                    if float(np.dot(n_plane, ref_vec)) < 0.0:
+                        n_plane = -n_plane
+                    up = n_plane
+                    is_aerial = True
+            if not is_aerial:
+                ref_vec = (cam_pos.mean(axis=0) - pt_med) if len(pts) >= 10 else neg_fwd_u
+                up = neg_fwd_u if float(np.dot(neg_fwd_u, ref_vec)) >= 0.0 else -neg_fwd_u
+                is_aerial = True
 
         A = np.eye(3, dtype=np.float64) * (1e-2 * float(len(mats)))
         b = pt_med * (1e-2 * float(len(mats)))
@@ -214,6 +240,7 @@ def compute_scene_frame(means_np: np.ndarray, c2w_list: list[np.ndarray] | None)
             "init_pos": init_pos,
             "init_look_at": center.copy(),
             "init_c2w": init_c2w,
+            "is_aerial": is_aerial,
         }
 
     up = np.array([0.0, -1.0, 0.0], dtype=np.float64)

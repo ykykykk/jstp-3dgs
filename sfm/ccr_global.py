@@ -889,23 +889,29 @@ def align_global_ccr(
     axes = F.normalize(torch.stack([poses_w2c[gv][:3, 2].float() for gv in cc_views], dim=0), dim=-1)
     min_dot_span = float((axes @ axes.t()).min().clamp(-1.0, 1.0).item()) if len(cc_views) >= 2 else 1.0
     do_focal_ba = use_focal_cal and len(cc_views) >= 8 and min_dot_span <= 0.94
+    do_dist_ba = bool(aligner.cfg.optimize_distortion) and len(cc_views) >= 8 and max(w, h) >= 256
 
-    # Step 5: 2-Pass Global LM Schur BA (+ optional spatial cross-corridor/cross-strip loop closure!)
+    # Step 5: 2-Pass Global LM Schur BA (+ radial k1/k2 self-calibration + spatial cross-strip loop closure!)
     t_s5 = perf_counter()
     f_sc1: list[float] = []
+    dist1: list[float] = []
     f_before1 = f_cur if f_cur is not None else float(meta0.fx_init)
     ba_reproj = aligner._run_sparse_ba(
         poses_w2c, images, track_bank, admitted_set,
         anchor_view=anchor_v0, scale_ref_view=scale_ref_v, focal_override=f_cur,
-        max_iters=25, huber_delta_px=max(2.5, 0.004 * float(max(w, h))),
-        loss_type="cauchy", max_rad=12.0 * ext, max_filter_px=max(10.0, 0.012 * float(max(w, h))),
-        optimize_focal=do_focal_ba, focal_scale_out=f_sc1,
+        max_iters=28, huber_delta_px=max(2.5, 0.0025 * float(max(w, h))),
+        loss_type="cauchy", max_rad=12.0 * ext, max_filter_px=max(10.0, 0.008 * float(max(w, h))),
+        optimize_focal=do_focal_ba, optimize_distortion=do_dist_ba,
+        focal_scale_out=f_sc1, distortion_out=dist1,
     )
     if do_focal_ba and f_sc1 and f_cur is not None:
         f_cur = max(0.45 * float(w), min(2.0 * float(w), f_cur * float(f_sc1[0])))
+    k1_cal = float(dist1[0]) if (do_dist_ba and len(dist1) >= 2) else 0.0
+    k2_cal = float(dist1[1]) if (do_dist_ba and len(dist1) >= 2) else 0.0
     print(
         f"[Stage 2/3 CCR GlobalBA1] views={len(admitted_set)} | tracks={len(track_bank)} | "
-        f"reproj_px={ba_reproj * f_before1:.2f} | f={(f_cur or meta0.fx_init):.1f}px ({perf_counter() - t_s5:.1f}s)",
+        f"reproj_px={ba_reproj * f_before1:.2f} | f={(f_cur or meta0.fx_init):.1f}px | "
+        f"k1={k1_cal:.5f} k2={k2_cal:.5f} ({perf_counter() - t_s5:.1f}s)",
         flush=True,
     )
 
@@ -935,29 +941,47 @@ def align_global_ccr(
         if n_em > 0 or n_eo > 0 or n_ties > 0:
             print(f"[Stage 2/3 CCR LoopFuse] edges=+{n_sp} | merges={n_em} | obs={n_eo} | ties={n_ties} | tracks={len(track_bank)}", flush=True)
 
-    # Polish any lagging cameras + retriangulate tracks before final tight Huber BA
+    # Polish any lagging cameras + retriangulate tracks (distortion-aware!) before final tight Huber BA
     aligner._polish_outlier_cameras_pnp(
         poses_w2c, track_bank, sorted(admitted_set),
         lambda vid: _focal_for_view(images, vid, f_cur, dev),
-        anchor_view=anchor_v0, reproj_trigger_px=2.0, dev=dev,
+        anchor_view=anchor_v0, reproj_trigger_px=max(2.0, 0.0012 * float(max(w, h))), dev=dev,
     )
     retriangulate_tracks(
         track_bank, poses_w2c, lambda vid: _focal_for_view(images, vid, f_cur, dev),
-        min_parallax_deg=0.8, max_reproj_px=max(3.5, 0.0045 * float(max(w, h))), max_rad=12.0 * ext, device=dev,
+        min_parallax_deg=0.8, max_reproj_px=max(3.5, 0.0030 * float(max(w, h))), max_rad=12.0 * ext,
+        device=dev, k1=k1_cal, k2=k2_cal,
     )
 
     # Prune poorly-supported / high-reproj / spatial-outlier views (resolution-scale-invariant!)
-    min_tr_keep = 4 if max(w, h) < 160 else 6
-    reproj_prune_px = max(8.0, 0.004 * float(max(w, h)))
-    spatial_reproj_px = max(4.0, 0.002 * float(max(w, h)))
     adm_list_pr = sorted(admitted_set)
+    tr_cnts_pr = [len(track_bank.view_to_tracks.get(gv, ())) for gv in adm_list_pr]
+    med_tr_pr = float(torch.tensor(tr_cnts_pr, dtype=torch.float32).median().item()) if tr_cnts_pr else 0.0
+    if max(w, h) < 160:
+        min_tr_keep = 4
+    elif len(adm_list_pr) >= 24:
+        min_tr_keep = max(6, min(28, int(0.12 * med_tr_pr)))
+    else:
+        min_tr_keep = 6
+    reproj_prune_px = max(6.0, 0.0025 * float(max(w, h)))
+    spatial_reproj_px = max(4.0, 0.0015 * float(max(w, h)))
     cam_cs_pr = torch.stack([-(poses_w2c[gv][:3, :3].to(dev).t() @ poses_w2c[gv][:3, 3].to(dev)) for gv in adm_list_pr], dim=0)
     cam_med_pr = cam_cs_pr.median(dim=0).values
     cam_dists_pr = (cam_cs_pr - cam_med_pr.unsqueeze(0)).norm(dim=-1)
     cam_rad_pr = max(1e-4, float(cam_dists_pr.median().item()))
     dist_by_gv = {gv: float(cam_dists_pr[idx].item()) for idx, gv in enumerate(adm_list_pr)}
+    if len(adm_list_pr) >= 8:
+        dmat_pr = torch.cdist(cam_cs_pr, cam_cs_pr)
+        dmat_pr.fill_diagonal_(1e9)
+        nn_dists_pr = dmat_pr.min(dim=-1).values
+        med_nn_pr = max(1e-4, float(nn_dists_pr.median().item()))
+        nn_by_gv = {gv: float(nn_dists_pr[idx].item()) for idx, gv in enumerate(adm_list_pr)}
+    else:
+        med_nn_pr = cam_rad_pr
+        nn_by_gv = {gv: 0.0 for gv in adm_list_pr}
 
     bad_views: list[int] = []
+    has_dist_pr = abs(k1_cal) > 1e-9 or abs(k2_cal) > 1e-9
     for gv in adm_list_pr:
         if gv == anchor_v0 or gv == scale_ref_v:
             continue
@@ -969,10 +993,15 @@ def align_global_ccr(
         Tv = poses_w2c[gv].to(dev)
         pcv = xyzs_v @ Tv[:3, :3].t() + Tv[:3, 3]
         zv = pcv[:, 2]
-        uvv = torch.stack((Kv[0, 0] * pcv[:, 0] / zv.clamp_min(0.05) + Kv[0, 2], Kv[1, 1] * pcv[:, 1] / zv.clamp_min(0.05) + Kv[1, 2]), dim=-1)
+        abv = pcv[:, :2] / zv.clamp_min(0.05).unsqueeze(-1)
+        if has_dist_pr:
+            r2v = (abv * abv).sum(dim=-1, keepdim=True)
+            abv = abv * (1.0 + k1_cal * r2v + k2_cal * (r2v * r2v))
+        uvv = torch.stack((Kv[0, 0] * abv[:, 0] + Kv[0, 2], Kv[1, 1] * abv[:, 1] + Kv[1, 2]), dim=-1)
         med_v = float(torch.where(zv > 0.05, (uvv - pxs_v).norm(dim=-1), torch.full_like(zv, 1e4)).median().item())
         far_outlier = (len(adm_list_pr) >= 24) and (dist_by_gv[gv] > 4.2 * cam_rad_pr) and (len(tids_v) < 40 or med_v > spatial_reproj_px)
-        if med_v > reproj_prune_px or far_outlier:
+        jump_outlier = (len(adm_list_pr) >= 24) and (nn_by_gv[gv] > 4.0 * med_nn_pr) and (len(tids_v) < max(36, int(0.35 * med_tr_pr)))
+        if med_v > reproj_prune_px or far_outlier or jump_outlier:
             bad_views.append(gv)
     if bad_views and len(admitted_set) - len(bad_views) >= 2:
         for bv in bad_views:
@@ -987,9 +1016,10 @@ def align_global_ccr(
     ba_reproj = aligner._run_sparse_ba(
         poses_w2c, images, track_bank, admitted_set,
         anchor_view=anchor_v0, scale_ref_view=scale_ref_v, focal_override=f_cur,
-        max_iters=28, huber_delta_px=max(1.2, 0.0015 * float(max(w, h))),
-        loss_type="huber", max_rad=12.0 * ext, max_filter_px=max(3.0, 0.0035 * float(max(w, h))),
-        optimize_focal=do_focal_ba, optimize_distortion=aligner.cfg.optimize_distortion,
+        max_iters=36, huber_delta_px=max(1.2, 0.0005 * float(max(w, h))),
+        loss_type="huber", max_rad=12.0 * ext, max_filter_px=max(3.0, 0.0018 * float(max(w, h))),
+        optimize_focal=do_focal_ba, optimize_distortion=do_dist_ba,
+        init_k1=k1_cal, init_k2=k2_cal,
         focal_scale_out=f_sc2, distortion_out=dist2,
     )
     calibrated_focal = f_before2
@@ -997,12 +1027,40 @@ def align_global_ccr(
         calibrated_focal = max(0.45 * float(w), min(2.0 * float(w), f_before2 * max(1e-4, float(f_sc2[0]))))
         f_cur = calibrated_focal
     ba_reproj_px = ba_reproj * f_before2
+    k1_cal = float(dist2[0]) if (do_dist_ba and len(dist2) >= 2) else k1_cal
+    k2_cal = float(dist2[1]) if (do_dist_ba and len(dist2) >= 2) else k2_cal
+
+    # Tight post-distortion retriangulation + 14-iter polish when residual still above subpixel gate
+    if len(admitted_set) >= 16 and ba_reproj_px > max(1.2, 0.00025 * float(max(w, h))):
+        retriangulate_tracks(
+            track_bank, poses_w2c, lambda vid: _focal_for_view(images, vid, f_cur, dev),
+            min_parallax_deg=0.8, max_reproj_px=max(3.0, 0.0015 * float(max(w, h))), max_rad=12.0 * ext,
+            device=dev, k1=k1_cal, k2=k2_cal,
+        )
+        f_before3 = calibrated_focal
+        f_sc3: list[float] = []
+        dist3: list[float] = []
+        ba_reproj = aligner._run_sparse_ba(
+            poses_w2c, images, track_bank, admitted_set,
+            anchor_view=anchor_v0, scale_ref_view=scale_ref_v, focal_override=f_cur,
+            max_iters=16, huber_delta_px=max(1.0, 0.00035 * float(max(w, h))),
+            loss_type="huber", max_rad=12.0 * ext, max_filter_px=max(2.5, 0.0012 * float(max(w, h))),
+            optimize_focal=do_focal_ba, optimize_distortion=do_dist_ba,
+            init_k1=k1_cal, init_k2=k2_cal,
+            focal_scale_out=f_sc3, distortion_out=dist3,
+        )
+        if do_focal_ba and f_sc3 and f_cur is not None:
+            calibrated_focal = max(0.45 * float(w), min(2.0 * float(w), f_before3 * max(1e-4, float(f_sc3[0]))))
+            f_cur = calibrated_focal
+        ba_reproj_px = ba_reproj * f_before3
+        k1_cal = float(dist3[0]) if (do_dist_ba and len(dist3) >= 2) else k1_cal
+        k2_cal = float(dist3[1]) if (do_dist_ba and len(dist3) >= 2) else k2_cal
+
     ba_reproj = ba_reproj_px / max(10.0, calibrated_focal)
-    k1_cal = float(dist2[0]) if len(dist2) >= 2 else 0.0
-    k2_cal = float(dist2[1]) if len(dist2) >= 2 else 0.0
     print(
         f"[Stage 2/3 CCR GlobalBA2] views={len(admitted_set)}/{V} | tracks={len(track_bank)} | "
-        f"reproj_px={ba_reproj_px:.3f} | f={calibrated_focal:.2f}px ({perf_counter() - t_ba2:.1f}s | total={perf_counter() - t0:.1f}s)",
+        f"reproj_px={ba_reproj_px:.3f} | f={calibrated_focal:.2f}px | "
+        f"k1={k1_cal:.5f} k2={k2_cal:.5f} ({perf_counter() - t_ba2:.1f}s | total={perf_counter() - t0:.1f}s)",
         flush=True,
     )
 
