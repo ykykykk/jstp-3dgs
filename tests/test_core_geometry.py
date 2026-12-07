@@ -51,6 +51,14 @@ def test_se3_rodrigues_quats_and_distortion(dev: torch.device) -> None:
     err = float((T - se3_exp(se3_log(T))).abs().max().item())
     assert err < 1e-4, f"SE(3) roundtrip err={err}"
 
+    # Regression guard for near-pi rotations (174..180 deg) around oblique 3D axes (reverse drone flight legs!)
+    ax = F.normalize(torch.tensor([[0.3, -0.5, 0.8124], [-0.7, 0.4, -0.59], [0.1, 0.9, -0.42]], device=dev, dtype=torch.float64), dim=-1)
+    for deg in (174.5, 175.0, 176.0, 177.5, 179.0, 179.9, 180.0):
+        xi_np = torch.cat((ax * math.radians(deg), torch.tensor([[0.4, -1.2, 2.3], [-0.8, 0.5, 1.7], [1.1, 0.2, -0.9]], device=dev, dtype=torch.float64)), dim=-1)
+        T_np = se3_exp(xi_np)
+        err_np = float((T_np - se3_exp(se3_log(T_np))).abs().max().item())
+        assert err_np < 1e-7, f"Near-pi SE(3) roundtrip err={err_np} at deg={deg}"
+
     rv = torch.tensor([0.25, -0.18, 0.32], device=dev, dtype=torch.float32, requires_grad=True)
     w_mat = torch.arange(9, device=dev, dtype=torch.float32).view(3, 3)
     (rodrigues_to_mat(rv) * w_mat).sum().backward()

@@ -42,44 +42,35 @@ def rodrigues_to_mat(rotvec: Tensor) -> Tensor:
 
 
 def mat_to_rodrigues(R: Tensor) -> Tensor:
-    """Convert SO(3) rotation matrices [..., 3, 3] to axis-angle rotvec [..., 3] (TF32-immune float64)."""
+    """Convert SO(3) rotation matrices [..., 3, 3] to axis-angle rotvec [..., 3] (singularity-free float64 Shepperd)."""
     orig_dtype = R.dtype
     orig_shape = R.shape[:-2]
     Rf = R.reshape(-1, 3, 3).double()
-    tr = Rf[:, 0, 0] + Rf[:, 1, 1] + Rf[:, 2, 2]
-    cos_t = ((tr - 1.0) * 0.5).clamp(-1.0 + 1e-7, 1.0 - 1e-7)
-    theta = torch.acos(cos_t)
-    vee = 0.5 * torch.stack(
-        (Rf[:, 2, 1] - Rf[:, 1, 2], Rf[:, 0, 2] - Rf[:, 2, 0], Rf[:, 1, 0] - Rf[:, 0, 1]),
-        dim=-1,
+    m00, m01, m02 = Rf[:, 0, 0], Rf[:, 0, 1], Rf[:, 0, 2]
+    m10, m11, m12 = Rf[:, 1, 0], Rf[:, 1, 1], Rf[:, 1, 2]
+    m20, m21, m22 = Rf[:, 2, 0], Rf[:, 2, 1], Rf[:, 2, 2]
+    # Exact Shepperd quaternion extraction in float64 (machine-precision across [0, pi] with ZERO near-pi corruption!)
+    cands = torch.stack(
+        (
+            torch.stack((1.0 + m00 + m11 + m22, m21 - m12, m02 - m20, m10 - m01), dim=-1),
+            torch.stack((m21 - m12, 1.0 + m00 - m11 - m22, m01 + m10, m02 + m20), dim=-1),
+            torch.stack((m02 - m20, m01 + m10, 1.0 - m00 + m11 - m22, m12 + m21), dim=-1),
+            torch.stack((m10 - m01, m02 + m20, m12 + m21, 1.0 - m00 - m11 + m22), dim=-1),
+        ),
+        dim=-2,
     )
-    sq = theta * theta
-    scale = torch.where(
-        theta < 1e-3,
-        1.0 + sq / 6.0 + (7.0 / 360.0) * sq * sq,
-        theta / torch.sin(theta).clamp_min(1e-8),
-    )
-    rot_mid = vee * scale.unsqueeze(-1)
-
-    near_pi = tr < -0.99
-    if near_pi.any():
-        diag = torch.diagonal(Rf, dim1=-2, dim2=-1)
-        idx_max = diag.argmax(dim=-1)
-        axes = []
-        for b in range(Rf.size(0)):
-            if near_pi[b]:
-                k = int(idx_max[b].item())
-                col = Rf[b, :, k].clone()
-                col[k] = col[k] + 1.0
-                axis = col / torch.sqrt((col * col).sum() + 1e-12)
-                if (axis * vee[b]).sum() < 0:
-                    axis = -axis
-                axes.append(axis * theta[b])
-            else:
-                axes.append(rot_mid[b])
-        rot_out = torch.stack(axes, dim=0)
-    else:
-        rot_out = rot_mid
+    best = torch.stack((m00 + m11 + m22, m00, m11, m22), dim=-1).argmax(dim=-1)
+    q = cands[torch.arange(Rf.size(0), device=Rf.device), best]
+    q = q / torch.sqrt((q * q).sum(dim=-1, keepdim=True).clamp_min(1e-24))
+    # Enforce w >= 0 so theta = 2 * atan2(||v||, w) lies cleanly in [0, pi]
+    sign = torch.where(q[:, :1] < 0.0, -1.0, 1.0)
+    q = q * sign
+    qw = q[:, 0]
+    qv = q[:, 1:4]
+    v_norm = torch.sqrt((qv * qv).sum(dim=-1).clamp_min(0.0))
+    theta = 2.0 * torch.atan2(v_norm, qw.clamp_min(0.0))
+    scale = torch.where(v_norm < 1e-7, 2.0 / qw.clamp_min(1e-7), theta / v_norm.clamp_min(1e-12))
+    rot_out = qv * scale.unsqueeze(-1)
     return rot_out.reshape(*orig_shape, 3).to(orig_dtype)
 
 
