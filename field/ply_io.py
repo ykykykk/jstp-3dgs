@@ -1,6 +1,8 @@
 """Standard 3DGS binary PLY export/import, PlayCanvas compressed PLY, transforms.json, and comparison grids."""
 import gc
 import json
+import math
+import os
 from pathlib import Path
 
 import numpy as np
@@ -211,6 +213,96 @@ def load_ply_frustum_subset(
     return res
 
 
+class PlyMemmapReader:
+    """Read-only memory-mapped binary 3DGS PLY reader avoiding repeated disk open/read scans across multi-view loops."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.n, self.props, self.payload_off = _read_ply_header(self.path)
+        self.f_rest_cols = [p for p in self.props if p.startswith("f_rest_")]
+        self.dtype = np.dtype([(p, "<f4") for p in self.props])
+        self._mm: np.memmap | None = (
+            np.memmap(self.path, dtype=self.dtype, mode="r", offset=self.payload_off, shape=(self.n,))
+            if self.n > 0
+            else None
+        )
+
+    def __enter__(self) -> "PlyMemmapReader":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._mm is not None:
+            try:
+                if getattr(self._mm, "_mmap", None) is not None:
+                    self._mm._mmap.close()
+            except Exception:
+                pass
+            self._mm = None
+
+    def frustum_subset(
+        self,
+        T_w2c: Tensor,
+        K: Tensor,
+        width: int,
+        height: int,
+        *,
+        device: torch.device | str = "cpu",
+        margin: float = 0.25,
+        max_gaussians: int = 2_000_000,
+        chunk_verts: int = 1_048_576,
+    ) -> dict[str, Tensor | int]:
+        """Extract Gaussians inside one camera frustum from the shared OS page-cached memmap."""
+        if self.n == 0 or self._mm is None:
+            empty = _decode_ply_struct_array(np.empty(0, dtype=self.dtype), self.f_rest_cols, self.props, device=device)
+            empty["total_ply_gaussians"] = 0
+            return empty
+
+        T_cpu = T_w2c.detach().cpu().float().numpy()
+        R, t = T_cpu[:3, :3], T_cpu[:3, 3]
+        K_cpu = K.detach().cpu().float().numpy()
+        fx, fy = float(K_cpu[0, 0]), float(K_cpu[1, 1])
+        cx, cy = float(K_cpu[0, 2]), float(K_cpu[1, 2])
+        u_lo, u_hi = -margin * float(width), (1.0 + margin) * float(width)
+        v_lo, v_hi = -margin * float(height), (1.0 + margin) * float(height)
+
+        kept_chunks: list[np.ndarray] = []
+        kept_count = 0
+        step_v = max(1, int(chunk_verts))
+        for s0 in range(0, self.n, step_v):
+            arr = self._mm[s0 : min(self.n, s0 + step_v)]
+            xyz = np.stack((arr["x"], arr["y"], arr["z"]), axis=1)
+            p_cam = xyz @ R.T + t
+            z = p_cam[:, 2]
+            z_safe = np.maximum(z, 0.05)
+            u = fx * (p_cam[:, 0] / z_safe) + cx
+            v = fy * (p_cam[:, 1] / z_safe) + cy
+            keep = (z > 0.05) & ((z < 0.8) | ((u >= u_lo) & (u <= u_hi) & (v >= v_lo) & (v <= v_hi)))
+            if np.any(keep):
+                sub = np.array(arr[keep], copy=True)
+                kept_chunks.append(sub)
+                kept_count += int(len(sub))
+                if max_gaussians > 0 and kept_count > 2 * max_gaussians:
+                    merged = np.concatenate(kept_chunks, axis=0)
+                    pick = np.linspace(0, len(merged) - 1, num=max_gaussians, dtype=np.int64)
+                    kept_chunks = [merged[pick]]
+                    kept_count = len(kept_chunks[0])
+
+        if not kept_chunks:
+            kept_arr = np.empty(0, dtype=self.dtype)
+        else:
+            kept_arr = np.concatenate(kept_chunks, axis=0) if len(kept_chunks) > 1 else kept_chunks[0]
+            if max_gaussians > 0 and len(kept_arr) > max_gaussians:
+                pick = np.linspace(0, len(kept_arr) - 1, num=max_gaussians, dtype=np.int64)
+                kept_arr = kept_arr[pick]
+
+        res = _decode_ply_struct_array(kept_arr, self.f_rest_cols, self.props, device=device)
+        res["total_ply_gaussians"] = int(self.n)
+        return res
+
+
 def _read_ply_header(path: Path) -> tuple[int, list[str], int]:
     """Read ASCII PLY header and return (num_vertices, float_props, byte_offset_payload)."""
     with open(path, "rb") as f:
@@ -349,6 +441,7 @@ def save_transforms_json(
     *,
     k1: float = 0.0,
     k2: float = 0.0,
+    undistorted_from: tuple[float, float] | None = None,
 ) -> Path:
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -391,8 +484,208 @@ def save_transforms_json(
         "camera_angle_x": 2.0 * float(np.arctan(0.5 * width / max(fx, 1e-6))),
         "frames": frames,
     }
+    if undistorted_from is not None and (abs(float(undistorted_from[0])) + abs(float(undistorted_from[1])) > 1e-9):
+        obj["undistorted_from_k1"] = float(undistorted_from[0])
+        obj["undistorted_from_k2"] = float(undistorted_from[1])
     out_path.write_text(json.dumps(obj, indent=2), encoding="utf-8")
     return out_path
+
+
+def _decompose_sim3(S_4x4: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+    """Decompose 4x4 similarity matrix S = [[s*R, t], [0, 1]] into (s > 0, R in SO(3), t)."""
+    S = np.asarray(S_4x4, dtype=np.float64).reshape(4, 4)
+    A = S[:3, :3]
+    det_a = float(np.linalg.det(A))
+    if det_a <= 1e-18:
+        raise ValueError(f"Sim(3) matrix must have positive determinant, got det={det_a}")
+    scale = det_a ** (1.0 / 3.0)
+    R_raw = A / scale
+    u, _, vt = np.linalg.svd(R_raw)
+    R = u @ vt
+    if float(np.linalg.det(R)) < 0.0:
+        u[:, 2] *= -1.0
+        R = u @ vt
+    t = S[:3, 3].copy()
+    return float(scale), np.ascontiguousarray(R, dtype=np.float64), t
+
+
+def _rotmat_to_quat_wxyz_np(R: np.ndarray) -> np.ndarray:
+    """Exact Shepperd float64 rotation matrix -> unit quaternion [w, x, y, z]."""
+    m00, m01, m02 = float(R[0, 0]), float(R[0, 1]), float(R[0, 2])
+    m10, m11, m12 = float(R[1, 0]), float(R[1, 1]), float(R[1, 2])
+    m20, m21, m22 = float(R[2, 0]), float(R[2, 1]), float(R[2, 2])
+    tr = m00 + m11 + m22
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        q = np.array([0.25 * s, (m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s], dtype=np.float64)
+    elif m00 > m11 and m00 > m22:
+        s = math.sqrt(max(1e-15, 1.0 + m00 - m11 - m22)) * 2.0
+        q = np.array([(m21 - m12) / s, 0.25 * s, (m01 + m10) / s, (m02 + m20) / s], dtype=np.float64)
+    elif m11 > m22:
+        s = math.sqrt(max(1e-15, 1.0 + m11 - m00 - m22)) * 2.0
+        q = np.array([(m02 - m20) / s, (m01 + m10) / s, 0.25 * s, (m12 + m21) / s], dtype=np.float64)
+    else:
+        s = math.sqrt(max(1e-15, 1.0 + m22 - m00 - m11)) * 2.0
+        q = np.array([(m10 - m01) / s, (m02 + m20) / s, (m12 + m21) / s, 0.25 * s], dtype=np.float64)
+    return q / max(1e-15, float(np.linalg.norm(q)))
+
+
+def _quat_left_mul_wxyz_np(q_r: np.ndarray, quats: np.ndarray) -> np.ndarray:
+    """Left-multiply [N, 4] (w,x,y,z) quaternions by unit rotation quaternion q_r and normalize."""
+    rw, rx, ry, rz = float(q_r[0]), float(q_r[1]), float(q_r[2]), float(q_r[3])
+    qw, qx, qy, qz = quats[:, 0], quats[:, 1], quats[:, 2], quats[:, 3]
+    out = np.empty_like(quats, dtype=np.float64)
+    out[:, 0] = rw * qw - rx * qx - ry * qy - rz * qz
+    out[:, 1] = rw * qx + rx * qw + ry * qz - rz * qy
+    out[:, 2] = rw * qy - rx * qz + ry * qw + rz * qx
+    out[:, 3] = rw * qz + rx * qy - ry * qx + rz * qw
+    nrm = np.linalg.norm(out, axis=1, keepdims=True)
+    out = np.where(nrm > 1e-12, out / np.maximum(nrm, 1e-12), np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float64))
+    return out.astype(np.float32)
+
+
+def transform_standard_ply_sim3(
+    src_ply: str | Path,
+    dst_ply: str | Path,
+    S_4x4: np.ndarray,
+    *,
+    chunk_size: int = 250_000,
+) -> dict:
+    """Apply exact Sim(3) (position, scale, quaternion, normals, Wigner-D SH rotation) to a 3DGS PLY in O(1) RAM."""
+    from ..core.aruco_calib import compute_sh_rotation_matrices
+
+    src_p = Path(src_ply)
+    dst_p = Path(dst_ply)
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = dst_p.with_name(dst_p.name + ".tmp")
+
+    scale, R64, t64 = _decompose_sim3(S_4x4)
+    R32 = R64.astype(np.float32)
+    t32 = t64.astype(np.float32)
+    log_s = np.float32(math.log(scale))
+    q_r = _rotmat_to_quat_wxyz_np(R64)
+
+    n_total, props, payload_off = _read_ply_header(src_p)
+    dtype = np.dtype([(p, "<f4") for p in props])
+    f_rest_cols = [p for p in props if p.startswith("f_rest_")]
+    n_rest = len(f_rest_cols)
+    k_rest = n_rest // 3
+    max_deg = 3 if k_rest >= 15 else (2 if k_rest >= 8 else (1 if k_rest >= 3 else 0))
+    sh_mats = {b: M.astype(np.float32) for b, M in compute_sh_rotation_matrices(R64, max_degree=max_deg).items()} if max_deg > 0 else {}
+
+    has_normals = all(c in props for c in ("nx", "ny", "nz"))
+    step_c = max(1, int(chunk_size))
+    all_finite = True
+
+    with open(src_p, "rb") as fin, open(tmp_p, "wb") as fout:
+        header_bytes = fin.read(payload_off)
+        fout.write(header_bytes)
+
+        rem = n_total
+        while rem > 0:
+            take = min(step_c, rem)
+            arr = np.fromfile(fin, dtype=dtype, count=take)
+            if len(arr) == 0:
+                break
+            rem -= len(arr)
+            out_arr = arr.copy()
+
+            # 1. Positions: p' = s * (R @ p) + t
+            xyz = np.stack((arr["x"], arr["y"], arr["z"]), axis=1).astype(np.float64)
+            xyz_new = (scale * (xyz @ R64.T) + t64[None, :]).astype(np.float32)
+            out_arr["x"], out_arr["y"], out_arr["z"] = xyz_new[:, 0], xyz_new[:, 1], xyz_new[:, 2]
+
+            # 2. Optional vertex normals: n' = R @ n
+            if has_normals:
+                nrm = np.stack((arr["nx"], arr["ny"], arr["nz"]), axis=1).astype(np.float32)
+                if np.any(nrm != 0.0):
+                    nrm_new = nrm @ R32.T
+                    out_arr["nx"], out_arr["ny"], out_arr["nz"] = nrm_new[:, 0], nrm_new[:, 1], nrm_new[:, 2]
+
+            # 3. Log-scales: log(s_i') = log(s_i) + log(s)
+            out_arr["scale_0"] = arr["scale_0"] + log_s
+            out_arr["scale_1"] = arr["scale_1"] + log_s
+            out_arr["scale_2"] = arr["scale_2"] + log_s
+
+            # 4. Quaternions: q' = q_R * q (left-multiply in wxyz convention)
+            q_in = np.stack((arr["rot_0"], arr["rot_1"], arr["rot_2"], arr["rot_3"]), axis=1).astype(np.float64)
+            q_new = _quat_left_mul_wxyz_np(q_r, q_in)
+            out_arr["rot_0"], out_arr["rot_1"], out_arr["rot_2"], out_arr["rot_3"] = (
+                q_new[:, 0], q_new[:, 1], q_new[:, 2], q_new[:, 3]
+            )
+
+            # 5. Higher-order SH rotation (exact Wigner-D matrices per band l=1,2,3)
+            if n_rest > 0 and max_deg > 0:
+                # Standard 3DGS PLY stores f_rest as [M, 3, K_rest] (channel-major)
+                f_flat = np.stack([arr[c] for c in f_rest_cols], axis=1).astype(np.float32, copy=False)
+                sh_c = f_flat.reshape(len(arr), 3, k_rest)
+                sh_rot = sh_c.copy()
+                if k_rest >= 3 and 1 in sh_mats:
+                    sh_rot[:, :, 0:3] = np.einsum("ij,ncj->nci", sh_mats[1], sh_c[:, :, 0:3])
+                if k_rest >= 8 and 2 in sh_mats:
+                    sh_rot[:, :, 3:8] = np.einsum("ij,ncj->nci", sh_mats[2], sh_c[:, :, 3:8])
+                if k_rest >= 15 and 3 in sh_mats:
+                    sh_rot[:, :, 8:15] = np.einsum("ij,ncj->nci", sh_mats[3], sh_c[:, :, 8:15])
+                sh_flat_out = sh_rot.reshape(len(arr), n_rest)
+                for ci, cname in enumerate(f_rest_cols):
+                    out_arr[cname] = sh_flat_out[:, ci]
+
+            raw_f = out_arr.view("<f4")
+            if not np.isfinite(raw_f).all():
+                all_finite = False
+            fout.write(np.ascontiguousarray(out_arr, dtype=dtype).tobytes())
+
+    os.replace(tmp_p, dst_p)
+    return {
+        "src_ply": str(src_p),
+        "dst_ply": str(dst_p),
+        "num_gaussians": int(n_total),
+        "sh_degree_rotated": int(max_deg),
+        "metric_scale": float(scale),
+        "all_finite": bool(all_finite),
+        "dst_bytes": int(dst_p.stat().st_size),
+    }
+
+
+def transform_transforms_json_sim3(
+    src_tf: str | Path,
+    dst_tf: str | Path,
+    S_4x4: np.ndarray,
+) -> Path:
+    """Apply exact Sim(3) transform S = [[s*R, t], [0, 1]] to all camera c2w matrices in transforms.json."""
+    src_p = Path(src_tf)
+    dst_p = Path(dst_tf)
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    scale, R64, t64 = _decompose_sim3(S_4x4)
+
+    obj = json.loads(src_p.read_text(encoding="utf-8"))
+    new_frames = []
+    for fr in obj.get("frames", []):
+        mat = np.asarray(fr["transform_matrix"], dtype=np.float64)
+        if mat.shape != (4, 4):
+            new_frames.append(fr)
+            continue
+        R_new = R64 @ mat[:3, :3]
+        u, _, vt = np.linalg.svd(R_new)
+        R_new = u @ vt
+        if float(np.linalg.det(R_new)) < 0.0:
+            u[:, 2] *= -1.0
+            R_new = u @ vt
+        t_new = scale * (R64 @ mat[:3, 3]) + t64
+        mat_new = np.eye(4, dtype=np.float64)
+        mat_new[:3, :3] = R_new
+        mat_new[:3, 3] = t_new
+        fr_out = dict(fr)
+        fr_out["transform_matrix"] = mat_new.tolist()
+        new_frames.append(fr_out)
+
+    obj["frames"] = new_frames
+    obj["sim3_applied"] = np.asarray(S_4x4, dtype=np.float64).tolist()
+    obj["metric_scale_applied"] = float(scale)
+    tmp_p = dst_p.with_name(dst_p.name + ".tmp")
+    tmp_p.write_text(json.dumps(obj, indent=2), encoding="utf-8")
+    os.replace(tmp_p, dst_p)
+    return dst_p
 
 
 def save_comparison_grid(

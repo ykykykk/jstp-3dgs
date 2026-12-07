@@ -1,13 +1,14 @@
-"""Field representations (ExplicitGaussianField, AnchorLatentGaussianField) and standard/compressed PLY I/O invariants."""
+"""Field representation (ExplicitGaussianField), radial undistortion & standard/compressed PLY I/O invariants."""
 from pathlib import Path
 import tempfile
 
 import torch
 
+from ..core.data import build_radial_undistort_grid, undistort_rgb_hwc
 from ..core.geometry import se3_exp
 from ..field import (
-    AnchorLatentGaussianField,
     ExplicitGaussianField,
+    PlyMemmapReader,
     export_compressed_ply,
     inspect_ply_header_stats,
     load_compressed_ply,
@@ -17,10 +18,11 @@ from ..field import (
     save_standard_ply,
     save_transforms_json,
 )
+from ..train.losses import _field_radial_coeffs
 from ..train.renderer import render_gaussians
 
 
-def test_explicit_and_anchor_latent_fields(dev: torch.device) -> None:
+def test_explicit_field_and_radial_undistort(dev: torch.device) -> None:
     torch.manual_seed(20)
     n = 64
     m = torch.randn(n, 3, device=dev) * 0.5 + torch.tensor([0.0, 0.0, 3.0], device=dev)
@@ -32,25 +34,29 @@ def test_explicit_and_anchor_latent_fields(dev: torch.device) -> None:
     T = se3_exp(torch.tensor([0.02, -0.05, 0.01, 0.1, -0.05, 0.2], device=dev))
 
     ef = ExplicitGaussianField(m, q, ls, op, dc, num_views=4, init_focal=72.0, sh_degree=2, k1=-0.05, k2=0.01).to(dev)
+    assert abs(ef.k1 - (-0.05)) < 1e-6 and abs(ef.k2 - 0.01) < 1e-6
+    rc = _field_radial_coeffs(ef, 2, dev)
+    assert rc is not None and rc.shape == (2, 6)
+    assert abs(float(rc[0, 0].item()) - (-0.05)) < 1e-6 and abs(float(rc[1, 1].item()) - 0.01) < 1e-6
+    ef_zero = ExplicitGaussianField(m[:4], q[:4], ls[:4], op[:4], dc[:4], num_views=4, init_focal=72.0, sh_degree=2).to(dev)
+    assert _field_radial_coeffs(ef_zero, 2, dev) is None
     ef.set_view_pose_w2c(0, T)
     assert float((ef.view_pose_w2c(0) - T).abs().max().item()) < 1e-4
     ck = ef.checkpoint_payload_cpu()
     ef2 = ExplicitGaussianField(m[:4], q[:4], ls[:4], op[:4], dc[:4], num_views=4, init_focal=50.0, sh_degree=2).to(dev)
     ef2.load_checkpoint_payload(ck, dev)
     assert ef2.num_gaussians == n and float((ef2.means - ef.means).abs().max().item()) < 1e-6
-
-    af = AnchorLatentGaussianField(m, q, ls, op, dc, num_views=4, init_focal=72.0, sh_degree=2, k_children=4, k1=-0.04, k2=0.01).to(dev)
-    af.set_view_pose_w2c(0, T)
-    ack = af.checkpoint_payload_cpu()
-    af2 = AnchorLatentGaussianField(m[:8], q[:8], ls[:8], op[:8], dc[:8], num_views=4, init_focal=50.0, sh_degree=2, k_children=4).to(dev)
-    af2.load_checkpoint_payload(ack, dev)
-    assert af2.num_anchors == af.num_anchors and float((af2.anchor_means - af.anchor_means).abs().max().item()) < 1e-6
-    assert float((af2.distortion - af.distortion).abs().max().item()) < 1e-6
-    ef_baked = af.bake_to_explicit()
-    assert ef_baked.num_gaussians == af.num_gaussians
-    r_a = render_gaussians(*af.render_attributes(), T, K, 64, 48, sh_degree=2).rgb
-    r_b = render_gaussians(*ef_baked.render_attributes(), T, K, 64, 48, sh_degree=2).rgb
+    r_a = render_gaussians(*ef.render_attributes(), T, K, 64, 48, sh_degree=2).rgb
+    r_b = render_gaussians(*ef2.render_attributes(), T, K, 64, 48, sh_degree=2).rgb
     assert float((r_a - r_b).abs().max().item()) < 1e-5
+
+    # Radial undistortion identity (k1=k2=0) and non-trivial barrel distortion roundtrip check
+    img = torch.rand((48, 64, 3), device=dev)
+    g0 = build_radial_undistort_grid(64, 48, 72.0, 72.0, 32.0, 24.0, 0.0, 0.0, device=dev)
+    assert float((undistort_rgb_hwc(img, g0) - img).abs().max().item()) < 1e-5
+    g1 = build_radial_undistort_grid(64, 48, 72.0, 72.0, 32.0, 24.0, -0.15, 0.02, device=dev)
+    u1 = undistort_rgb_hwc(img, g1)
+    assert u1.shape == img.shape and torch.isfinite(u1).all() and float((u1 - img).abs().mean().item()) > 1e-3
 
 
 def test_standard_frustum_shard_and_compressed_ply(dev: torch.device) -> None:
@@ -79,6 +85,10 @@ def test_standard_frustum_shard_and_compressed_ply(dev: torch.device) -> None:
         K = torch.tensor([[120.0, 0.0, 64.0], [0.0, 120.0, 48.0], [0.0, 0.0, 1.0]])
         sub = load_ply_frustum_subset(pm, torch.eye(4), K, 128, 96, device=dev)
         assert 0 < sub["means"].size(0) <= n and sub["total_ply_gaussians"] == n
+        with PlyMemmapReader(pm) as mm_reader:
+            sub_mm = mm_reader.frustum_subset(torch.eye(4), K, 128, 96, device=dev)
+        assert sub_mm["means"].shape == sub["means"].shape
+        assert float((sub_mm["means"] - sub["means"]).abs().max().item()) < 1e-6
 
         for deg in (0, 1, 3):
             cp = Path(td) / f"scene_sh{deg}.compressed.ply"
@@ -89,12 +99,15 @@ def test_standard_frustum_shard_and_compressed_ply(dev: torch.device) -> None:
             nn_err = float(torch.cdist(dec["means"].cpu(), baked["means"]).min(dim=1).values.max().item())
             assert nn_err < 0.05, f"compressed PLY quantization error too high: {nn_err}"
 
-        tf_p = save_transforms_json(Path(td) / "transforms.json", [torch.eye(4)], K, ["0.png"], [True], 128, 96, k1=-0.08, k2=0.02)
+        tf_p = save_transforms_json(
+            Path(td) / "transforms.json", [torch.eye(4)], K, ["0.png"], [True], 128, 96,
+            k1=0.0, k2=0.0, undistorted_from=(-0.08, 0.02),
+        )
         txt = tf_p.read_text(encoding="utf-8")
-        assert '"k1": -0.08' in txt and '"k2": 0.02' in txt
+        assert '"k1": 0.0' in txt and '"undistorted_from_k1": -0.08' in txt and '"undistorted_from_k2": 0.02' in txt
 
 
 TESTS: list[tuple[str, object, bool]] = [
-    ("field_explicit_and_anchor_latent", test_explicit_and_anchor_latent_fields, True),
+    ("field_explicit_and_radial_undistort", test_explicit_field_and_radial_undistort, True),
     ("field_ply_memmap_frustum_compressed", test_standard_frustum_shard_and_compressed_ply, True),
 ]

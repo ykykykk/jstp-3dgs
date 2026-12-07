@@ -101,14 +101,6 @@ def inject_mcmc_position_noise(field, lr_means: float, noise_scale: float, *, is
     """SGLD exploratory jitter modulated by sigmoid(-50*(opacity - 0.05)): only uncertain primitives explore."""
     if lr_means <= 0.0 or noise_scale <= 0.0:
         return
-    if getattr(field, "field_type", "explicit") == "anchor_latent":
-        if field.num_anchors == 0:
-            return
-        sc = torch.exp(field.anchor_log_scales.data.clamp(-10.0, 4.5))
-        op = torch.sigmoid(field.anchor_opacity_logits.data.reshape(-1))
-        gate = torch.sigmoid(-50.0 * (op - 0.05)).unsqueeze(-1)
-        field.anchor_means.data.add_(float(lr_means) * float(noise_scale) * gate * sc * torch.randn_like(field.anchor_means.data))
-        return
     if field.num_gaussians == 0:
         return
     sc = torch.exp(field.log_scales.data.clamp(-10.0, 4.5))
@@ -172,72 +164,6 @@ def _split_explicit_along_major(
 
 
 @torch.no_grad()
-def _apply_anchor_growth_step(
-    field,
-    opt: torch.optim.Optimizer,
-    *,
-    geom_score: Tensor,
-    vis_counts: Tensor,
-    max_gaussians: int,
-    dead_opacity: float,
-    growth_ratio: float,
-    step: int,
-    adc_interval: int,
-    adc_until_step: int,
-) -> dict[str, int]:
-    """Relocate dead anchors and grow new anchors strictly from visibly observed anchors toward max_gaussians // k_children."""
-    n_orig = field.num_anchors
-    dev = field.anchor_means.device
-    max_anc = max(16, int(max_gaussians) // max(1, field.k_children))
-    op = torch.sigmoid(field.anchor_opacity_logits.data.reshape(-1))
-    old_p = field.per_anchor_parameters()
-    vis_ok = vis_counts > 0
-
-    dead_mask = op < float(dead_opacity)
-    if int((~dead_mask).sum().item()) < min(32, max(8, n_orig // 2)):
-        dead_mask = torch.zeros(n_orig, dtype=torch.bool, device=dev)
-    dead_idx = dead_mask.nonzero(as_tuple=False).squeeze(-1)
-    vis_live = ((~dead_mask) & vis_ok).nonzero(as_tuple=False).squeeze(-1)
-    live_idx = vis_live if vis_live.numel() >= min(16, max(1, int((~dead_mask).sum().item()))) else (~dead_mask).nonzero(as_tuple=False).squeeze(-1)
-    n_reloc = int(dead_idx.numel())
-
-    if n_reloc > 0 and live_idx.numel() > 0:
-        w_l = (op[live_idx].pow(2) + 0.5 * geom_score[live_idx] / geom_score[live_idx].mean().clamp_min(1e-6)).clamp_min(1e-4)
-        src = live_idx[torch.multinomial(w_l, n_reloc, replacement=(n_reloc > live_idx.numel()))]
-        sc_src = torch.exp(field.anchor_log_scales.data[src].clamp(-10.0, 4.5))
-        field.anchor_means.data[dead_idx] = field.anchor_means.data[src] + 0.25 * sc_src * torch.randn_like(sc_src)
-        field.anchor_log_scales.data[dead_idx] = (field.anchor_log_scales.data[src] + math.log(0.8)).clamp(-10.0, 4.5)
-        field.anchor_opacity_logits.data[dead_idx] = field.anchor_opacity_logits.data[src]
-        field.anchor_sh_dc.data[dead_idx] = field.anchor_sh_dc.data[src]
-        field.anchor_z.data[dead_idx] = field.anchor_z.data[src] + 0.05 * torch.randn_like(field.anchor_z.data[src])
-        field.child_offsets.data[dead_idx] = field.child_offsets.data[src]
-        reset_adam_rows(opt, old_p, dead_idx)
-
-    room = max(0, max_anc - n_orig)
-    n_grow = 0
-    elig_a = (vis_ok & (op >= float(dead_opacity))).nonzero(as_tuple=False).squeeze(-1)
-    if room > 0 and elig_a.numel() > 0:
-        rem_events = max(1, (int(adc_until_step) - int(step)) // max(1, int(adc_interval)) + 1)
-        r_needed = (float(max_anc) / float(n_orig)) ** (1.0 / float(max(1, int(math.ceil(0.8 * rem_events))))) - 1.0
-        n_grow = min(room, int(elig_a.numel()), max(1, int(math.ceil(float(n_orig) * max(float(growth_ratio), r_needed)))))
-        w_g = (0.35 * op[elig_a].pow(2) + 0.65 * (geom_score[elig_a] / geom_score[elig_a].mean().clamp_min(1e-6)).clamp(max=8.0)).clamp_min(1e-4)
-        grow_idx = elig_a[torch.multinomial(w_g, n_grow, replacement=False)]
-        sc_g = torch.exp(field.anchor_log_scales.data[grow_idx].clamp(-10.0, 4.5))
-        field.replace_anchor_tensors(
-            torch.cat((field.anchor_means.data, field.anchor_means.data[grow_idx] + 0.25 * sc_g * torch.randn_like(sc_g)), dim=0),
-            torch.cat((field.anchor_log_scales.data, (field.anchor_log_scales.data[grow_idx] + math.log(0.8)).clamp(-10.0, 4.5)), dim=0),
-            torch.cat((field.anchor_opacity_logits.data, field.anchor_opacity_logits.data[grow_idx]), dim=0),
-            torch.cat((field.anchor_sh_dc.data, field.anchor_sh_dc.data[grow_idx]), dim=0),
-            torch.cat((field.anchor_z.data, field.anchor_z.data[grow_idx] + 0.05 * torch.randn_like(field.anchor_z.data[grow_idx])), dim=0),
-            torch.cat((field.child_offsets.data, field.child_offsets.data[grow_idx]), dim=0),
-        )
-        preserve_adam_after_adc(
-            opt, old_p, field.per_anchor_parameters(), torch.arange(n_orig, device=dev, dtype=torch.long), n_grow, contiguous_prefix=True
-        )
-    return {"relocated": n_reloc, "split": 0, "cloned": n_grow, "pruned": 0, "total": field.num_gaussians}
-
-
-@torch.no_grad()
 def apply_unified_growth_step(
     field,
     opt: torch.optim.Optimizer,
@@ -276,15 +202,6 @@ def apply_unified_growth_step(
     geom_active = signals["geom_conflict_mask"]
     geom_score = avg_pos_abs * (1.0 + 0.5 * pos_conflict) * torch.where(app_only, 0.25, 1.0)
     app_boosts = int(app_only.sum().item())
-
-    if getattr(field, "field_type", "explicit") == "anchor_latent":
-        res = _apply_anchor_growth_step(
-            field, opt, geom_score=geom_score, vis_counts=vis_counts, max_gaussians=max_gaussians,
-            dead_opacity=dead_opacity, growth_ratio=growth_ratio,
-            step=step, adc_interval=adc_interval, adc_until_step=adc_until_step,
-        )
-        res["app_conflict_boosts"] = app_boosts
-        return res
 
     n_orig = field.num_gaussians
     dev = field.means.device

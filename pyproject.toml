@@ -4,9 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jstp_3dgs"
-version = "0.1.0"
-description = "JSTP-native zero-COLMAP, zero-3D-GT latent-coverage 3D Gaussian Splatting"
-requires-python = ">=3.11"
+version = "2.3.0"
+description = "JSTP-native zero-COLMAP, zero-3D-GT 2DGS/3DGS + Isaac Sim Mesh & ArUco Metric Calibration Pipeline"
+requires-python = ">=3.10"
 dependencies = [
     "torch>=2.1",
     "numpy>=1.24",

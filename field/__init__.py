@@ -1,7 +1,7 @@
-"""3DGS scene field representations (ExplicitGaussianField default, AnchorLatentGaussianField optional) & PLY I/O."""
-from .anchor_latent import AnchorLatentGaussianField
+"""3DGS scene field representation (ExplicitGaussianField) & PLY I/O."""
 from .explicit import ExplicitGaussianField, sh_coeff_count
 from .ply_io import (
+    PlyMemmapReader,
     _read_ply_header,
     export_compressed_ply,
     inspect_ply_header_stats,
@@ -12,11 +12,13 @@ from .ply_io import (
     save_comparison_grid,
     save_standard_ply,
     save_transforms_json,
+    transform_standard_ply_sim3,
+    transform_transforms_json_sim3,
 )
 
 __all__ = [
-    "AnchorLatentGaussianField",
     "ExplicitGaussianField",
+    "PlyMemmapReader",
     "_read_ply_header",
     "export_compressed_ply",
     "inspect_ply_header_stats",
@@ -28,4 +30,6 @@ __all__ = [
     "save_standard_ply",
     "save_transforms_json",
     "sh_coeff_count",
+    "transform_standard_ply_sim3",
+    "transform_transforms_json_sim3",
 ]

@@ -10,9 +10,8 @@ import torch
 from torch import Tensor
 
 from ..core.data import load_image_set
-from ..core.geometry import se3_exp
-from ..field.ply_io import _read_ply_header, load_ply_frustum_subset, load_standard_ply
-from ..train.renderer import photometric_loss_batch, psnr_from_rgb, render_gaussians_batch
+from ..field.ply_io import PlyMemmapReader, _read_ply_header, load_standard_ply
+from .heldout_align import align_heldout_chunk
 
 
 def _resolve_dev(device: str) -> torch.device:
@@ -196,7 +195,17 @@ def run_diagnostics(
     }
     if ply_path.is_file():
         n_hdr, props_hdr, off_hdr = _read_ply_header(ply_path)
-        stream_large_ply = n_hdr > 3_000_000
+        ply_bytes = int(ply_path.stat().st_size)
+        if dev.type == "cuda":
+            try:
+                cuda_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+                free_b, _ = torch.cuda.mem_get_info(cuda_idx)
+                fits_vram = (n_hdr <= 12_000_000) and (free_b >= max(3_500_000_000, 3 * ply_bytes))
+            except Exception:
+                fits_vram = n_hdr <= 3_000_000
+            stream_large_ply = not fits_vram
+        else:
+            stream_large_ply = n_hdr > 3_000_000
         if stream_large_ply:
             dtype_h = np.dtype([(p, "<f4") for p in props_hdr])
             all_fin = True
@@ -366,6 +375,10 @@ def run_diagnostics(
             fl_y = float(tf.get("fl_y") or fl_x)
             cx = float(tf.get("cx") or 0.5 * width)
             cy = float(tf.get("cy") or 0.5 * height)
+            u_k1 = float(tf.get("undistorted_from_k1", 0.0) or 0.0)
+            u_k2 = float(tf.get("undistorted_from_k2", 0.0) or 0.0)
+            if abs(u_k1) + abs(u_k2) > 1e-6 and hasattr(images, "set_radial_undistort"):
+                images.set_radial_undistort(fl_x, fl_y, cx, cy, u_k1, u_k2)
             K_f = torch.tensor([[fl_x, 0.0, cx], [0.0, fl_y, cy], [0.0, 0.0, 1.0]], device=dev, dtype=torch.float32)
 
             if not stream_large_ply and ply_data is not None:
@@ -387,139 +400,40 @@ def run_diagnostics(
             aa_d = bool((rep.get("config") or {}).get("antialiased", True))
             per_view: list[dict] = []
 
-            for h0 in range(0, len(eval_held), chunk_h):
-                sub_held = eval_held[h0 : h0 + chunk_h]
-                c_eval = len(sub_held)
-                T_sub = T_init_b[h0 : h0 + chunk_h]
-                if stream_large_ply:
-                    sub_ply = load_ply_frustum_subset(
-                        ply_path, T_sub[0], K_f, width, height, device=dev, margin=0.35, max_gaussians=2_500_000
-                    )
-                    if int(sub_ply["means"].size(0)) == 0:
-                        del sub_ply
-                        continue
-                    means_f = sub_ply.pop("means").detach()
-                    quats_f = sub_ply.pop("quats").detach()
-                    ls_f = sub_ply.pop("log_scales").detach()
-                    op_f = sub_ply.pop("opacity_logits").detach()
-                    sh_dc_s = sub_ply.pop("sh_dc").detach()
-                    sh_rest_s = sub_ply.pop("sh_rest").detach()
-                    sh_f = torch.cat((sh_dc_s, sh_rest_s), dim=1).detach() if sh_rest_s.numel() > 0 else sh_dc_s
-                    del sub_ply, sh_dc_s, sh_rest_s
-                    sh_deg = int(round(math.sqrt(max(1, sh_f.size(1)))) - 1)
-                h_imgs = images.sample_rgb_batch(sub_held, "half", dev)
-                f_imgs = images.sample_rgb_batch(sub_held, "full", dev)
-                hh, hw = h_imgs.shape[1], h_imgs.shape[2]
-                Kh = torch.diag(torch.tensor([float(hw) / width, float(hh) / height, 1.0], device=dev)) @ K_f
-                bg_half = h_imgs.mean(dim=(1, 2))
-                bg_full = f_imgs.mean(dim=(1, 2))
-
-                with torch.no_grad():
-                    out_raw = render_gaussians_batch(
-                        means_f, quats_f, ls_f, op_f, sh_f, T_sub, K_f, width, height,
-                        sh_degree=sh_deg, bg_color=bg_full, need_depth=False, backend=backend,
-                        surface_mode=surf_mode, packed=packed_d, antialiased=aa_d,
-                    )
-                    raw_psnrs = [psnr_from_rgb(out_raw.rgb[ci], f_imgs[ci]) for ci in range(c_eval)]
-                    raw_alphas = [float(out_raw.alpha[ci].mean().item()) for ci in range(c_eval)]
-
-                use_exp_diag = bool((rep.get("config") or {}).get("use_exposure", True))
-                d_xi = torch.zeros((c_eval, 6), device=dev, dtype=torch.float32, requires_grad=True)
-                gain_h = torch.ones((c_eval, 1, 1, 3), device=dev, dtype=torch.float32, requires_grad=use_exp_diag)
-                bias_h = torch.zeros((c_eval, 1, 1, 3), device=dev, dtype=torch.float32, requires_grad=use_exp_diag)
-                params_h = [d_xi, gain_h, bias_h] if use_exp_diag else [d_xi]
-
-                def _apply_exp(rgb_bhwc: Tensor) -> Tensor:
-                    if not use_exp_diag:
-                        return rgb_bhwc
-                    return (rgb_bhwc * gain_h.clamp(0.5, 1.8) + bias_h.clamp(-0.35, 0.35)).clamp(0.0, 1.0)
-
-                best_psnr = list(raw_psnrs)
-                best_T = [T_sub[ci].detach().clone() for ci in range(c_eval)]
-
-                opt1 = torch.optim.Adam(params_h, lr=0.003)
-                for st_h in range(30):
-                    lr_h1 = 0.003 + (0.0006 - 0.003) * (float(st_h) / 29.0)
-                    for g_h in opt1.param_groups:
-                        g_h["lr"] = lr_h1
-                    opt1.zero_grad(set_to_none=True)
-                    T_h = torch.bmm(se3_exp(d_xi), T_sub)
-                    oh = render_gaussians_batch(
-                        means_f, quats_f, ls_f, op_f, sh_f, T_h, Kh, hw, hh,
-                        sh_degree=sh_deg, bg_color=bg_half, scale_blur_factor=1.2, need_depth=False, backend=backend,
-                        surface_mode=surf_mode, packed=packed_d, antialiased=aa_d,
-                    )
-                    ph = _apply_exp(oh.rgb)
-                    exp_reg_h = (
-                        0.05 * ((gain_h - 1.0).square().mean() + bias_h.square().mean())
-                        if use_exp_diag
-                        else ph.new_zeros(())
-                    )
-                    loss = photometric_loss_batch(ph, h_imgs, reduction="mean") * float(c_eval) + exp_reg_h
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_([d_xi], 1.0)
-                    opt1.step()
-
-                with torch.no_grad():
-                    T_c = torch.bmm(se3_exp(d_xi), T_sub).detach()
-                    out_c = render_gaussians_batch(
-                        means_f, quats_f, ls_f, op_f, sh_f, T_c, K_f, width, height,
-                        sh_degree=sh_deg, bg_color=bg_full, need_depth=False, backend=backend,
-                        surface_mode=surf_mode, packed=packed_d, antialiased=aa_d,
-                    )
-                    pred_c = _apply_exp(out_c.rgb)
-                    for ci in range(c_eval):
-                        pc = psnr_from_rgb(pred_c[ci], f_imgs[ci])
-                        if pc > best_psnr[ci]:
-                            best_psnr[ci] = pc
-                            best_T[ci] = T_c[ci].detach().clone()
-
-                opt2 = torch.optim.Adam(params_h, lr=0.001)
-                for st_h in range(30):
-                    lr_h2 = 0.001 + (0.0001 - 0.001) * (float(st_h) / 29.0)
-                    for g_h in opt2.param_groups:
-                        g_h["lr"] = lr_h2
-                    opt2.zero_grad(set_to_none=True)
-                    T_h = torch.bmm(se3_exp(d_xi), T_sub)
-                    oh = render_gaussians_batch(
-                        means_f, quats_f, ls_f, op_f, sh_f, T_h, K_f, width, height,
-                        sh_degree=sh_deg, bg_color=bg_full, scale_blur_factor=1.0, need_depth=False, backend=backend,
-                        surface_mode=surf_mode, packed=packed_d, antialiased=aa_d,
-                    )
-                    ph = _apply_exp(oh.rgb)
-                    exp_reg_h = (
-                        0.05 * ((gain_h - 1.0).square().mean() + bias_h.square().mean())
-                        if use_exp_diag
-                        else ph.new_zeros(())
-                    )
-                    loss = photometric_loss_batch(ph, f_imgs, reduction="mean") * float(c_eval) + exp_reg_h
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_([d_xi], 1.0)
-                    opt2.step()
-
-                with torch.no_grad():
-                    T_fin = torch.bmm(se3_exp(d_xi), T_sub).detach()
-                    out_al = render_gaussians_batch(
-                        means_f, quats_f, ls_f, op_f, sh_f, T_fin, K_f, width, height,
-                        sh_degree=sh_deg, bg_color=bg_full, need_depth=False, backend=backend,
-                        surface_mode=surf_mode, packed=packed_d, antialiased=aa_d,
-                    )
-                    pred_al = _apply_exp(out_al.rgb)
-                    for ci, vid in enumerate(sub_held):
-                        p_raw = raw_psnrs[ci]
-                        pf = psnr_from_rgb(pred_al[ci], f_imgs[ci])
-                        if pf > best_psnr[ci]:
-                            best_psnr[ci] = pf
-                            best_T[ci] = T_fin[ci].detach().clone()
-                        p_al = best_psnr[ci]
-                        T_best = best_T[ci]
-                        dR = T_best[:3, :3] @ T_sub[ci, :3, :3].t()
-                        d_ang = math.degrees(
-                            math.acos(max(-1.0, min(1.0, (float(torch.trace(dR).item()) - 1.0) * 0.5)))
+            ply_mm = PlyMemmapReader(ply_path) if stream_large_ply else None
+            try:
+                for h0 in range(0, len(eval_held), chunk_h):
+                    sub_held = eval_held[h0 : h0 + chunk_h]
+                    c_eval = len(sub_held)
+                    T_sub = T_init_b[h0 : h0 + chunk_h]
+                    if stream_large_ply:
+                        assert ply_mm is not None
+                        sub_ply = ply_mm.frustum_subset(
+                            T_sub[0], K_f, width, height, device=dev, margin=0.35, max_gaussians=4_000_000
                         )
-                        c0 = -(T_sub[ci, :3, :3].t() @ T_sub[ci, :3, 3])
-                        c1 = -(T_best[:3, :3].t() @ T_best[:3, 3])
-                        d_tr = float((c1 - c0).norm().item())
+                        if int(sub_ply["means"].size(0)) == 0:
+                            del sub_ply
+                            continue
+                        means_f = sub_ply.pop("means").detach()
+                        quats_f = sub_ply.pop("quats").detach()
+                        ls_f = sub_ply.pop("log_scales").detach()
+                        op_f = sub_ply.pop("opacity_logits").detach()
+                        sh_dc_s = sub_ply.pop("sh_dc").detach()
+                        sh_rest_s = sub_ply.pop("sh_rest").detach()
+                        sh_f = torch.cat((sh_dc_s, sh_rest_s), dim=1).detach() if sh_rest_s.numel() > 0 else sh_dc_s
+                        del sub_ply, sh_dc_s, sh_rest_s
+                        sh_deg = int(round(math.sqrt(max(1, sh_f.size(1)))) - 1)
+                    h_imgs = images.sample_rgb_batch(sub_held, "half", dev)
+                    f_imgs = images.sample_rgb_batch(sub_held, "full", dev)
+                    use_exp_diag = bool((rep.get("config") or {}).get("use_exposure", True))
+                    al_res = align_heldout_chunk(
+                        means_f, quats_f, ls_f, op_f, sh_f, T_sub, K_f, h_imgs, f_imgs,
+                        sh_degree=sh_deg, backend=backend, surface_mode=surf_mode,
+                        packed=packed_d, antialiased=aa_d, optimize_exposure=use_exp_diag,
+                    )
+                    for ci, vid in enumerate(sub_held):
+                        p_raw = al_res.raw_psnrs[ci]
+                        p_al = al_res.aligned_psnrs[ci]
                         per_view.append(
                             {
                                 "view_idx": vid,
@@ -527,16 +441,19 @@ def run_diagnostics(
                                 "raw_psnr": round(p_raw, 2),
                                 "aligned_psnr": round(p_al, 2),
                                 "psnr_gain": round(p_al - p_raw, 2),
-                                "alpha_mean": round(raw_alphas[ci], 4),
-                                "d_rot_deg": round(d_ang, 3),
-                                "d_trans": round(d_tr, 4),
+                                "alpha_mean": round(al_res.raw_alphas[ci], 4),
+                                "d_rot_deg": round(al_res.d_rot_deg[ci], 3),
+                                "d_trans": round(al_res.d_trans[ci], 4),
                             }
                         )
-                del opt1, opt2, d_xi, gain_h, bias_h, h_imgs, f_imgs
-                if stream_large_ply:
-                    del means_f, quats_f, ls_f, op_f, sh_f
-                    if dev.type == "cuda":
-                        torch.cuda.empty_cache()
+                    del al_res, h_imgs, f_imgs
+                    if stream_large_ply:
+                        del means_f, quats_f, ls_f, op_f, sh_f
+                        if dev.type == "cuda":
+                            torch.cuda.empty_cache()
+            finally:
+                if ply_mm is not None:
+                    ply_mm.close()
 
             if hasattr(images, "clear_ram_cache"):
                 images.clear_ram_cache()

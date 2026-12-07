@@ -10,6 +10,7 @@ from time import perf_counter
 import torch
 
 from .config import PRESETS, get_preset_config
+from .core.aruco_calib import calibrate_scene_from_aruco, generate_aruco_sheet
 from .core.data import StreamingImageStore, load_image_set
 from .core.hardware import compute_auto_profile, configure_torch_backends, format_profile_summary, profile_to_dict
 from .eval import eval_poses, run_diagnostics
@@ -113,7 +114,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         local_world_size=args.local_world_size,
         num_spatial_blocks=args.num_blocks,
         block_max_gaussians=args.block_max_gaussians,
-        field_type=getattr(args, "field_type", None),
+        use_exposure=True if getattr(args, "use_exposure", False) else None,
         refine_poses=True if getattr(args, "refine_poses", False) else None,
         optimize_distortion=True if getattr(args, "optimize_distortion", False) else None,
         resume=True if args.resume else None,
@@ -163,35 +164,6 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         cal = _move_tensors_to(ckpt["cal"], dev)
         align_rep = ckpt["align_rep"]
         track_anchors = ckpt.get("track_anchors", None)
-        if cfg.field_type == "anchor_latent" and getattr(field, "field_type", "explicit") != "anchor_latent":
-            from .field import AnchorLatentGaussianField
-
-            poses_map = {
-                i: field.view_pose_w2c(i).detach()
-                for i in range(field.num_views)
-                if bool(field.view_admitted[i].item())
-            }
-            af = AnchorLatentGaussianField(
-                means=field.means.detach(),
-                quats=field.quats.detach(),
-                log_scales=field.log_scales.detach(),
-                opacity_logits=field.opacity_logits.detach(),
-                sh_dc=field.sh_dc.detach(),
-                num_views=field.num_views,
-                init_focal=float(torch.exp(field.log_focal[0]).item()),
-                sh_degree=cfg.sh_degree,
-                k_children=cfg.anchor_children,
-                latent_dim=cfg.anchor_latent_dim,
-                spec_dim=cfg.anchor_spec_dim,
-                omega_rank=cfg.anchor_omega_rank,
-                use_exposure=cfg.use_exposure,
-                k1=float(field.distortion[0].item()),
-                k2=float(field.distortion[1].item()),
-                seed=cfg.seed,
-            ).to(dev)
-            for vid, T_v in poses_map.items():
-                af.set_view_pose_w2c(vid, T_v, admitted=True)
-            field = af
     else:
         aligner = WorldGraphAligner(cfg)
         field, cal, align_rep = aligner.align_and_initialize(images, checkpoint_dir=out_dir)
@@ -211,6 +183,22 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
 
     k1_val = float(field.distortion[0].item()) if hasattr(field, "distortion") else float(getattr(align_rep, "calibrated_k1", 0.0))
     k2_val = float(field.distortion[1].item()) if hasattr(field, "distortion") else float(getattr(align_rep, "calibrated_k2", 0.0))
+    undistorted_from: tuple[float, float] | None = None
+    if cfg.surface_mode == "2dgs" and (abs(k1_val) + abs(k2_val) > 1e-5) and hasattr(images, "set_radial_undistort"):
+        K_s2 = field.view_K(images.width, images.height)
+        fx_s2, fy_s2 = float(K_s2[0, 0].item()), float(K_s2[1, 1].item())
+        cx_s2, cy_s2 = float(K_s2[0, 2].item()), float(K_s2[1, 2].item())
+        if images.set_radial_undistort(fx_s2, fy_s2, cx_s2, cy_s2, k1_val, k2_val):
+            undistorted_from = (k1_val, k2_val)
+            k1_val, k2_val = 0.0, 0.0
+            if hasattr(field, "distortion"):
+                with torch.no_grad():
+                    field.distortion.zero_()
+            print(
+                f"[Stage 2->3 Undistort] applied radial undistortion "
+                f"(k1={undistorted_from[0]:.5f}, k2={undistorted_from[1]:.5f}) for pinhole 2DGS & mesh extraction",
+                flush=True,
+            )
 
     if getattr(args, "stop_after_stage2", False):
         K_full = field.view_K(images.width, images.height)
@@ -267,6 +255,11 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         )
         return
 
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(dev)
+
+    will_diagnose = not bool(getattr(args, "no_diagnose", False))
     engine = SpatialBlockEngine(cfg)
     cons_rep, ply_path = engine.consolidate_blocks(
         field,
@@ -278,6 +271,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         stage2_reproj_px=align_rep.ba_median_reproj_px,
         track_anchors=track_anchors,
         stop_after_blocks=int(getattr(args, "stop_after_blocks", 0) or 0),
+        eval_heldout_align=(not will_diagnose),
     )
 
     if str(ply_path) in ("", ".") or not ply_path.is_file():
@@ -318,6 +312,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         images.height,
         k1=k1_val,
         k2=k2_val,
+        undistorted_from=undistorted_from,
     )
 
     # Render up to 6 visual verification previews (target | rendered | 3x error)
@@ -325,8 +320,12 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
     gt_previews = []
     pred_previews = []
     per_view_psnr = []
-    preview_vids = _select_preview_views(align_rep.admitted_views, max_views=16)
-    grid_vids = set(_select_preview_views(preview_vids, max_views=6))
+    if cons_rep.num_blocks_merged > 1:
+        preview_vids = _select_preview_views(align_rep.admitted_views, max_views=6)
+        grid_vids = set(preview_vids)
+    else:
+        preview_vids = _select_preview_views(align_rep.admitted_views, max_views=16)
+        grid_vids = set(_select_preview_views(preview_vids, max_views=6))
     def _render_preview_view(
         vid: int,
         means: torch.Tensor,
@@ -383,7 +382,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
                 means = ply_data["means"]
                 if means.size(0) > 0:
                     sh_coeffs = _ply_sh_coeffs(ply_data)
-                    for vid in _select_preview_views(align_rep.admitted_views, max_views=6):
+                    for vid in preview_vids:
                         _render_preview_view(
                             vid,
                             means,
@@ -396,7 +395,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
                 if dev.type == "cuda":
                     torch.cuda.empty_cache()
             else:
-                for vid in _select_preview_views(align_rep.admitted_views, max_views=6):
+                for vid in preview_vids:
                     ply_data = load_ply_frustum_subset(
                         ply_path,
                         poses_list[vid],
@@ -446,6 +445,11 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         "auto_compute_profile": profile_to_dict(profile),
         "gpu_cache": gpu_cache_info,
         "gpu_utilization": cons_rep.gpu_util_summary,
+        "peak_vram_mb_by_stage": {
+            "stage1_mb": round(float(getattr(align_rep, "stage1_peak_vram_mb", 0.0)), 1),
+            "stage2_mb": round(float(getattr(align_rep, "stage2_peak_vram_mb", 0.0)), 1),
+            "stage3_mb": round(float(cons_rep.peak_vram_mb), 1),
+        },
         "alignment": asdict(align_rep),
         "consolidation": asdict(cons_rep),
         "per_view_psnr": per_view_psnr,
@@ -470,9 +474,9 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
     if dev.type == "cuda":
         torch.cuda.empty_cache()
 
-    if not getattr(args, "no_diagnose", False):
+    if will_diagnose:
         try:
-            run_diagnostics(
+            diag_res = run_diagnostics(
                 out_dir,
                 args.images,
                 device=str(dev),
@@ -481,9 +485,63 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
             )
             diag_json_path = str(out_dir / "diagnostics.json")
             report["outputs"]["diagnostics_json"] = diag_json_path
+            ha = (diag_res or {}).get("heldout_attribution") or {}
+            if ha.get("evaluated"):
+                if ha.get("mean_aligned_psnr") is not None:
+                    cons_rep.heldout_psnr_pose_aligned = ha["mean_aligned_psnr"]
+                    report["consolidation"]["heldout_psnr_pose_aligned"] = ha["mean_aligned_psnr"]
+                if cons_rep.heldout_psnr is None and ha.get("mean_raw_psnr") is not None:
+                    cons_rep.heldout_psnr = ha["mean_raw_psnr"]
+                    report["consolidation"]["heldout_psnr"] = ha["mean_raw_psnr"]
             (out_dir / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
         except Exception as exc:
             print(f"[Diagnose] warning: post-run diagnostics skipped ({exc!r})", flush=True)
+
+    aruco_calib_path: Path | None = None
+    orbit_ply_path = ply_path
+    orbit_tf_path = tf_path
+    want_aruco = bool(
+        getattr(args, "auto_aruco", False)
+        or getattr(args, "aruco_config", None)
+        or getattr(args, "aruco_size_m", None)
+    )
+    if want_aruco and ply_path.is_file() and tf_path.is_file():
+        try:
+            aruco_res = calibrate_scene_from_aruco(
+                args.images,
+                tf_path,
+                out_dir,
+                ply_path=ply_path,
+                config_path=getattr(args, "aruco_config", None),
+                dict_name=getattr(args, "aruco_dict", None),
+                uniform_size_m=getattr(args, "aruco_size_m", None),
+                origin_id=getattr(args, "origin_id", None),
+                up_axis=("y" if str(getattr(args, "mesh_up_axis", "z")) == "y" else "z"),
+                apply_transform=True,
+            )
+            aruco_calib_path = Path(aruco_res["outputs"]["aruco_calibration_json"])
+            metric_ply_cand = aruco_res["outputs"].get("scene_metric_ply")
+            metric_tf_cand = aruco_res["outputs"].get("transforms_metric_json")
+            if metric_ply_cand and metric_tf_cand and Path(metric_ply_cand).is_file() and Path(metric_tf_cand).is_file():
+                orbit_ply_path = Path(metric_ply_cand)
+                orbit_tf_path = Path(metric_tf_cand)
+            report["outputs"]["aruco"] = aruco_res.get("outputs", {})
+            report["aruco_summary"] = {
+                "metric_scale": aruco_res["metric_scale"],
+                "scale_cv_pct": aruco_res["scale_cv_pct"],
+                "num_valid_markers": aruco_res["num_valid_markers"],
+                "num_ground_markers": aruco_res["num_ground_markers"],
+                "ground_fit_mode": aruco_res["ground_fit_mode"],
+                "origin_marker_id": aruco_res["origin_marker_id"],
+            }
+            (out_dir / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+            print(
+                f"[ArUco] calibrated metric_scale={aruco_res['metric_scale']:.5f} "
+                f"(cv={aruco_res['scale_cv_pct']:.2f}% | markers={aruco_res['num_valid_markers']} | mode={aruco_res['ground_fit_mode']})",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[ArUco] warning: post-run ArUco calibration skipped ({exc!r})", flush=True)
 
     if getattr(args, "extract_mesh", False) and ply_path.is_file() and tf_path.is_file():
         try:
@@ -496,6 +554,10 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
                 backend=cfg.backend,
                 up_axis=str(getattr(args, "mesh_up_axis", "z")),
                 metric_scale=float(getattr(args, "metric_scale", 1.0) or 1.0),
+                camera_height_m=float(getattr(args, "camera_height_m", 0.0) or 0.0),
+                scale_points=getattr(args, "scale_points", None),
+                aruco_calib_json=aruco_calib_path,
+                collision_approximation=str(getattr(args, "collision_approx", "none")),
             )
             report["outputs"]["mesh"] = mesh_res.get("outputs", {})
             report["mesh_summary"] = {
@@ -511,11 +573,11 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
     orbit_flag = getattr(args, "render_orbit", None)
     do_orbit = (dev.type == "cuda") if orbit_flag is None else bool(orbit_flag)
     orbit_path: Path | None = None
-    if do_orbit and ply_path.is_file() and tf_path.is_file():
+    if do_orbit and orbit_ply_path.is_file() and orbit_tf_path.is_file():
         try:
             orbit_res = render_orbit_video(
-                ply_path,
-                tf_path,
+                orbit_ply_path,
+                orbit_tf_path,
                 out_dir / "orbit.mp4",
                 width=min(1200, img_w),
                 height=min(800, img_h),
@@ -545,8 +607,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         f"- **Reserve Beam Events / Loop Closures**: `{align_rep.reserve_events}` / `{align_rep.loop_closures}`",
         f"- **Spatial Blocks Merged / Final Gaussians / Effective Bundles (N_eff) / Mean Alpha**: `{cons_rep.num_blocks_merged}` / `{cons_rep.final_gaussians}` / `{cons_rep.effective_bundle_count}` / `{cons_rep.mean_alpha}`",
         f"- **Train PSNR / Held-out PSNR (raw / aligned)**: `{cons_rep.train_psnr} dB` / `{cons_rep.heldout_psnr}` / `{cons_rep.heldout_psnr_pose_aligned}`",
-        f"- **Rigid Locks / ADC Events / Splits / Clones / Pruned / App Boosts**: `{cons_rep.rigid_lock_events}` / `{cons_rep.adc_events}` / `{cons_rep.geom_splits}` / `{cons_rep.geom_clones}` / `{cons_rep.pruned}` / `{cons_rep.app_conflict_boosts}`",
-        f"- **Reciprocal Trials (Pulls/Pushes) / A-GEM Projections**: `{cons_rep.reciprocal_trials}` (`{cons_rep.reciprocal_mutual_pulls}` / `{cons_rep.reciprocal_mutual_pushes}`) / `{cons_rep.agem_projections}`",
+        f"- **ADC Events / Splits / Clones / Relocated / Pruned / App Boosts**: `{cons_rep.adc_events}` / `{cons_rep.geom_splits}` / `{cons_rep.geom_clones}` / `{cons_rep.mcmc_relocated}` / `{cons_rep.pruned}` / `{cons_rep.app_conflict_boosts}`",
         "",
         f"Outputs: `{ply_path.name}`, `{tf_path.name}`"
         + (f", `{preview_path.name}`" if preview_path else "")
@@ -677,6 +738,47 @@ def cmd_extract_mesh(args: argparse.Namespace) -> None:
         collision_target_faces=int(getattr(args, "collision_faces", 120_000)),
         up_axis=str(getattr(args, "up_axis", "z")),
         metric_scale=float(getattr(args, "metric_scale", 1.0)),
+        camera_height_m=float(getattr(args, "camera_height_m", 0.0) or 0.0),
+        scale_points=getattr(args, "scale_points", None),
+        aruco_calib_json=getattr(args, "aruco_calib_json", None),
+        auto_aruco_images=getattr(args, "auto_aruco_images", None),
+        aruco_config=getattr(args, "aruco_config", None),
+        aruco_dict=getattr(args, "aruco_dict", None),
+        aruco_size_m=getattr(args, "aruco_size_m", None),
+        aruco_origin_id=getattr(args, "origin_id", None),
+        export_usd=not bool(getattr(args, "no_usd", False)),
+        collision_approximation=str(getattr(args, "collision_approx", "none")),
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
+def cmd_generate_aruco_sheet(args: argparse.Namespace) -> None:
+    ids_list = [int(x.strip()) for x in str(args.ids).split(",") if x.strip()] if getattr(args, "ids", None) else None
+    res = generate_aruco_sheet(
+        args.out,
+        ids=ids_list,
+        dict_name=str(getattr(args, "aruco_dict", "DICT_4X4_250")),
+        paper=str(getattr(args, "paper", "a4")),
+        nested=bool(getattr(args, "nested", False)),
+        uniform_size_m=getattr(args, "size_m", None),
+        dpi=int(getattr(args, "dpi", 300)),
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
+def cmd_calibrate_aruco(args: argparse.Namespace) -> None:
+    res = calibrate_scene_from_aruco(
+        args.images,
+        args.transforms,
+        args.out,
+        ply_path=getattr(args, "ply", None),
+        config_path=getattr(args, "aruco_config", None),
+        dict_name=getattr(args, "aruco_dict", None),
+        uniform_size_m=getattr(args, "aruco_size_m", None),
+        origin_id=getattr(args, "origin_id", None),
+        up_axis=str(getattr(args, "up_axis", "z")),
+        min_side_px=float(getattr(args, "min_side_px", 18.0)),
+        apply_transform=not bool(getattr(args, "no_apply", False)),
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
@@ -717,14 +819,21 @@ def main(argv=None) -> None:
     pr.add_argument("--extract-mesh", action="store_true", help="Automatically extract Isaac Sim LiDAR & PhysX collision meshes after Stage 3")
     pr.add_argument("--mesh-up-axis", default="z", choices=("z", "y", "none"), help="Up axis for exported meshes (default: z for Isaac Sim)")
     pr.add_argument("--metric-scale", type=float, default=1.0, help="Optional metric scale multiplier for exported meshes")
-    pr.add_argument("--field-type", default=None, choices=("explicit", "anchor_latent"), help="Gaussian field representation (default: explicit)")
+    pr.add_argument("--camera-height-m", type=float, default=0.0, help="Optional real-world median camera height above ground in meters for auto metric scaling")
+    pr.add_argument("--scale-points", default=None, help="Optional two-point metric calibration 'x1,y1,z1:x2,y2,z2:dist_m'")
+    pr.add_argument("--auto-aruco", action="store_true", help="Auto-detect multi-scale ArUco markers after Stage 3 to export metric scene_metric.ply & transforms_metric.json")
+    pr.add_argument("--aruco-config", default=None, help="Optional markers.json specifying per-ID size_m, plane, and origin_id")
+    pr.add_argument("--aruco-dict", default=None, help="ArUco dictionary (default: DICT_4X4_250)")
+    pr.add_argument("--aruco-size-m", type=float, default=None, help="Uniform ArUco marker side length in meters (overrides default ID range table)")
+    pr.add_argument("--origin-id", type=int, default=None, help="Optional ArUco marker ID to define world origin (0,0,0) and +X yaw")
+    pr.add_argument("--collision-approx", default="none", choices=("none", "sdf", "convexDecomposition"), help="UsdPhysics MeshCollisionAPI approximation for Isaac Sim")
+    pr.add_argument("--use-exposure", action="store_true", help="Enable regularized per-view affine exposure adaptation for multi-flight outdoor lighting shifts")
     pr.add_argument("--refine-poses", action="store_true", help="Allow Stage 3 camera pose refinement (first 25%% steps with 2D-3D track anchors; default: geometry-locked)")
     pr.add_argument("--optimize-distortion", action="store_true", help="Jointly optimize Brown-Conrady radial distortion (k1, k2) during Stage 2 BA")
     pr.add_argument("--max-images", type=int, default=None)
     pr.add_argument("--indices", default=None, help="Comma-separated 0-based image indices, e.g. 0,1,2,3")
     pr.add_argument("--width", type=int, default=None)
     pr.add_argument("--height", type=int, default=None)
-    pr.add_argument("--sensory-steps", type=int, default=None, help="Legacy CLI compatibility flag (unused in zero-CNN v1.0)")
     pr.add_argument("--consolidation-steps", type=int, default=None)
     pr.add_argument("--max-gaussians", type=int, default=None)
     pr.add_argument("--holdout-every", type=int, default=None)
@@ -813,7 +922,41 @@ def main(argv=None) -> None:
     pmesh.add_argument("--collision-faces", type=int, default=120_000, help="Max triangles for Isaac PhysX collision mesh")
     pmesh.add_argument("--up-axis", default="z", choices=("z", "y", "none"), help="Coordinate upright alignment (z = Isaac Sim +Z up)")
     pmesh.add_argument("--metric-scale", type=float, default=1.0, help="Optional metric scale multiplier")
+    pmesh.add_argument("--camera-height-m", type=float, default=0.0, help="Auto-calibrate metric scale from median camera height above ground (meters)")
+    pmesh.add_argument("--scale-points", default=None, help="Two-point metric calibration 'x1,y1,z1:x2,y2,z2:dist_m' in SfM units")
+    pmesh.add_argument("--aruco-calib-json", default=None, help="Reuse exact Sim(3) from aruco_calibration.json (highest priority)")
+    pmesh.add_argument("--auto-aruco-images", default=None, help="Run automatic ArUco calibration from raw image directory before aligning meshes")
+    pmesh.add_argument("--aruco-config", default=None, help="Optional markers.json for --auto-aruco-images")
+    pmesh.add_argument("--aruco-dict", default=None, help="Optional ArUco dict for --auto-aruco-images")
+    pmesh.add_argument("--aruco-size-m", type=float, default=None, help="Optional uniform marker size (m) for --auto-aruco-images")
+    pmesh.add_argument("--origin-id", type=int, default=None, help="Optional origin marker ID for --auto-aruco-images")
+    pmesh.add_argument("--collision-approx", default="none", choices=("none", "sdf", "convexDecomposition"), help="UsdPhysics MeshCollisionAPI approximation")
+    pmesh.add_argument("--no-usd", action="store_true", help="Skip exporting native Isaac Sim .usda scene files")
     pmesh.set_defaults(func=cmd_extract_mesh)
+
+    pas = sub.add_parser("generate-aruco-sheet", help="Generate physically exact 300-DPI printable A4/A3 multi-scale ArUco PDF/PNG sheet with 100mm ruler")
+    pas.add_argument("--out", required=True, help="Output .pdf or .png path (both formats + _markers.json sidecar are written)")
+    pas.add_argument("--ids", default=None, help="Comma-separated marker IDs (e.g. 50,0,1)")
+    pas.add_argument("--aruco-dict", default="DICT_4X4_250", help="ArUco dictionary (default: DICT_4X4_250)")
+    pas.add_argument("--paper", default="a4", choices=("a4", "a3"))
+    pas.add_argument("--nested", action="store_true", help="Generate nested multi-scale sheet (1 large main marker + 2-4 small close-range markers)")
+    pas.add_argument("--size-m", type=float, default=None, help="Override uniform marker side length in meters")
+    pas.add_argument("--dpi", type=int, default=300)
+    pas.set_defaults(func=cmd_generate_aruco_sheet)
+
+    pac = sub.add_parser("calibrate-aruco", help="Multi-scale multi-ArUco auto metric scale, gravity-up (+Z/+Y), origin & streaming Sim(3) PLY calibration")
+    pac.add_argument("--images", required=True, help="Original photo directory")
+    pac.add_argument("--transforms", required=True, help="Path to transforms.json")
+    pac.add_argument("--ply", default=None, help="Optional scene.ply to stream-transform into scene_metric.ply (with exact Wigner-D SH rotation)")
+    pac.add_argument("--out", required=True, help="Output directory for aruco_calibration.json, transforms_metric.json & scene_metric.ply")
+    pac.add_argument("--aruco-config", default=None, help="Optional markers.json specifying per-ID size_m, plane, and origin_id")
+    pac.add_argument("--aruco-dict", default=None, help="ArUco dictionary override (default: DICT_4X4_250)")
+    pac.add_argument("--aruco-size-m", type=float, default=None, help="Uniform marker side length in meters")
+    pac.add_argument("--origin-id", type=int, default=None, help="Marker ID to place at world origin (0,0,0) with +X along c0->c1")
+    pac.add_argument("--up-axis", default="z", choices=("z", "y"), help="Target gravity-up axis (z=Isaac Sim, y=Unity/Blender)")
+    pac.add_argument("--min-side-px", type=float, default=18.0, help="Minimum marker edge length in pixels to accept detection")
+    pac.add_argument("--no-apply", action="store_true", help="Only solve calibration JSON without writing transformed PLY/transforms")
+    pac.set_defaults(func=cmd_calibrate_aruco)
 
     args = p.parse_args(argv)
     args.func(args)

@@ -348,19 +348,49 @@ def lm_bundle_adjustment(
         else None
     )
     intr_dofs = torch.arange(6 * c_free, k_cam, device=dev, dtype=torch.long) if n_intr > 0 else None
-    eff_chunk_pts = max(256, min(chunk_points, 1024 if c_free > 64 else (262_144 // max(1, k_cam))))
-    chunk_bounds: list[tuple[int, int, int, int]] = []
+    if c_free > 64:
+        eff_chunk_pts = max(256, min(max(chunk_points, 2048), 1_500_000 // max(1, k_cam)))
+    else:
+        eff_chunk_pts = max(256, min(chunk_points, 262_144 // max(1, k_cam)))
+    chunk_meta: list[tuple] = []
     if k_cam > 0:
         pt_edges = list(range(0, p_cnt, eff_chunk_pts))
         if pt_edges[-1] != p_cnt:
             pt_edges.append(p_cnt)
         bounds_t = torch.tensor(pt_edges, device=dev, dtype=torch.long)
         m_splits = torch.searchsorted(obs_p_idx, bounds_t).cpu().tolist()
+        has_free_obs = bool((obs_c_free >= 0).any().item()) if c_free > 0 else False
         for idx_c in range(len(pt_edges) - 1):
             p0, p1 = pt_edges[idx_c], pt_edges[idx_c + 1]
             m0, m1 = int(m_splits[idx_c]), int(m_splits[idx_c + 1])
-            if m1 > m0:
-                chunk_bounds.append((p0, p1, m0, m1))
+            if m1 <= m0:
+                continue
+            pb = p1 - p0
+            p_loc_m = obs_p_idx[m0:m1] - p0
+            c_act = 0
+            f_idx_glob: Tensor | None = None
+            flat_idx: Tensor | None = None
+            cam_dofs: Tensor | None = None
+            if has_free_obs and ar6 is not None:
+                c_loc_chunk = obs_c_free[m0:m1]
+                f_loc = (c_loc_chunk >= 0).nonzero(as_tuple=False).squeeze(-1)
+                if f_loc.numel() > 0:
+                    uniq_cams, inv_cam = torch.unique(c_loc_chunk.index_select(0, f_loc), sorted=True, return_inverse=True)
+                    c_act = int(uniq_cams.numel())
+                    f_idx_glob = f_loc + m0
+                    flat_idx = inv_cam * pb + p_loc_m.index_select(0, f_loc)
+                    cam_dofs = (uniq_cams.unsqueeze(1) * 6 + ar6.unsqueeze(0)).reshape(-1)
+            if cam_dofs is not None and intr_dofs is not None:
+                act_dofs = torch.cat((cam_dofs, intr_dofs), dim=0)
+            elif cam_dofs is not None:
+                act_dofs = cam_dofs
+            elif intr_dofs is not None:
+                act_dofs = intr_dofs
+            else:
+                continue
+            k_act = int(act_dofs.numel())
+            is_full = (k_act == k_cam) and (c_free == 0 or c_act == c_free)
+            chunk_meta.append((p0, p1, m0, m1, pb, p_loc_m, c_act, f_idx_glob, flat_idx, act_dofs, k_act, is_full))
 
     T_cur = torch.stack([poses_w2c[vid].detach().to(dev, dtype=torch.float64) for vid in vids], dim=0)
     X_cur = pts3d.detach().to(dev, dtype=torch.float64)[pt_perm].clone()
@@ -432,6 +462,10 @@ def lm_bundle_adjustment(
     free_mask = obs_c_free >= 0
     free_idx = free_mask.nonzero(as_tuple=False).squeeze(-1)
     c_free_obs = obs_c_free[free_idx]
+    free_t_all = torch.tensor(free_locals, device=dev, dtype=torch.long) if c_free > 0 else None
+    n_accepted = 0
+    rel_stop_tol = 5e-5 if c_free >= 256 else 1e-7
+    step_stop_tol = 1e-3 if c_free >= 256 else 1e-4
 
     for _it in range(max(1, max_iters)):
         Jp_w = J_p * w_m.view(-1, 1, 1)
@@ -446,11 +480,30 @@ def lm_bundle_adjustment(
 
         pp_diag = torch.diagonal(H_pp, dim1=-2, dim2=-1).clamp_min(1e-6)
         V_damped = H_pp + torch.diag_embed(lam * pp_diag + 1e-6)
-        det_v = torch.linalg.det(V_damped)
+        # Exact analytical float64 3x3 cofactor inverse (zero batched cuBLAS LU overhead)
+        a00, a01, a02 = V_damped[:, 0, 0], V_damped[:, 0, 1], V_damped[:, 0, 2]
+        a10, a11, a12 = V_damped[:, 1, 0], V_damped[:, 1, 1], V_damped[:, 1, 2]
+        a20, a21, a22 = V_damped[:, 2, 0], V_damped[:, 2, 1], V_damped[:, 2, 2]
+        c00 = a11 * a22 - a12 * a21
+        c01 = a02 * a21 - a01 * a22
+        c02 = a01 * a12 - a02 * a11
+        c10 = a12 * a20 - a10 * a22
+        c11 = a00 * a22 - a02 * a20
+        c12 = a02 * a10 - a00 * a12
+        c20 = a10 * a21 - a11 * a20
+        c21 = a01 * a20 - a00 * a21
+        c22 = a00 * a11 - a01 * a10
+        det_v = a00 * c00 + a01 * c10 + a02 * c20
         good_p = det_v.abs() > 1e-12
-        V_inv = torch.zeros_like(V_damped)
-        if good_p.any():
-            V_inv[good_p] = torch.linalg.inv(V_damped[good_p])
+        inv_det = torch.where(good_p, 1.0 / torch.where(good_p, det_v, torch.ones_like(det_v)), torch.zeros_like(det_v))
+        V_inv = torch.stack(
+            (
+                torch.stack((c00, c01, c02), dim=-1),
+                torch.stack((c10, c11, c12), dim=-1),
+                torch.stack((c20, c21, c22), dim=-1),
+            ),
+            dim=-2,
+        ) * inv_det.view(-1, 1, 1)
 
         if k_cam == 0:
             dp = torch.bmm(V_inv, g_p.unsqueeze(-1)).squeeze(-1)
@@ -548,56 +601,40 @@ def lm_bundle_adjustment(
         else:
             W_ip_all = None
 
-        for p0, p1, m0, m1 in chunk_bounds:
-            pb = p1 - p0
-            p_loc_m = obs_p_idx[m0:m1] - p0
+        for p0, p1, m0, m1, pb, p_loc_m, c_act, f_idx_glob, flat_idx, act_dofs, k_act, is_full in chunk_meta:
             parts_W: list[Tensor] = []
-            parts_dofs: list[Tensor] = []
-            c_act = 0
 
-            if c_free > 0 and ar6 is not None:
-                c_loc_chunk = obs_c_free[m0:m1]
-                f_mask_c = c_loc_chunk >= 0
-                if f_mask_c.any() and free_idx.numel() > 0:
-                    uniq_cams, inv_cam = torch.unique(c_loc_chunk[f_mask_c], sorted=True, return_inverse=True)
-                    c_act = int(uniq_cams.numel())
-                    W_cam_flat = torch.zeros((c_act * pb, 6, 3), device=dev, dtype=torch.float64)
-                    Jc_sub = J_c[m0:m1][f_mask_c]
-                    Jp_sub = J_p[m0:m1][f_mask_c]
-                    wm_sub = w_m[m0:m1][f_mask_c]
-                    W_sub = torch.bmm(Jc_sub.transpose(1, 2) * wm_sub.view(-1, 1, 1), Jp_sub)
-                    flat_idx = inv_cam * pb + p_loc_m[f_mask_c]
-                    W_cam_flat.index_add_(0, flat_idx, W_sub)
-                    W_cam_mat = (
-                        W_cam_flat.view(c_act, pb, 6, 3)
-                        .permute(0, 2, 1, 3)
-                        .reshape(6 * c_act, 3 * pb)
-                    )
-                    parts_W.append(W_cam_mat)
-                    parts_dofs.append((uniq_cams.unsqueeze(1) * 6 + ar6.unsqueeze(0)).reshape(-1))
+            if c_act > 0 and f_idx_glob is not None and flat_idx is not None:
+                W_cam_flat = torch.zeros((c_act * pb, 6, 3), device=dev, dtype=torch.float64)
+                Jc_sub = J_c.index_select(0, f_idx_glob)
+                Jp_sub = J_p.index_select(0, f_idx_glob)
+                wm_sub = w_m.index_select(0, f_idx_glob)
+                W_sub = torch.bmm(Jc_sub.transpose(1, 2) * wm_sub.view(-1, 1, 1), Jp_sub)
+                W_cam_flat.index_add_(0, flat_idx, W_sub)
+                W_cam_mat = (
+                    W_cam_flat.view(c_act, pb, 6, 3)
+                    .permute(0, 2, 1, 3)
+                    .reshape(6 * c_act, 3 * pb)
+                )
+                parts_W.append(W_cam_mat)
 
-            if n_intr > 0 and W_ip_all is not None and intr_dofs is not None:
+            if n_intr > 0 and W_ip_all is not None:
                 W_intr_p = torch.zeros((pb, n_intr, 3), device=dev, dtype=torch.float64)
                 W_intr_p.index_add_(0, p_loc_m, W_ip_all[m0:m1])
                 W_intr_mat = W_intr_p.permute(1, 0, 2).reshape(n_intr, 3 * pb)
                 parts_W.append(W_intr_mat)
-                parts_dofs.append(intr_dofs)
-
-            if not parts_dofs:
-                continue
 
             W_mat = parts_W[0] if len(parts_W) == 1 else torch.cat(parts_W, dim=0)
-            act_dofs = parts_dofs[0] if len(parts_dofs) == 1 else torch.cat(parts_dofs, dim=0)
-            k_act = int(act_dofs.numel())
             WV_inv = torch.bmm(W_mat.view(k_act, pb, 3).transpose(0, 1), V_inv[p0:p1])
             WV_inv_flat = WV_inv.transpose(0, 1).reshape(k_act, 3 * pb)
             dS_loc = WV_inv_flat @ W_mat.t()
             dg_loc = WV_inv_flat @ g_p[p0:p1].reshape(3 * pb)
-            if k_act == k_cam and (c_free == 0 or c_act == c_free):
+            if is_full:
                 S.sub_(dS_loc)
                 g_s.sub_(dg_loc)
             else:
-                S.index_put_((act_dofs.unsqueeze(1), act_dofs.unsqueeze(0)), -dS_loc, accumulate=True)
+                flat_s = (act_dofs.unsqueeze(1) * k_cam + act_dofs.unsqueeze(0)).reshape(-1)
+                S.view(-1).index_add_(0, flat_s, (-dS_loc).reshape(-1))
                 g_s.index_add_(0, act_dofs, -dg_loc)
 
         # In-place tiled symmetrization avoids allocating a 2nd O(k_cam^2) float64 copy at 1,600+ views
@@ -647,10 +684,9 @@ def lm_bundle_adjustment(
             break
 
         T_try = T_cur.clone()
-        if c_free > 0:
+        if c_free > 0 and free_t_all is not None:
             dc_cam_step = dc[: 6 * c_free].view(c_free, 6).clamp(-0.6, 0.6)
-            free_t = torch.tensor(free_locals, device=dev, dtype=torch.long)
-            T_try[free_t] = torch.bmm(se3_exp(dc_cam_step), T_cur[free_t])
+            T_try[free_t_all] = torch.bmm(se3_exp(dc_cam_step), T_cur[free_t_all])
 
         X_try = X_cur + dp.clamp(-5.0, 5.0)
         a_try, k1_try, k2_try = alpha, k1, k2
@@ -667,7 +703,8 @@ def lm_bundle_adjustment(
             rel_imp = float(((obj_cur - obj_try) / obj_cur.clamp_min(1e-12)).item())
             T_cur, X_cur, alpha, k1, k2 = T_try, X_try, a_try, k1_try, k2_try
             lam = max(1e-6, lam * 0.3)
-            if rel_imp < 1e-7 and max_step < 1e-4:
+            n_accepted += 1
+            if (rel_imp < rel_stop_tol and (c_free < 256 or n_accepted >= 5) and max_step < step_stop_tol):
                 obj_cur = obj_try
                 break
             obj_cur, res, J_c, J_p, J_intr, w_m, _ = _eval_state(T_cur, X_cur, alpha, k1, k2, need_jac=True)

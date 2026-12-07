@@ -9,7 +9,7 @@ from ..config import get_preset_config
 from ..core.data import ImageItem, ImageSet
 from ..core.geometry import se3_exp
 from ..core.jstp_priors import SceneScaleCalibration
-from ..field import AnchorLatentGaussianField, ExplicitGaussianField, load_standard_ply
+from ..field import ExplicitGaussianField, load_standard_ply
 from ..train import (
     SceneTrainer,
     _gsplat_available,
@@ -203,7 +203,7 @@ def test_trainer_geometry_lock_track_anchor_and_resume(dev: torch.device) -> Non
     assert float(ef.opacity_logits.grad[:8].abs().sum().item()) > 0.0
 
 
-def test_refine_poses_and_anchor_latent_training(dev: torch.device) -> None:
+def test_refine_poses_and_exposure_training(dev: torch.device) -> None:
     imgs, m_gt, q_gt, ls_gt, op_gt, sh_gt, poses, K = _make_render_scene(dev, n_views=6)
     cal = SceneScaleCalibration().to(dev)
     cal.fit_from_seed(torch.zeros((2, 3), device=dev), m_gt)
@@ -229,31 +229,27 @@ def test_refine_poses_and_anchor_latent_training(dev: torch.device) -> None:
     delta_non_anc = float((ef.cam_rotvec.detach()[1:] - rot_init[1:]).abs().max().item())
     assert 1e-5 < delta_non_anc < 0.25, f"Unexpected pose refinement delta={delta_non_anc}"
 
-    # 2. End-to-end AnchorLatentGaussianField training + checkpoint resume + bake parity
-    af = AnchorLatentGaussianField(
+    # 2. Regularized per-view affine exposure (--use-exposure) with checkpoint resume
+    ef_exp = ExplicitGaussianField(
         m_gt + 0.03 * torch.randn_like(m_gt), q_gt, ls_gt, torch.zeros_like(op_gt), sh_gt * 0.5,
-        num_views=6, init_focal=64.0, sh_degree=1, k_children=4,
+        num_views=6, init_focal=64.0, sh_degree=1, use_exposure=True,
     ).to(dev)
     for i, T in enumerate(poses):
-        af.set_view_pose_w2c(i, T)
-    cfg_a = get_preset_config("smoke").with_overrides(
-        field_type="anchor_latent", consolidation_steps=16, adc_interval=8, adc_until_step=12,
-        max_gaussians=256, sh_degree=1, holdout_every=0, ckpt_interval=8, resume=True,
+        ef_exp.set_view_pose_w2c(i, T)
+    cfg_e = get_preset_config("smoke").with_overrides(
+        use_exposure=True, consolidation_steps=16, adc_interval=8, adc_until_step=12,
+        max_gaussians=128, sh_degree=1, holdout_every=0, ckpt_interval=8, resume=True,
     )
     with tempfile.TemporaryDirectory() as td:
-        ck_a = Path(td) / "anchor_ckpt.pt"
-        SceneTrainer(cfg_a).consolidate(af, imgs, cal, admitted_views=list(range(6)), ckpt_path=ck_a, max_steps_stop=8, stage2_reproj_px=0.3)
-        assert ck_a.is_file()
-        rep_a = SceneTrainer(cfg_a).consolidate(af, imgs, cal, admitted_views=list(range(6)), ckpt_path=ck_a, stage2_reproj_px=0.3)
-    assert rep_a.train_psnr > 16.0 and af.num_gaussians >= 48
-    ef_b = af.bake_to_explicit()
-    r1 = render_gaussians(*af.render_attributes(), poses[0], K, 64, 48, sh_degree=1).rgb
-    r2 = render_gaussians(*ef_b.render_attributes(), poses[0], K, 64, 48, sh_degree=1).rgb
-    assert float((r1 - r2).abs().max().item()) < 1e-5
+        ck_e = Path(td) / "exp_ckpt.pt"
+        SceneTrainer(cfg_e).consolidate(ef_exp, imgs, cal, admitted_views=list(range(6)), ckpt_path=ck_e, max_steps_stop=8, stage2_reproj_px=0.3)
+        assert ck_e.is_file()
+        rep_e = SceneTrainer(cfg_e).consolidate(ef_exp, imgs, cal, admitted_views=list(range(6)), ckpt_path=ck_e, stage2_reproj_px=0.3)
+    assert rep_e.train_psnr > 16.0 and ef_exp.num_gaussians >= 48
 
 
 def test_spatial_block_engine_halo_sync(dev: torch.device) -> None:
-    imgs, m_gt, q_gt, ls_gt, op_gt, sh_gt, poses, _ = _make_render_scene(dev, n_views=6)
+    imgs, m_gt, q_gt, ls_gt, op_gt, sh_gt, poses, K = _make_render_scene(dev, n_views=6)
     cal = SceneScaleCalibration().to(dev)
     cal.fit_from_seed(torch.zeros((2, 3), device=dev), m_gt)
     ef = ExplicitGaussianField(m_gt, q_gt, ls_gt, torch.zeros_like(op_gt), sh_gt * 0.5, num_views=6, init_focal=64.0, sh_degree=1).to(dev)
@@ -360,7 +356,7 @@ def test_v2_2dgs_packed_surfel_losses_and_halo_hygiene(dev: torch.device) -> Non
     assert float(torch.exp(hc["log_scales"]).max().item()) < 0.05, "Giant overdraw splat leaked into boundary halo!"
 
     # 3. End-to-end 2DGS (depth distortion + normal consistency + thin surfel clamp) AND packed 3DGS training check
-    imgs, m_gt, q_gt, ls_gt, op_gt, sh_gt, poses, _ = _make_render_scene(dev, n_views=6)
+    imgs, m_gt, q_gt, ls_gt, op_gt, sh_gt, poses, K = _make_render_scene(dev, n_views=6)
     cal = SceneScaleCalibration().to(dev)
     cal.fit_from_seed(torch.zeros((2, 3), device=dev), m_gt)
     for smode in ("2dgs", "3dgs"):
@@ -378,7 +374,7 @@ def test_v2_2dgs_packed_surfel_losses_and_halo_hygiene(dev: torch.device) -> Non
         rep_m = SceneTrainer(cfg_m).consolidate(ef2, imgs, cal, admitted_views=list(range(6)), stage2_reproj_px=0.35)
         assert rep_m.train_psnr > 15.0 and ef2.num_gaussians >= 48
         if dev.type == "cuda" and _gsplat_available(dev) and smode == "2dgs":
-            assert rep_m.backend_used == "gsplat_2dgs"
+            assert rep_m.backend_used.startswith("gsplat_2dgs")
             sc2 = torch.exp(ef2.log_scales.data)
             # 2DGS surfels must have razor-thin normal axis s_z <= 0.05 * min(s_x, s_y)
             assert float((sc2[:, 2] / torch.minimum(sc2[:, 0], sc2[:, 1]).clamp_min(1e-8)).max().item()) < 0.05
@@ -419,12 +415,42 @@ def test_v2_2dgs_packed_surfel_losses_and_halo_hygiene(dev: torch.device) -> Non
     assert res_ae["split"] > 0, f"Blurry 14px aerial surfels failed to split under v2.1 screen-space rule: {res_ae}"
     assert float(torch.exp(ef_ae.log_scales.data[:, :2]).min().item()) < 0.008, "Split child surfels did not shrink!"
 
+    # Direct packed 2DGS forward/backward exact parity against unpacked 2DGS (v2.3)
+    if dev.type == "cuda" and _gsplat_available(dev):
+        m_u = m_gt.clone().requires_grad_(True)
+        m_p = m_gt.clone().requires_grad_(True)
+        sh_u = sh_gt.clone().requires_grad_(True)
+        sh_p = sh_gt.clone().requires_grad_(True)
+        T2 = torch.stack(poses[:2], dim=0)
+        from ..train.renderer import render_gaussians_batch
+        ou = render_gaussians_batch(
+            m_u, q_gt, ls_gt, op_gt, sh_u, T2, K, 64, 48,
+            sh_degree=0, surface_mode="2dgs", packed=False, track_2d_grad=True, need_depth=True, distloss=True,
+        )
+        op_b = render_gaussians_batch(
+            m_p, q_gt, ls_gt, op_gt, sh_p, T2, K, 64, 48,
+            sh_degree=0, surface_mode="2dgs", packed=True, track_2d_grad=True, need_depth=True, distloss=True,
+        )
+        assert op_b.backend_used == "gsplat_2dgs_packed"
+        assert float((ou.rgb - op_b.rgb).abs().max().item()) < 1e-5
+        assert float((ou.median_depth - op_b.median_depth).abs().max().item()) < 1e-5
+        assert float((ou.normals - op_b.normals).abs().max().item()) < 1e-5
+        (ou.rgb.sum() + ou.distort.sum()).backward()
+        (op_b.rgb.sum() + op_b.distort.sum()).backward()
+        assert float((m_u.grad - m_p.grad).abs().max().item()) < 1e-3
+        assert op_b.grad_2d is not None and op_b.grad_2d.grad is not None and op_b.packed_gaussian_ids is not None
+        # Empty frustum (all points behind camera) must not crash in packed 2DGS mode
+        m_neg = m_gt.clone()
+        m_neg[:, 2] = -5.0
+        o_emp = render_gaussians_batch(m_neg, q_gt, ls_gt, op_gt, sh_gt, T2, K, 64, 48, sh_degree=0, surface_mode="2dgs", packed=True)
+        assert o_emp.rgb.shape == (2, 48, 64, 3) and float(o_emp.alpha.max().item()) == 0.0
+
 
 TESTS: list[tuple[str, object, bool]] = [
     ("train_renderer_autograd_chunk_parity", test_renderer_autograd_chunk_and_gsplat_parity, True),
     ("train_unified_growth_surfel_safe_adam", test_unified_growth_binomial_surfel_safe_and_adam, True),
     ("train_geometry_lock_track_anchor_resume", test_trainer_geometry_lock_track_anchor_and_resume, True),
-    ("train_refine_poses_and_anchor_latent", test_refine_poses_and_anchor_latent_training, True),
+    ("train_refine_poses_and_exposure", test_refine_poses_and_exposure_training, True),
     ("train_block_engine_halo_sync", test_spatial_block_engine_halo_sync, True),
     ("train_v2_2dgs_packed_losses_halo_hygiene", test_v2_2dgs_packed_surfel_losses_and_halo_hygiene, True),
 ]

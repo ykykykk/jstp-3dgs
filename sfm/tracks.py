@@ -356,6 +356,8 @@ class AlignmentReport:
     focal_sweep_px: float = 0.0
     calibrated_k1: float = 0.0
     calibrated_k2: float = 0.0
+    stage1_peak_vram_mb: float = 0.0
+    stage2_peak_vram_mb: float = 0.0
 
 
 def _rgb_to_sh_dc(rgb: Tensor) -> Tensor:

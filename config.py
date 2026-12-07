@@ -1,11 +1,11 @@
-"""Clean v2.0 configuration (fast 2DGS surfel geometry + packed 3DGS + Isaac Sim mesh extraction presets)."""
+"""Clean v2.3 configuration (fast 2DGS surfel geometry + packed 3DGS + Isaac Sim mesh extraction presets)."""
 from dataclasses import dataclass, replace
 from typing import Literal
 
 
 @dataclass(frozen=True)
 class JSTP3DGSConfig:
-    """Configuration for zero-COLMAP, zero-3D-GT JSTP-3DGS v2.0 (2DGS surfels + fast packed 3DGS + TSDF mesh)."""
+    """Configuration for zero-COLMAP, zero-3D-GT JSTP-3DGS v2.3 (2DGS surfels + packed 3DGS + Isaac Sim TSDF/USD)."""
 
     # Image ingestion & ordering
     max_images: int = 0
@@ -44,14 +44,9 @@ class JSTP3DGSConfig:
     ba_window_size: int = 16
     ba_global_interval: int = 24
 
-    # Scene field representation (zero-VRAM-tax Explicit default; optional §6.6 Anchor-Latent compression)
-    field_type: Literal["explicit", "anchor_latent"] = "explicit"
+    # Scene field representation (zero-VRAM-tax ExplicitGaussianField)
     max_gaussians: int = 250_000
     use_exposure: bool = False
-    anchor_children: int = 8
-    anchor_latent_dim: int = 24
-    anchor_spec_dim: int = 32
-    anchor_omega_rank: int = 8
 
     # Stage 3 training, JSTP conflict attribution, 2DGS geometric priors & adaptive growth
     consolidation_steps: int = 2500

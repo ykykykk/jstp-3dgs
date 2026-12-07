@@ -2,6 +2,7 @@
 import torch
 
 from . import (
+    test_aruco_calib,
     test_cli_eval_viewer,
     test_core_geometry,
     test_field_ply,
@@ -23,6 +24,7 @@ def run_all_invariants(*, fast: bool = False, device: str = "cpu", only: str | N
 
     suites = [
         *test_core_geometry.TESTS,
+        *test_aruco_calib.TESTS,
         *test_sfm.TESTS,
         *test_field_ply.TESTS,
         *test_train_blocks.TESTS,

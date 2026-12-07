@@ -121,8 +121,13 @@ def track_reprojection_anchor_loss(
 
 def _field_radial_coeffs(field, c: int, dev: torch.device) -> Tensor | None:
     """Return [C, 6] radial_coeffs for gsplat when Brown-Conrady k1/k2 distortion is non-zero."""
-    k1 = float(getattr(field, "k1", 0.0) or 0.0)
-    k2 = float(getattr(field, "k2", 0.0) or 0.0)
+    dist = getattr(field, "distortion", None)
+    if torch.is_tensor(dist) and dist.numel() >= 2:
+        k1 = float(dist[0].item())
+        k2 = float(dist[1].item())
+    else:
+        k1 = float(getattr(field, "k1", 0.0) or 0.0)
+        k2 = float(getattr(field, "k2", 0.0) or 0.0)
     if abs(k1) < 1e-8 and abs(k2) < 1e-8:
         return None
     rc = torch.zeros((c, 6), device=dev, dtype=torch.float32)

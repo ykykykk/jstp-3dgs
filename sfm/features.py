@@ -669,7 +669,15 @@ def match_rootsift_pairs_gpu(
 
     ratio_sq = float(ratio_thresh) ** 2
     rev_ratio_sq = float(min(0.95, ratio_thresh + 0.08)) ** 2
-    eff_bs = max(1, min(batch_size, 16 if (dev.type != "cuda" and k_max > 512) else (24 if k_max >= 3000 else batch_size)))
+    if dev.type != "cuda" and k_max > 512:
+        eff_bs = max(1, min(batch_size, 16))
+    elif k_max >= 3000:
+        # Keep [eff_bs, k_max, k_max] similarity buffer ~1.0 GB so 12 GB GPUs never OOM
+        eff_bs = max(1, min(batch_size, 8))
+    elif k_max >= 2000:
+        eff_bs = max(1, min(batch_size, 12))
+    else:
+        eff_bs = max(1, batch_size)
 
     keep_cpu = len(pairs) > 2000
     log_every = max(500, len(pairs) // 10) if len(pairs) >= 2000 else 0
@@ -722,6 +730,7 @@ def match_rootsift_pairs_gpu(
                 out[(vi, vj)] = (idx_i.cpu(), idx_j.cpu(), pts_i.cpu(), pts_j.cpu(), sc_out.cpu())
             else:
                 out[(vi, vj)] = (idx_i, idx_j, pts_i, pts_j, sc_out)
+        del cos_mat
         done = min(len(pairs), s0 + b)
         if log_every > 0 and ((done == len(pairs)) or (s0 // log_every) < (done // log_every)):
             print(f"[Stage 1/3 PairMatch] {done}/{len(pairs)} pairs (matched={len(out)})", flush=True)

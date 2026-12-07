@@ -163,12 +163,9 @@ def compute_auto_profile(
         est_img_cache_gb = (float(max(1, num_views)) * float(width * height) * 3.0 * 1.625) / (1024.0 ** 3)
         resident_cache_gb = est_img_cache_gb if (gpu_image_cache_mb > 0 and est_img_cache_gb * 1024.0 <= float(gpu_image_cache_mb)) else 0.0
         avail_vram_gb = max(4.0, vram_gb - resident_cache_gb)
-        if getattr(cfg, "field_type", "explicit") == "explicit":
-            # ExplicitGaussianField (~1.3 GB/M splats + gsplat tile buffers): B=3 on 15GB T4 at 2.25M, B=4 at 1.4M / 22GB L4
-            headroom_gb = max(1.5, avail_vram_gb * 0.62 - 1.3 * g_gb)
-            vram_cap = max(2, int(headroom_gb / max(0.35, px_mp * 1.05 + 0.35 * g_gb)))
-        else:
-            vram_cap = max(2, int((avail_vram_gb * 0.36) / max(0.25, px_mp * 0.9 + 0.45 * g_gb)))
+        # ExplicitGaussianField (~1.3 GB/M splats + gsplat tile buffers)
+        headroom_gb = max(1.5, avail_vram_gb * 0.62 - 1.3 * g_gb)
+        vram_cap = max(2, int(headroom_gb / max(0.35, px_mp * 1.05 + 0.35 * g_gb)))
         consolidate_cam_batch = max(2, min(sm_cap, vram_cap))
     else:
         consolidate_cam_batch = 1

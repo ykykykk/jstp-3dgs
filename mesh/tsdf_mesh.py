@@ -13,9 +13,10 @@ from PIL import Image, ImageDraw
 import torch
 from torch import Tensor
 
-from ..field.ply_io import _read_ply_header, load_ply_frustum_subset, load_standard_ply
+from ..core.camera_paths import compute_scene_frame, load_transforms_json
+from ..field.ply_io import PlyMemmapReader, _read_ply_header, load_standard_ply
 from ..train.renderer import render_gaussians
-from ..viewer import compute_scene_frame, load_transforms_json
+from .isaac_usd import export_isaac_usda_scene
 
 
 def _resolve_dev(device: str) -> torch.device:
@@ -48,6 +49,42 @@ def _rotation_align_a_to_b(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     s = float(np.linalg.norm(axis))
     K = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]], dtype=np.float64)
     return np.eye(3, dtype=np.float64) + K + (K @ K) * ((1.0 - c) / max(1e-12, s * s))
+
+
+def resolve_metric_scale(
+    verts_sfm: np.ndarray,
+    c2w_list: list[np.ndarray],
+    *,
+    metric_scale: float = 1.0,
+    camera_height_m: float = 0.0,
+    scale_points: str | None = None,
+) -> tuple[float, str]:
+    """Resolve real-world meters-per-SfM-unit scale from two 3D points, median camera height, or explicit multiplier."""
+    if scale_points:
+        parts = [p.strip() for p in str(scale_points).split(":")]
+        if len(parts) != 3:
+            raise ValueError(f"Expected --scale-points 'x1,y1,z1:x2,y2,z2:dist_m', got {scale_points!r}")
+        p1 = np.array([float(v) for v in parts[0].split(",")], dtype=np.float64)
+        p2 = np.array([float(v) for v in parts[1].split(",")], dtype=np.float64)
+        dist_m = float(parts[2])
+        if p1.shape != (3,) or p2.shape != (3,) or dist_m <= 0.0:
+            raise ValueError(f"Invalid --scale-points values: {scale_points!r}")
+        dist_sfm = float(np.linalg.norm(p2 - p1))
+        if dist_sfm < 1e-8:
+            raise ValueError("--scale-points p1 and p2 are identical")
+        return float(dist_m / dist_sfm), "two_points"
+
+    if float(camera_height_m) > 0.0 and len(c2w_list) > 0 and len(verts_sfm) > 0:
+        frame = compute_scene_frame(verts_sfm, c2w_list)
+        up_src = np.asarray(frame["up"], dtype=np.float64)
+        up_src = up_src / max(1e-12, float(np.linalg.norm(up_src)))
+        ground_h = float(np.percentile(verts_sfm @ up_src, 5.0))
+        cam_pos = np.stack([m[:3, 3] for m in c2w_list], axis=0)
+        cam_h = float(np.median(cam_pos @ up_src) - ground_h)
+        if cam_h > 1e-4:
+            return float(camera_height_m) / cam_h, "camera_height_m"
+
+    return max(1e-6, float(metric_scale)), "explicit"
 
 
 def compute_isaac_alignment_transform(
@@ -93,17 +130,64 @@ def filter_depth_multiview_consistency(
     *,
     rel_tol: float = 0.035,
     min_agree: int = 1,
+    device: torch.device | str | None = None,
 ) -> np.ndarray:
-    """Zero out depth pixels not geometrically corroborated by nearby views (kills mid-air floaters & sky)."""
+    """Zero out depth pixels not geometrically corroborated by nearby views (GPU-accelerated when CUDA available)."""
     h, w = depth_i.shape
+    if not neighbor_depths or min_agree <= 0:
+        valid0 = np.isfinite(depth_i) & (depth_i > 0.05)
+        return np.where(valid0, depth_i, 0.0).astype(np.float32)
+
+    dev = torch.device(device) if device is not None else torch.device("cpu")
+    if dev.type == "cuda" and torch.cuda.is_available():
+        with torch.no_grad():
+            di_t = torch.from_numpy(np.ascontiguousarray(depth_i, dtype=np.float32)).to(dev)
+            valid0_t = torch.isfinite(di_t) & (di_t > 0.05)
+            if not bool(valid0_t.any().item()):
+                return np.zeros_like(depth_i, dtype=np.float32)
+
+            fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+            ys_t, xs_t = torch.nonzero(valid0_t, as_tuple=True)
+            z0_t = di_t[ys_t, xs_t]
+            xc_t = (xs_t.float() - cx) * (z0_t / fx)
+            yc_t = (ys_t.float() - cy) * (z0_t / fy)
+            pts_c = torch.stack((xc_t, yc_t, z0_t), dim=1)
+            c2w_t = torch.from_numpy(np.asarray(c2w_i, dtype=np.float32)).to(dev)
+            pts_w = pts_c @ c2w_t[:3, :3].t() + c2w_t[:3, 3].unsqueeze(0)
+
+            agree_t = torch.zeros(z0_t.size(0), device=dev, dtype=torch.int32)
+            tol_f = float(rel_tol)
+            for d_n, c2w_n in zip(neighbor_depths, neighbor_c2ws):
+                w2c_n = torch.from_numpy(np.linalg.inv(c2w_n).astype(np.float32)).to(dev)
+                dn_t = torch.from_numpy(np.ascontiguousarray(d_n, dtype=np.float32)).to(dev)
+                pn = pts_w @ w2c_n[:3, :3].t() + w2c_n[:3, 3].unsqueeze(0)
+                zn = pn[:, 2]
+                in_front = zn > 0.05
+                zn_s = torch.where(in_front, zn, torch.ones_like(zn))
+                un = torch.round(fx * (pn[:, 0] / zn_s) + cx).to(torch.long)
+                vn = torch.round(fy * (pn[:, 1] / zn_s) + cy).to(torch.long)
+                in_img = in_front & (un >= 0) & (un < w) & (vn >= 0) & (vn < h)
+                if not bool(in_img.any().item()):
+                    continue
+                idx_v = torch.nonzero(in_img, as_tuple=False).squeeze(-1)
+                dn_s = dn_t[vn[idx_v], un[idx_v]]
+                zn_v = zn[idx_v]
+                ok_n = (dn_s > 0.05) & ((dn_s - zn_v).abs() <= tol_f * zn_v.clamp_min(0.1))
+                agree_t[idx_v] += ok_n.to(torch.int32)
+
+            req = min(int(min_agree), len(neighbor_depths))
+            keep_t = agree_t >= req
+            out_t = torch.zeros((h, w), device=dev, dtype=torch.float32)
+            out_t[ys_t[keep_t], xs_t[keep_t]] = z0_t[keep_t]
+            return out_t.cpu().numpy()
+
     valid0 = np.isfinite(depth_i) & (depth_i > 0.05)
-    if not neighbor_depths or min_agree <= 0 or not np.any(valid0):
+    if not np.any(valid0):
         return np.where(valid0, depth_i, 0.0).astype(np.float32)
 
     fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
     ys, xs = np.nonzero(valid0)
     z0 = depth_i[ys, xs].astype(np.float64)
-    # Unproject valid pixels from view i into world coordinates
     xc = (xs.astype(np.float64) - cx) * z0 / fx
     yc = (ys.astype(np.float64) - cy) * z0 / fy
     pts_c = np.stack((xc, yc, z0), axis=1)
@@ -371,6 +455,16 @@ def extract_isaac_meshes(
     min_cluster_frac: float = 0.004,
     up_axis: Literal["z", "y", "none"] = "z",
     metric_scale: float = 1.0,
+    camera_height_m: float = 0.0,
+    scale_points: str | None = None,
+    aruco_calib_json: str | Path | None = None,
+    auto_aruco_images: str | Path | None = None,
+    aruco_config: str | Path | None = None,
+    aruco_dict: str | None = None,
+    aruco_size_m: float | None = None,
+    aruco_origin_id: int | None = None,
+    export_usd: bool = True,
+    collision_approximation: Literal["none", "sdf", "convexDecomposition"] = "none",
 ) -> dict:
     """Extract clean, floater-free, +Z-up Isaac Sim LiDAR & PhysX Collision meshes from a 2DGS/3DGS scene."""
     import open3d as o3d
@@ -439,47 +533,53 @@ def extract_isaac_meshes(
     alphas_list: list[np.ndarray] = []
     depth_samples: list[float] = []
 
-    with torch.no_grad():
-        for vi, c2w in enumerate(c2w_list):
-            w2c_t = torch.tensor(np.linalg.inv(c2w), device=dev, dtype=torch.float32)
-            if full_tensors is not None:
-                m_v, q_v, ls_v, op_v, sh_v = (
-                    full_tensors["means"], full_tensors["quats"], full_tensors["log_scales"],
-                    full_tensors["opacity_logits"], full_tensors["sh_coeffs"],
-                )
-            else:
-                sub = load_ply_frustum_subset(ply_p, w2c_t, K_t, rw, rh, device=dev, margin=0.25, max_gaussians=2_000_000)
-                if int(sub["means"].size(0)) == 0:
-                    rgbs_u8.append(np.zeros((rh, rw, 3), dtype=np.uint8))
-                    depths_raw.append(np.zeros((rh, rw), dtype=np.float32))
-                    alphas_list.append(np.zeros((rh, rw), dtype=np.float32))
-                    continue
-                sh_v = torch.cat((sub["sh_dc"], sub["sh_rest"]), dim=1) if sub["sh_rest"].numel() > 0 else sub["sh_dc"]
-                sh_deg = int(round(math.sqrt(max(1, sh_v.size(1)))) - 1)
-                m_v, q_v, ls_v, op_v = sub["means"], sub["quats"], sub["log_scales"], sub["opacity_logits"]
+    ply_mm: PlyMemmapReader | None = PlyMemmapReader(ply_p) if stream_ply else None
+    try:
+        with torch.no_grad():
+            for vi, c2w in enumerate(c2w_list):
+                w2c_t = torch.tensor(np.linalg.inv(c2w), device=dev, dtype=torch.float32)
+                if full_tensors is not None:
+                    m_v, q_v, ls_v, op_v, sh_v = (
+                        full_tensors["means"], full_tensors["quats"], full_tensors["log_scales"],
+                        full_tensors["opacity_logits"], full_tensors["sh_coeffs"],
+                    )
+                else:
+                    assert ply_mm is not None
+                    sub = ply_mm.frustum_subset(w2c_t, K_t, rw, rh, device=dev, margin=0.25, max_gaussians=2_000_000)
+                    if int(sub["means"].size(0)) == 0:
+                        rgbs_u8.append(np.zeros((rh, rw, 3), dtype=np.uint8))
+                        depths_raw.append(np.zeros((rh, rw), dtype=np.float32))
+                        alphas_list.append(np.zeros((rh, rw), dtype=np.float32))
+                        continue
+                    sh_v = torch.cat((sub["sh_dc"], sub["sh_rest"]), dim=1) if sub["sh_rest"].numel() > 0 else sub["sh_dc"]
+                    sh_deg = int(round(math.sqrt(max(1, sh_v.size(1)))) - 1)
+                    m_v, q_v, ls_v, op_v = sub["means"], sub["quats"], sub["log_scales"], sub["opacity_logits"]
 
-            out = render_gaussians(
-                m_v, q_v, ls_v, op_v, sh_v, w2c_t, K_t, rw, rh,
-                sh_degree=sh_deg, need_depth=True, backend=backend,
-                surface_mode=surface_mode, packed=(surface_mode != "2dgs"),
-                expected_depth=True, depth_mode="median",
-            )
-            rgb_np = (out.rgb.detach().clamp(0.0, 1.0).cpu().numpy() * 255.0).astype(np.uint8)
-            alp_np = out.alpha.detach().cpu().numpy().astype(np.float32)
-            dep_t = out.median_depth if (out.median_depth is not None and surface_mode == "2dgs") else out.depth
-            dep_np = dep_t.detach().cpu().numpy().astype(np.float32)
-            valid_d = np.isfinite(dep_np) & (dep_np > 0.05) & (alp_np >= float(alpha_thresh))
-            dep_clean = np.where(valid_d, dep_np, 0.0).astype(np.float32)
-            rgbs_u8.append(rgb_np)
-            depths_raw.append(dep_clean)
-            alphas_list.append(alp_np)
-            if np.any(valid_d):
-                v_vals = dep_clean[valid_d]
-                depth_samples.append(float(np.median(v_vals)))
-            if stream_ply:
-                del m_v, q_v, ls_v, op_v, sh_v
-            if (vi + 1) % 50 == 0 or (vi + 1) == len(frames):
-                print(f"  rendered {vi + 1}/{len(frames)} depth views ({perf_counter() - t0:.1f}s)", flush=True)
+                out = render_gaussians(
+                    m_v, q_v, ls_v, op_v, sh_v, w2c_t, K_t, rw, rh,
+                    sh_degree=sh_deg, need_depth=True, backend=backend,
+                    surface_mode=surface_mode, packed=True,
+                    expected_depth=True, depth_mode="median",
+                )
+                rgb_np = (out.rgb.detach().clamp(0.0, 1.0).cpu().numpy() * 255.0).astype(np.uint8)
+                alp_np = out.alpha.detach().cpu().numpy().astype(np.float32)
+                dep_t = out.median_depth if (out.median_depth is not None and surface_mode == "2dgs") else out.depth
+                dep_np = dep_t.detach().cpu().numpy().astype(np.float32)
+                valid_d = np.isfinite(dep_np) & (dep_np > 0.05) & (alp_np >= float(alpha_thresh))
+                dep_clean = np.where(valid_d, dep_np, 0.0).astype(np.float32)
+                rgbs_u8.append(rgb_np)
+                depths_raw.append(dep_clean)
+                alphas_list.append(alp_np)
+                if np.any(valid_d):
+                    v_vals = dep_clean[valid_d]
+                    depth_samples.append(float(np.median(v_vals)))
+                if stream_ply:
+                    del m_v, q_v, ls_v, op_v, sh_v
+                if (vi + 1) % 50 == 0 or (vi + 1) == len(frames):
+                    print(f"  rendered {vi + 1}/{len(frames)} depth views ({perf_counter() - t0:.1f}s)", flush=True)
+    finally:
+        if ply_mm is not None:
+            ply_mm.close()
 
     del full_tensors
     if dev.type == "cuda":
@@ -537,6 +637,7 @@ def extract_isaac_meshes(
                 [c2w_list[ni] for ni in nbr_ids],
                 rel_tol=float(depth_consistency_rel_tol),
                 min_agree=1,
+                device=dev,
             )
             # Safety fallback if views have minimal overlap (e.g. tiny sparse synthetic test)
             if int(np.count_nonzero(d_filt > 0.05)) >= max(64, int(0.05 * n_before)):
@@ -591,9 +692,51 @@ def extract_isaac_meshes(
     coll_sh, _, coll_ray_stats = _raycast_mesh_views(mesh_coll_sfm, prev_c2ws, K_np, rw, rh, ref_depths=prev_deps)
     preview_p = _save_mesh_preview_grid(out_p / "mesh_preview.png", prev_rgbs, lidar_sh, lidar_nrm, coll_sh)
 
-    # Step 5: Rigid +Z-up Isaac Sim coordinate alignment & dual export
+    # Step 5: Rigid +Z-up Isaac Sim coordinate alignment & multi-format + native USD export
     verts_sfm = np.asarray(mesh_lidar_sfm.vertices)
-    S_isaac = compute_isaac_alignment_transform(verts_sfm, c2w_list, up_axis=up_axis, metric_scale=metric_scale)
+    tf_raw_meta = json.loads(Path(transforms_path).read_text(encoding="utf-8"))
+    aruco_cal_used: dict | None = None
+    if aruco_calib_json is not None and Path(aruco_calib_json).is_file():
+        aruco_cal_used = json.loads(Path(aruco_calib_json).read_text(encoding="utf-8"))
+    elif auto_aruco_images is not None and Path(auto_aruco_images).is_dir():
+        from ..core.aruco_calib import calibrate_scene_from_aruco
+
+        aruco_cal_used = calibrate_scene_from_aruco(
+            auto_aruco_images,
+            transforms_path,
+            out_p / "aruco_calib",
+            ply_path=None,
+            config_path=aruco_config,
+            dict_name=aruco_dict,
+            uniform_size_m=aruco_size_m,
+            origin_id=aruco_origin_id,
+            up_axis=("y" if up_axis == "y" else "z"),
+            apply_transform=False,
+        )
+
+    if aruco_cal_used is not None and "sfm_to_metric" in aruco_cal_used:
+        S_isaac = np.asarray(aruco_cal_used["sfm_to_metric"], dtype=np.float64)
+        eff_metric_scale = float(aruco_cal_used.get("metric_scale", np.linalg.det(S_isaac[:3, :3]) ** (1.0 / 3.0)))
+        scale_source = "aruco_calibration"
+    elif (
+        "sim3_applied" in tf_raw_meta
+        and abs(float(metric_scale) - 1.0) < 1e-6
+        and float(camera_height_m) <= 0.0
+        and not scale_points
+    ):
+        # Input transforms.json & PLY are already in calibrated metric coordinates: preserve exact frame!
+        S_isaac = np.eye(4, dtype=np.float64)
+        eff_metric_scale = 1.0
+        scale_source = "already_metric_transforms"
+    else:
+        eff_metric_scale, scale_source = resolve_metric_scale(
+            verts_sfm,
+            c2w_list,
+            metric_scale=metric_scale,
+            camera_height_m=camera_height_m,
+            scale_points=scale_points,
+        )
+        S_isaac = compute_isaac_alignment_transform(verts_sfm, c2w_list, up_axis=up_axis, metric_scale=eff_metric_scale)
     S_inv = np.linalg.inv(S_isaac)
 
     mesh_lidar = o3d.geometry.TriangleMesh(mesh_lidar_sfm)
@@ -625,9 +768,28 @@ def extract_isaac_meshes(
     )
     tm_coll.export(str(coll_glb_p))
 
+    usd_outputs: dict[str, str] = {}
+    if export_usd:
+        t_usd = perf_counter()
+        usd_outputs = export_isaac_usda_scene(
+            out_p,
+            lidar_vertices=np.asarray(mesh_lidar.vertices),
+            lidar_triangles=np.asarray(mesh_lidar.triangles),
+            lidar_normals=np.asarray(mesh_lidar.vertex_normals),
+            lidar_colors=np.asarray(mesh_lidar.vertex_colors),
+            collision_vertices=np.asarray(mesh_coll.vertices),
+            collision_triangles=np.asarray(mesh_coll.triangles),
+            collision_normals=np.asarray(mesh_coll.vertex_normals),
+            up_axis=up_axis,
+            meters_per_unit=1.0,
+            collision_approximation=collision_approximation,
+        )
+        print(f"[Stage 4/4 USD] exported {Path(usd_outputs['scene_isaac_usda']).name} (approx={collision_approximation}, {perf_counter() - t_usd:.1f}s)", flush=True)
+
     align_info = {
         "up_axis": up_axis,
-        "metric_scale": float(metric_scale),
+        "metric_scale": float(eff_metric_scale),
+        "scale_source": scale_source,
         "sfm_to_isaac": S_isaac.tolist(),
         "isaac_to_sfm": S_inv.tolist(),
     }
@@ -664,12 +826,18 @@ def extract_isaac_meshes(
             "is_edge_manifold": bool(mesh_coll.is_edge_manifold()),
             **coll_ray_stats,
         },
-        "isaac_alignment": {"up_axis": up_axis, "metric_scale": float(metric_scale)},
+        "isaac_alignment": {
+            "up_axis": up_axis,
+            "metric_scale": round(float(eff_metric_scale), 6),
+            "scale_source": scale_source,
+            "collision_approximation": str(collision_approximation),
+        },
         "outputs": {
             "mesh_lidar_ply": str(lidar_ply_p),
             "mesh_lidar_obj": str(lidar_obj_p),
             "mesh_collision_obj": str(coll_obj_p),
             "mesh_collision_glb": str(coll_glb_p),
+            **usd_outputs,
             "sfm_to_isaac_json": str(align_p),
             "mesh_preview_png": str(preview_p),
         },

@@ -118,6 +118,7 @@ class SpatialBlockEngine:
         stage2_reproj_px: float | None = None,
         track_anchors: dict[int, tuple[Tensor, Tensor]] | None = None,
         stop_after_blocks: int = 0,
+        eval_heldout_align: bool = True,
     ) -> tuple[ConsolidationReport, Path]:
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -139,14 +140,11 @@ class SpatialBlockEngine:
                 block_label="Single",
                 stage2_reproj_px=stage2_reproj_px,
                 track_anchors=track_anchors,
+                eval_heldout_align=eval_heldout_align,
             )
             baked = field.bake_to_standard_gaussians(chunk_size=65536)
             ply_path = save_standard_ply(out_dir / "scene.ply", baked)
             return rep, ply_path
-
-        # Multi-block path always operates in ExplicitGaussianField for zero-overhead block slicing & Halo Sync
-        if getattr(field, "field_type", "explicit") == "anchor_latent":
-            field = field.bake_to_explicit()
 
         dev = images.device
         shards_dir = out_dir / "stage3_blocks"
@@ -166,7 +164,8 @@ class SpatialBlockEngine:
                         resumed_coarse = True
                         print(f"[Stage 3/3 CoarseScaffold] resumed from {coarse_ckpt.name} (G={field.num_gaussians})", flush=True)
                     del cs
-                except Exception:
+                except Exception as exc:
+                    print(f"[Stage 3/3 CoarseScaffold Warning] failed to load {coarse_ckpt.name}: {exc!r} (retraining)", flush=True)
                     resumed_coarse = False
 
             if not resumed_coarse:
@@ -243,7 +242,8 @@ class SpatialBlockEngine:
                         sp = shards_dir / sp.name
                     if sp.is_file():
                         completed[int(rec["block_id"])] = {**rec, "shard": sp.name}
-            except Exception:
+            except Exception as exc:
+                print(f"[Stage 3/3 Manifest Warning] failed to load {manifest_path.name}: {exc!r} (restarting manifest)", flush=True)
                 completed = {}
 
         snap = field.checkpoint_payload_cpu()
@@ -323,7 +323,8 @@ class SpatialBlockEngine:
                         # Finished neighbor's deep interior stays in coarse_ctx_mask so distant background has ZERO holes.
                         in_fin = ((snap["means"] >= f_blk.interior_min.view(1, 3)) & (snap["means"] < f_blk.interior_max.view(1, 3))).all(dim=-1)
                         superseded_mask |= (in_fin & hal_mask)
-                except Exception:
+                except Exception as exc:
+                    print(f"[Stage 3/3 HaloSync Warning] skipped corrupted halo {f_halo_p.name}: {exc!r}", flush=True)
                     continue
 
             # Trainable active points = halo points NOT already superseded by a finished neighbor's high-res halo
@@ -420,6 +421,7 @@ class SpatialBlockEngine:
                 context_gaussians=ctx_gpu,
                 interior_bounds=(blk.interior_min, blk.interior_max),
                 halo_bounds=(blk.halo_min, blk.halo_max),
+                eval_heldout_align=False,
             )
 
             baked_int = local_field.extract_interior_baked(blk.interior_min, blk.interior_max, chunk_size=65536)
@@ -508,16 +510,11 @@ class SpatialBlockEngine:
                 return (
                     ConsolidationReport(
                         steps_run=self.cfg.consolidation_steps * len(finished_ids),
-                        rigid_lock_events=0,
                         adc_events=agg_stats["adc_events"],
                         geom_splits=agg_stats["geom_splits"],
                         geom_clones=agg_stats["geom_clones"],
                         pruned=agg_stats["pruned"],
                         app_conflict_boosts=agg_stats["app_conflict_boosts"],
-                        reciprocal_trials=0,
-                        reciprocal_mutual_pulls=0,
-                        reciprocal_mutual_pushes=0,
-                        agem_projections=0,
                         final_gaussians=sum(int(completed[k]["num_interior_gaussians"]) for k in completed),
                         effective_bundle_count=1.0,
                         train_psnr=round(agg_stats["psnr_sum"] / nb_done, 2),
@@ -555,16 +552,11 @@ class SpatialBlockEngine:
         return (
             ConsolidationReport(
                 steps_run=self.cfg.consolidation_steps * len(blocks),
-                rigid_lock_events=0,
                 adc_events=agg_stats["adc_events"],
                 geom_splits=agg_stats["geom_splits"],
                 geom_clones=agg_stats["geom_clones"],
                 pruned=agg_stats["pruned"],
                 app_conflict_boosts=agg_stats["app_conflict_boosts"],
-                reciprocal_trials=0,
-                reciprocal_mutual_pulls=0,
-                reciprocal_mutual_pushes=0,
-                agem_projections=0,
                 final_gaussians=total_g,
                 effective_bundle_count=1.0,
                 train_psnr=round(agg_stats["psnr_sum"] / nb, 2),

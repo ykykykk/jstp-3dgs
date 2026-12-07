@@ -5,13 +5,14 @@ import tempfile
 import numpy as np
 import torch
 
+from ..core.camera_paths import make_opencv_lookat_c2w
 from ..field.ply_io import save_standard_ply, save_transforms_json
 from ..mesh import (
     compute_isaac_alignment_transform,
     extract_isaac_meshes,
     filter_depth_multiview_consistency,
+    resolve_metric_scale,
 )
-from ..viewer import make_opencv_lookat_c2w
 
 
 def test_multiview_depth_filter_and_isaac_alignment(dev: torch.device) -> None:
@@ -28,11 +29,18 @@ def test_multiview_depth_filter_and_isaac_alignment(dev: torch.device) -> None:
     # Inject a phantom mid-air floater at z = 1.0 in view 0 ONLY (absent in view 1)
     d0[24:40, 30:50] = 1.0
 
-    d_filt = filter_depth_multiview_consistency(d0, c2w0, K, [d1], [c2w1], rel_tol=0.03, min_agree=1)
+    d_filt = filter_depth_multiview_consistency(d0, c2w0, K, [d1], [c2w1], rel_tol=0.03, min_agree=1, device="cpu")
     # Phantom floater patch must be completely zeroed out!
     assert float(d_filt[26:38, 32:48].max()) == 0.0, "Phantom mid-air floater survived multi-view depth filter!"
     # True consistent surface outside the floater must survive cleanly
     assert float(d_filt[10, 40]) > 2.9
+    if dev.type == "cuda":
+        d_filt_gpu = filter_depth_multiview_consistency(d0, c2w0, K, [d1], [c2w1], rel_tol=0.03, min_agree=1, device=dev)
+        assert float(np.abs(d_filt_gpu - d_filt).max()) < 1e-5, "GPU vs CPU multi-view depth filter mismatch!"
+
+    # Metric scale calibration: two-point and camera-height modes
+    sc_pts, src_pts = resolve_metric_scale(np.zeros((1, 3)), [], scale_points="0,0,0:3,4,0:25.0")
+    assert src_pts == "two_points" and abs(sc_pts - 5.0) < 1e-6
 
     # Isaac Sim +Z upright alignment check: OpenCV cameras with world up = (0, -1, 0) must rotate to (0, 0, +1)
     verts = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -2.0, 0.0]], dtype=np.float64)
@@ -47,6 +55,8 @@ def test_multiview_depth_filter_and_isaac_alignment(dev: torch.device) -> None:
     # Point at y=-2.0 (highest along up_src) must have higher Z than y=0 points after transform
     v_t = (verts @ S[:3, :3].T) + S[:3, 3][None, :]
     assert float(v_t[3, 2]) > float(v_t[0, 2]) + 3.5
+    sc_h, src_h = resolve_metric_scale(verts, c2ws, camera_height_m=10.0)
+    assert src_h == "camera_height_m" and 5.0 < sc_h < 15.0
 
 
 def test_tsdf_isaac_mesh_end_to_end(dev: torch.device) -> None:
@@ -109,9 +119,18 @@ def test_tsdf_isaac_mesh_end_to_end(dev: torch.device) -> None:
         assert rep["mesh_lidar"]["is_edge_manifold"]
         assert rep["mesh_collision"]["is_edge_manifold"]
         assert (rep["mesh_lidar"]["lidar_raycast_hit_rate"] or 0.0) >= 0.60
-        for key in ("mesh_lidar_ply", "mesh_lidar_obj", "mesh_collision_obj", "mesh_collision_glb", "sfm_to_isaac_json", "mesh_preview_png"):
+        for key in (
+            "mesh_lidar_ply", "mesh_lidar_obj", "mesh_collision_obj", "mesh_collision_glb",
+            "scene_isaac_usda", "mesh_lidar_usda", "mesh_collision_usda",
+            "sfm_to_isaac_json", "mesh_preview_png",
+        ):
             fp = Path(rep["outputs"][key])
             assert fp.is_file() and fp.stat().st_size > 0, f"Missing or empty mesh output {key}"
+        usd_txt = Path(rep["outputs"]["scene_isaac_usda"]).read_text(encoding="ascii")
+        assert '#usda 1.0' in usd_txt and 'upAxis = "Z"' in usd_txt
+        assert 'PhysicsCollisionAPI' in usd_txt and 'PhysicsMeshCollisionAPI' in usd_txt
+        coll_usd_txt = Path(rep["outputs"]["mesh_collision_usda"]).read_text(encoding="ascii")
+        assert 'def Mesh "PhysXCollisionMesh"' in coll_usd_txt and ',]' not in coll_usd_txt
 
 
 TESTS: list[tuple[str, object, bool]] = [

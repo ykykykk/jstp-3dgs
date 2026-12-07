@@ -1,12 +1,11 @@
-"""JSTP-native zero-COLMAP, zero-3D-GT 3D Gaussian Splatting (v1.0)."""
+"""JSTP-native zero-COLMAP, zero-3D-GT 2DGS/3DGS + Isaac Sim Mesh Pipeline (v2.3)."""
 from .config import PRESETS, JSTP3DGSConfig, get_preset_config
 from .core.data import ImageItem, ImageSet, StreamingImageStore, load_image_set
-from .field import AnchorLatentGaussianField, ExplicitGaussianField
+from .field import ExplicitGaussianField
 from .sfm import WorldGraphAligner
 from .train import ConsolidationReport, SceneTrainer, SpatialBlockEngine
 
 __all__ = [
-    "AnchorLatentGaussianField",
     "ConsolidationReport",
     "ExplicitGaussianField",
     "ImageItem",

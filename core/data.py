@@ -68,8 +68,39 @@ class ImageItem:
         )
 
 
-def _scale_factor(scale: str) -> tuple[float, float]:
-    raise NotImplementedError  # Unused; handled directly with half/quarter integer dims
+def build_radial_undistort_grid(
+    width: int,
+    height: int,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    k1: float,
+    k2: float,
+    device: torch.device | str = "cpu",
+) -> Tensor:
+    """Build [1, H, W, 2] grid_sample warp remapping a Brown-Conrady (k1, k2) distorted photo to pinhole K."""
+    w_i, h_i = int(width), int(height)
+    xs = torch.arange(w_i, device=device, dtype=torch.float32) + 0.5
+    ys = torch.arange(h_i, device=device, dtype=torch.float32) + 0.5
+    yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+    xu = (xx - float(cx)) / max(1e-6, float(fx))
+    yu = (yy - float(cy)) / max(1e-6, float(fy))
+    r2 = xu * xu + yu * yu
+    radial = 1.0 + float(k1) * r2 + float(k2) * (r2 * r2)
+    ud = xu * radial * float(fx) + float(cx)
+    vd = yu * radial * float(fy) + float(cy)
+    gx = 2.0 * (ud / float(w_i)) - 1.0
+    gy = 2.0 * (vd / float(h_i)) - 1.0
+    return torch.stack((gx, gy), dim=-1).unsqueeze(0).contiguous()
+
+
+def undistort_rgb_hwc(rgb: Tensor, grid: Tensor) -> Tensor:
+    """Apply precomputed [1, H, W, 2] radial undistortion grid to [H, W, 3] float32 RGB in [0, 1]."""
+    g = grid if grid.device == rgb.device else grid.to(rgb.device)
+    bchw = rgb.permute(2, 0, 1).unsqueeze(0)
+    out = F.grid_sample(bchw, g, mode="bilinear", padding_mode="border", align_corners=False)
+    return out.squeeze(0).permute(1, 2, 0).clamp(0.0, 1.0).contiguous()
 
 
 def _downsample_hwc(rgb: Tensor, target_h: int, target_w: int) -> Tensor:
@@ -136,6 +167,38 @@ class ImageSet:
 
     def stacked_quarter(self) -> Tensor:
         return torch.stack([it.rgb_quarter for it in self.items], dim=0)
+
+    @torch.no_grad()
+    def set_radial_undistort(self, fx: float, fy: float, cx: float, cy: float, k1: float, k2: float) -> bool:
+        """Undistort all in-memory images & pyramids to pinhole K when |k1|+|k2| > 1e-6."""
+        if abs(float(k1)) + abs(float(k2)) <= 1e-6 or not self.items:
+            return False
+        grid = build_radial_undistort_grid(self.width, self.height, fx, fy, cx, cy, k1, k2, device=self.device)
+        hw, hh = max(16, self.width // 2), max(16, self.height // 2)
+        qw, qh = max(16, self.width // 4), max(16, self.height // 4)
+        new_items: list[ImageItem] = []
+        for it in self.items:
+            u_full = undistort_rgb_hwc(it.rgb.to(self.device), grid)
+            u_half = _downsample_hwc(u_full, hh, hw)
+            u_q = _downsample_hwc(u_half, qh, qw)
+            new_items.append(
+                ImageItem(
+                    index=it.index,
+                    name=it.name,
+                    path=it.path,
+                    rgb=u_full.to(it.rgb.device),
+                    rgb_half=u_half.to(it.rgb_half.device),
+                    rgb_quarter=u_q.to(it.rgb_quarter.device),
+                    fx_init=it.fx_init,
+                    fy_init=it.fy_init,
+                    cx=it.cx,
+                    cy=it.cy,
+                    focal_source=it.focal_source,
+                    exif_timestamp=it.exif_timestamp,
+                )
+            )
+        self.items = new_items
+        return True
 
     def to(self, device: torch.device) -> "ImageSet":
         moved = [
@@ -281,6 +344,7 @@ class StreamingImageStore:
         self._gpu_full_u8: Tensor | None = None
         self._gpu_half_f16: Tensor | None = None
         self._gpu_quarter_f16: Tensor | None = None
+        self._undistort_grid_cpu: Tensor | None = None
         self.items = [_LazyImageProxy(self, m) for m in metas]
 
     def __len__(self) -> int:
@@ -299,6 +363,9 @@ class StreamingImageStore:
 
         meta = self.metas[idx]
         t_u8 = _decode_resized_u8(meta.path, self.width, self.height)
+        if self._undistort_grid_cpu is not None:
+            rgb_u = undistort_rgb_hwc(t_u8.float() / 255.0, self._undistort_grid_cpu)
+            t_u8 = (rgb_u * 255.0).round().to(torch.uint8)
         entry_bytes = int(t_u8.numel() * t_u8.element_size())
 
         with self._io_lock:
@@ -502,6 +569,37 @@ class StreamingImageStore:
                 self._gpu_quarter_f16 = None
         self.device = device
         return self
+
+    @torch.no_grad()
+    def set_radial_undistort(self, fx: float, fy: float, cx: float, cy: float, k1: float, k2: float) -> bool:
+        """Enable radial undistortion for all streamed/cached frames (warps resident GPU cache in-place)."""
+        if abs(float(k1)) + abs(float(k2)) <= 1e-6 or not self.metas:
+            self._undistort_grid_cpu = None
+            return False
+        grid_cpu = build_radial_undistort_grid(self.width, self.height, fx, fy, cx, cy, k1, k2, device="cpu")
+        self._undistort_grid_cpu = grid_cpu
+        self.clear_ram_cache()
+        if self._gpu_full_u8 is not None:
+            dev_g = self._gpu_full_u8.device
+            grid_g = grid_cpu.to(dev_g)
+            n = int(self._gpu_full_u8.size(0))
+            for s0 in range(0, n, 16):
+                s1 = min(n, s0 + 16)
+                b_n = s1 - s0
+                f_bchw = self._gpu_full_u8[s0:s1].permute(0, 3, 1, 2).float() / 255.0
+                u_bchw = F.grid_sample(
+                    f_bchw,
+                    grid_g.expand(b_n, -1, -1, -1),
+                    mode="bilinear",
+                    padding_mode="border",
+                    align_corners=False,
+                ).clamp(0.0, 1.0)
+                self._gpu_full_u8[s0:s1] = (u_bchw.permute(0, 2, 3, 1) * 255.0).round().to(torch.uint8)
+                h_bchw = F.interpolate(u_bchw, size=(self.half_h, self.half_w), mode="area")
+                q_bchw = F.interpolate(h_bchw, size=(self.q_h, self.q_w), mode="area")
+                self._gpu_half_f16[s0:s1] = h_bchw.permute(0, 2, 3, 1).to(torch.float16)
+                self._gpu_quarter_f16[s0:s1] = q_bchw.permute(0, 2, 3, 1).to(torch.float16)
+        return True
 
 
 def _parse_exif_focal(im: Image.Image, target_w: int) -> tuple[float, str, str]:

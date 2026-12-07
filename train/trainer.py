@@ -12,7 +12,6 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from ..config import JSTP3DGSConfig
-from ..core.geometry import se3_exp
 from ..core.hardware import GpuUtilMonitor, compute_auto_profile, configure_torch_backends, make_adam
 from ..core.jstp_priors import SceneScaleCalibration, measured_view_transition_weights
 from .growth import apply_unified_growth_step, inject_mcmc_position_noise
@@ -24,26 +23,19 @@ from .losses import (
 )
 from .renderer import (
     _gsplat_available,
-    photometric_loss_batch,
     psnr_from_rgb,
     render_gaussians,
-    render_gaussians_batch,
 )
 
 
 @dataclass
 class ConsolidationReport:
     steps_run: int
-    rigid_lock_events: int
     adc_events: int
     geom_splits: int
     geom_clones: int
     pruned: int
     app_conflict_boosts: int
-    reciprocal_trials: int
-    reciprocal_mutual_pulls: int
-    reciprocal_mutual_pushes: int
-    agem_projections: int
     final_gaussians: int
     effective_bundle_count: float
     train_psnr: float
@@ -109,7 +101,7 @@ def _opt_state_dict_cpu(opt: torch.optim.Optimizer) -> dict:
 
 
 class SceneTrainer:
-    """Clean, zero-VRAM-tax Stage 3 trainer for ExplicitGaussianField and AnchorLatentGaussianField."""
+    """Clean, zero-VRAM-tax Stage 3 trainer for ExplicitGaussianField (2DGS surfels & 3DGS)."""
 
     def __init__(self, cfg: JSTP3DGSConfig):
         self.cfg = cfg
@@ -153,7 +145,6 @@ class SceneTrainer:
         dev = images.device
         if not self.cfg.use_exposure:
             field.use_exposure = False
-        is_anchor = getattr(field, "field_type", "explicit") == "anchor_latent"
         eff_freeze = self._resolve_freeze_cameras(freeze_cameras, stage2_reproj_px)
         rng = torch.Generator(device="cpu").manual_seed(self.cfg.seed)
         eff_pose_reg = float(self.cfg.pose_reg_weight if pose_reg_weight is None else max(float(pose_reg_weight), float(self.cfg.pose_reg_weight)))
@@ -199,14 +190,24 @@ class SceneTrainer:
         b_cap = profile.consolidate_cam_batch
         if dev.type == "cuda" and self.cfg.consolidate_batch_views == 0:
             if is_2dgs:
-                # 2DGS packed=False peaks at B=2 on <=26GB GPUs (36-52 views/s at <2GB VRAM on RTX 3090)
+                # 2DGS packed=True runs at <1.5 GB VRAM at B=2 on <=26 GB GPUs with high gradient cadence per step
                 b_cap = min(b_cap, 2 if profile.vram_gb < 36.0 else 4)
             elif profile.vram_gb < 28.0:
                 b_cap = min(b_cap, 4)
         b_views = max(1, min(b_cap, len(train_views)))
         lr_g_scale = min(2.0, math.sqrt(float(b_views))) if b_views >= 2 else 1.0
 
-        spatial_scale = max(1.0, float(cal.extent_unit.item()), 2.0 * cam_rad_tr)
+        global_scale = max(1.0, float(cal.extent_unit.item()), 2.0 * cam_rad_tr)
+        if interior_bounds is not None and field.num_gaussians > 0:
+            with torch.no_grad():
+                m_pts = field.means.data
+                m_min, m_max = m_pts.min(dim=0).values, m_pts.max(dim=0).values
+                b_min = torch.where(interior_bounds[0].to(m_pts) < -1e8, m_min, interior_bounds[0].to(m_pts))
+                b_max = torch.where(interior_bounds[1].to(m_pts) > 1e8, m_max, interior_bounds[1].to(m_pts))
+                block_diag = float((b_max - b_min).clamp_min(1e-3).norm().item())
+            spatial_scale = max(1.0, min(global_scale, max(1.25 * block_diag, 1.5 * cam_rad_tr)))
+        else:
+            spatial_scale = global_scale
         lr_means_init = 0.00016 * spatial_scale * lr_g_scale
         lr_means_final = 0.0000016 * spatial_scale * lr_g_scale
         cam_lr_max, cam_lr_min = 0.00025, 0.00002
@@ -214,28 +215,14 @@ class SceneTrainer:
 
         def _make_opt(use_fused_override: bool | None = None) -> torch.optim.Optimizer:
             use_f = profile.use_fused_adam if use_fused_override is None else use_fused_override
-            if is_anchor:
-                g_groups = [
-                    {"name": "means", "params": [field.anchor_means], "lr": lr_means_init},
-                    {"name": "scales", "params": [field.anchor_log_scales], "lr": 0.005 * lr_g_scale},
-                    {"name": "opacity", "params": [field.anchor_opacity_logits], "lr": 0.05 * min(1.5, lr_g_scale)},
-                    {"name": "sh_dc", "params": [field.anchor_sh_dc], "lr": 0.0025 * lr_g_scale},
-                    {"name": "latent_addr", "params": [field.anchor_z, field.child_offsets], "lr": 0.0025 * lr_g_scale},
-                    {
-                        "name": "write_head",
-                        "params": [field.omega_P, field.omega_Q, field.bundle_tau, *list(field.head_fc1.parameters()), *list(field.head_fc2.parameters())],
-                        "lr": 0.002 * lr_g_scale,
-                    },
-                ]
-            else:
-                g_groups = [
-                    {"name": "means", "params": [field.means], "lr": lr_means_init},
-                    {"name": "scales", "params": [field.log_scales], "lr": 0.005 * lr_g_scale},
-                    {"name": "quats", "params": [field.quats], "lr": 0.001 * lr_g_scale},
-                    {"name": "opacity", "params": [field.opacity_logits], "lr": 0.05 * min(1.5, lr_g_scale)},
-                    {"name": "sh_dc", "params": [field.sh_dc], "lr": 0.0025 * lr_g_scale},
-                    {"name": "sh_rest", "params": [field.sh_rest], "lr": 0.000125 * lr_g_scale},
-                ]
+            g_groups = [
+                {"name": "means", "params": [field.means], "lr": lr_means_init},
+                {"name": "scales", "params": [field.log_scales], "lr": 0.005 * lr_g_scale},
+                {"name": "quats", "params": [field.quats], "lr": 0.001 * lr_g_scale},
+                {"name": "opacity", "params": [field.opacity_logits], "lr": 0.05 * min(1.5, lr_g_scale)},
+                {"name": "sh_dc", "params": [field.sh_dc], "lr": 0.0025 * lr_g_scale},
+                {"name": "sh_rest", "params": [field.sh_rest], "lr": 0.000125 * lr_g_scale},
+            ]
             if not eff_freeze:
                 g_groups.extend([
                     {"name": "cam_pose", "params": [field.cam_rotvec, field.cam_trans], "lr": cam_lr_max},
@@ -296,12 +283,13 @@ class SceneTrainer:
                     del ck
                     if dev.type == "cuda":
                         torch.cuda.empty_cache()
-            except Exception:
+            except Exception as exc:
+                print(f"[Stage 3/3 Resume Warning] failed to load {ckpt_path.name}: {exc!r} (starting fresh)", flush=True)
                 loaded_ckpt = False
 
         if not loaded_ckpt:
             opt = _make_opt()
-            n_acc = field.num_anchors if is_anchor else field.num_gaussians
+            n_acc = field.num_gaussians
             pos_vec_acc = torch.zeros((n_acc, 2), device=dev, dtype=torch.float32)
             pos_abs_acc = torch.zeros(n_acc, device=dev, dtype=torch.float32)
             sh_vec_acc = torch.zeros((n_acc, 3), device=dev, dtype=torch.float32)
@@ -404,17 +392,16 @@ class SceneTrainer:
                         total_loss = loss
                     total_loss.backward()
 
-                    # Accumulate 2D positional & SH DC gradients sync-free on GPU (supports 2DGS gradient_2dgs, packed 3DGS absgrad, and dense means2d)
-                    n_act_g = (int(active_idx.numel()) * field.k_children) if (is_anchor and active_idx is not None) else (int(active_idx.numel()) if active_idx is not None else field.num_gaussians)
+                    # Accumulate 2D positional & SH DC gradients sync-free on GPU (supports 2DGS gradient_2dgs, packed absgrad, and dense means2d)
+                    n_act_g = int(active_idx.numel()) if active_idx is not None else field.num_gaussians
                     vis_bv = out_b.visible_mask[:, :n_act_g]
                     vis_cnt_m = vis_bv.float().sum(dim=0)
                     rad_scale = 1.0 if use_full_res else 2.0
                     rad_bv = out_b.radii[:, :n_act_g].detach().max(dim=0).values * rad_scale
-                    if not is_anchor:
-                        if active_idx is not None:
-                            max_radii_px[active_idx] = torch.maximum(max_radii_px[active_idx], rad_bv)
-                        else:
-                            max_radii_px = torch.maximum(max_radii_px, rad_bv)
+                    if active_idx is not None:
+                        max_radii_px[active_idx] = torch.maximum(max_radii_px[active_idx], rad_bv)
+                    else:
+                        max_radii_px = torch.maximum(max_radii_px, rad_bv)
                     g2d_t = out_b.grad_2d if out_b.grad_2d is not None else out_b.means2d
                     if g2d_t is not None and g2d_t.grad is not None:
                         if out_b.packed_gaussian_ids is not None and g2d_t.ndim == 2:
@@ -431,36 +418,15 @@ class SceneTrainer:
                                     abs_p = torch.where(fin_p & torch.isfinite(ar_p).all(dim=-1), ar_p.norm(dim=-1) * (diag_half * float(b_views)), vec_p.norm(dim=-1))
                                 else:
                                     abs_p = vec_p.norm(dim=-1)
-                                if is_anchor:
-                                    a_ids = g_ids_a // field.k_children
-                                    inv_k = 1.0 / float(field.k_children)
-                                    tgt_a = active_idx[a_ids] if active_idx is not None else a_ids
-                                    pos_vec_acc.index_add_(0, tgt_a, vec_p * inv_k)
-                                    pos_abs_acc.index_add_(0, tgt_a, abs_p * inv_k)
-                                    vis_counts.index_add_(0, tgt_a, torch.full_like(abs_p, inv_k))
-                                else:
-                                    tgt_g = active_idx[g_ids_a] if active_idx is not None else g_ids_a
-                                    pos_vec_acc.index_add_(0, tgt_g, vec_p)
-                                    pos_abs_acc.index_add_(0, tgt_g, abs_p)
-                                    vis_counts.index_add_(0, tgt_g, torch.ones_like(abs_p))
+                                tgt_g = active_idx[g_ids_a] if active_idx is not None else g_ids_a
+                                pos_vec_acc.index_add_(0, tgt_g, vec_p)
+                                pos_abs_acc.index_add_(0, tgt_g, abs_p)
+                                vis_counts.index_add_(0, tgt_g, torch.ones_like(abs_p))
                         else:
                             m2g_raw = g2d_t.grad.detach()[:, :n_act_g, :]
                             m2g_m = torch.where(vis_bv.unsqueeze(-1) & torch.isfinite(m2g_raw), m2g_raw * (diag_half * float(b_views)), torch.zeros_like(m2g_raw))
                             vec_s, abs_s = m2g_m.sum(dim=0), m2g_m.norm(dim=-1).sum(dim=0)
-                            if is_anchor:
-                                a_n = int(active_idx.numel()) if active_idx is not None else field.num_anchors
-                                vec_a = vec_s.view(a_n, field.k_children, 2).mean(dim=1)
-                                abs_a = abs_s.view(a_n, field.k_children).mean(dim=1)
-                                vc_a = vis_cnt_m.view(a_n, field.k_children).mean(dim=1)
-                                if active_idx is not None:
-                                    pos_vec_acc.index_add_(0, active_idx, vec_a)
-                                    pos_abs_acc.index_add_(0, active_idx, abs_a)
-                                    vis_counts.index_add_(0, active_idx, vc_a)
-                                else:
-                                    pos_vec_acc.add_(vec_a)
-                                    pos_abs_acc.add_(abs_a)
-                                    vis_counts.add_(vc_a)
-                            elif active_idx is not None:
+                            if active_idx is not None:
                                 pos_vec_acc.index_add_(0, active_idx, vec_s)
                                 pos_abs_acc.index_add_(0, active_idx, abs_s)
                                 vis_counts.index_add_(0, active_idx, vis_cnt_m)
@@ -469,20 +435,14 @@ class SceneTrainer:
                                 pos_abs_acc.add_(abs_s)
                                 vis_counts.add_(vis_cnt_m)
 
-                    sh_param = field.anchor_sh_dc if is_anchor else field.sh_dc
-                    if sh_param.grad is not None:
-                        shg = sh_param.grad.detach().reshape(-1, 3)
-                        if is_anchor and active_idx is not None:
-                            sh_sub = shg[active_idx] * float(b_views)
-                            sh_vec_acc.index_add_(0, active_idx, sh_sub)
-                            sh_abs_acc.index_add_(0, active_idx, sh_sub.norm(dim=-1))
-                        elif active_idx is not None:
+                    if field.sh_dc.grad is not None:
+                        shg = field.sh_dc.grad.detach().reshape(-1, 3)
+                        if active_idx is not None:
                             sh_sub = shg[active_idx] * (float(b_views) * (vis_cnt_m > 0).float().unsqueeze(-1))
                             sh_vec_acc.index_add_(0, active_idx, sh_sub)
                             sh_abs_acc.index_add_(0, active_idx, sh_sub.norm(dim=-1))
                         else:
-                            mask_vis = (vis_cnt_m > 0).float().unsqueeze(-1) if not is_anchor else 1.0
-                            sh_sub = shg * (float(b_views) * mask_vis)
+                            sh_sub = shg * (float(b_views) * (vis_cnt_m > 0).float().unsqueeze(-1))
                             sh_vec_acc.add_(sh_sub)
                             sh_abs_acc.add_(sh_sub.norm(dim=-1))
                 else:
@@ -503,16 +463,15 @@ class SceneTrainer:
                         total_loss = loss
                     total_loss.backward()
 
-                    n_act_g = (int(active_idx.numel()) * field.k_children) if (is_anchor and active_idx is not None) else (int(active_idx.numel()) if active_idx is not None else field.num_gaussians)
+                    n_act_g = int(active_idx.numel()) if active_idx is not None else field.num_gaussians
                     vis_l = out.visible_mask[:n_act_g]
                     vis_lf = vis_l.float()
                     rad_scale = 1.0 if use_full_res else 2.0
                     rad_s = out.radii[:n_act_g].detach() * rad_scale
-                    if not is_anchor:
-                        if active_idx is not None:
-                            max_radii_px[active_idx] = torch.maximum(max_radii_px[active_idx], rad_s)
-                        else:
-                            max_radii_px = torch.maximum(max_radii_px, rad_s)
+                    if active_idx is not None:
+                        max_radii_px[active_idx] = torch.maximum(max_radii_px[active_idx], rad_s)
+                    else:
+                        max_radii_px = torch.maximum(max_radii_px, rad_s)
                     g2d_s = out.grad_2d if out.grad_2d is not None else out.means2d
                     if g2d_s is not None and g2d_s.grad is not None:
                         if out.packed_gaussian_ids is not None and g2d_s.ndim == 2:
@@ -529,38 +488,17 @@ class SceneTrainer:
                                     abs_p = torch.where(fin_p & torch.isfinite(ar_p).all(dim=-1), ar_p.norm(dim=-1) * diag_half, vec_p.norm(dim=-1))
                                 else:
                                     abs_p = vec_p.norm(dim=-1)
-                                if is_anchor:
-                                    a_ids = g_ids_a // field.k_children
-                                    inv_k = 1.0 / float(field.k_children)
-                                    tgt_a = active_idx[a_ids] if active_idx is not None else a_ids
-                                    pos_vec_acc.index_add_(0, tgt_a, vec_p * inv_k)
-                                    pos_abs_acc.index_add_(0, tgt_a, abs_p * inv_k)
-                                    vis_counts.index_add_(0, tgt_a, torch.full_like(abs_p, inv_k))
-                                else:
-                                    tgt_g = active_idx[g_ids_a] if active_idx is not None else g_ids_a
-                                    pos_vec_acc.index_add_(0, tgt_g, vec_p)
-                                    pos_abs_acc.index_add_(0, tgt_g, abs_p)
-                                    vis_counts.index_add_(0, tgt_g, torch.ones_like(abs_p))
+                                tgt_g = active_idx[g_ids_a] if active_idx is not None else g_ids_a
+                                pos_vec_acc.index_add_(0, tgt_g, vec_p)
+                                pos_abs_acc.index_add_(0, tgt_g, abs_p)
+                                vis_counts.index_add_(0, tgt_g, torch.ones_like(abs_p))
                         else:
                             m2g = g2d_s.grad.detach()
                             if m2g.ndim == 3 and m2g.size(0) == 1:
                                 m2g = m2g[0]
                             m2g = m2g[:n_act_g]
                             m2g_n = torch.where(vis_l.unsqueeze(-1) & torch.isfinite(m2g), m2g * diag_half, torch.zeros_like(m2g))
-                            if is_anchor:
-                                a_n = int(active_idx.numel()) if active_idx is not None else field.num_anchors
-                                va = m2g_n.view(a_n, field.k_children, 2).mean(dim=1)
-                                aa = m2g_n.norm(dim=-1).view(a_n, field.k_children).mean(dim=1)
-                                vca = vis_lf.view(a_n, field.k_children).mean(dim=1)
-                                if active_idx is not None:
-                                    pos_vec_acc.index_add_(0, active_idx, va)
-                                    pos_abs_acc.index_add_(0, active_idx, aa)
-                                    vis_counts.index_add_(0, active_idx, vca)
-                                else:
-                                    pos_vec_acc.add_(va)
-                                    pos_abs_acc.add_(aa)
-                                    vis_counts.add_(vca)
-                            elif active_idx is not None:
+                            if active_idx is not None:
                                 pos_vec_acc.index_add_(0, active_idx, m2g_n)
                                 pos_abs_acc.index_add_(0, active_idx, m2g_n.norm(dim=-1))
                                 vis_counts.index_add_(0, active_idx, vis_lf)
@@ -569,18 +507,14 @@ class SceneTrainer:
                                 pos_abs_acc.add_(m2g_n.norm(dim=-1))
                                 vis_counts.add_(vis_lf)
 
-                    sh_param = field.anchor_sh_dc if is_anchor else field.sh_dc
-                    if sh_param.grad is not None:
-                        shg = sh_param.grad.detach().reshape(-1, 3)
-                        if is_anchor and active_idx is not None:
-                            sh_vec_acc.index_add_(0, active_idx, shg[active_idx])
-                            sh_abs_acc.index_add_(0, active_idx, shg[active_idx].norm(dim=-1))
-                        elif active_idx is not None:
+                    if field.sh_dc.grad is not None:
+                        shg = field.sh_dc.grad.detach().reshape(-1, 3)
+                        if active_idx is not None:
                             sh_s = shg[active_idx] * vis_lf.unsqueeze(-1)
                             sh_vec_acc.index_add_(0, active_idx, sh_s)
                             sh_abs_acc.index_add_(0, active_idx, sh_s.norm(dim=-1))
                         else:
-                            sh_s = shg * (vis_lf.unsqueeze(-1) if not is_anchor else 1.0)
+                            sh_s = shg * vis_lf.unsqueeze(-1)
                             sh_vec_acc.add_(sh_s)
                             sh_abs_acc.add_(sh_s.norm(dim=-1))
 
@@ -599,14 +533,11 @@ class SceneTrainer:
                 if dev.type == "cuda" and step % 10 == 0 and torch.cuda.memory_reserved(dev) > vram_gc_thresh:
                     torch.cuda.empty_cache()
                 with torch.no_grad():
-                    if not is_anchor:
-                        if is_2dgs:
-                            field.log_scales.data[:, :2].clamp_(-10.0, max_log_scale)
-                            field.log_scales.data[:, 2] = torch.minimum(field.log_scales.data[:, 0], field.log_scales.data[:, 1]) - 4.0
-                        else:
-                            field.log_scales.data.clamp_(-10.0, max_log_scale)
+                    if is_2dgs:
+                        field.log_scales.data[:, :2].clamp_(-10.0, max_log_scale)
+                        field.log_scales.data[:, 2] = torch.minimum(field.log_scales.data[:, 0], field.log_scales.data[:, 1]) - 4.0
                     else:
-                        field.anchor_log_scales.data.clamp_(-10.0, max_log_scale)
+                        field.log_scales.data.clamp_(-10.0, max_log_scale)
                     if cam_active_step:
                         field.log_focal.data.clamp_(lf_min, lf_max)
 
@@ -616,7 +547,7 @@ class SceneTrainer:
                 if step <= self.cfg.adc_until_step and step % max(1, self.cfg.adc_interval) == 0 and int((vis_counts > 0).sum().item()) >= 16:
                     stats["adc_events"] += 1
                     with torch.no_grad():
-                        m_ref = field.anchor_means.data if is_anchor else field.means.data
+                        m_ref = field.means.data
                         cam_stride = max(1, len(admitted_views) // 64)
                         cam_cs = [-(field.view_pose_w2c(cv).detach()[:3, :3].t() @ field.view_pose_w2c(cv).detach()[:3, 3]) for cv in admitted_views[::cam_stride]]
                         if cam_cs:
@@ -644,7 +575,7 @@ class SceneTrainer:
                             pos_grad_thresh=eff_pos_thresh, app_conflict_thresh=self.cfg.app_conflict_thresh,
                             interior_bounds=interior_bounds, halo_bounds=halo_bounds,
                             is_2dgs=is_2dgs, adaptive_growth=bool(getattr(self.cfg, "adaptive_growth", True)),
-                            max_radii_px=None if is_anchor else max_radii_px,
+                            max_radii_px=max_radii_px,
                             split_rad_px=eff_split_rad,
                         )
                         stats["mcmc_relocated"] += int(g_res["relocated"])
@@ -653,7 +584,7 @@ class SceneTrainer:
                         stats["pruned"] += int(g_res["pruned"])
                         stats["app_conflict_boosts"] += int(g_res.get("app_conflict_boosts", 0))
 
-                    n_acc = field.num_anchors if is_anchor else field.num_gaussians
+                    n_acc = field.num_gaussians
                     pos_vec_acc = torch.zeros((n_acc, 2), device=dev, dtype=torch.float32)
                     pos_abs_acc = torch.zeros(n_acc, device=dev, dtype=torch.float32)
                     sh_vec_acc = torch.zeros((n_acc, 3), device=dev, dtype=torch.float32)
@@ -726,8 +657,8 @@ class SceneTrainer:
         if dev.type == "cuda":
             torch.cuda.empty_cache()
 
-        # Clean dead-splat prune (< mcmc_dead_opacity) on explicit field before eval & export
-        if (not is_anchor) and reached_end and field.num_gaussians > 64:
+        # Clean dead-splat prune (< mcmc_dead_opacity) before eval & export
+        if reached_end and field.num_gaussians > 64:
             with torch.no_grad():
                 op_fin = torch.sigmoid(field.opacity_logits.data.reshape(-1))
                 keep_fin = op_fin >= float(self.cfg.mcmc_dead_opacity)
@@ -776,76 +707,38 @@ class SceneTrainer:
 
         heldout_aligned_psnr = None
         if heldout_views and eval_heldout_align:
+            from ..eval.heldout_align import align_heldout_chunk
+
             means_f, quats_f, ls_f, op_f, sh_f, K_f = means_e.detach(), quats_e.detach(), ls_e.detach(), op_e.detach(), sh_e.detach(), K_full.detach()
             eval_held = _sample_eval_vids(heldout_views, 16)
             chunk_h = max(1, min(2 if is_2dgs else 4, b_views))
             all_psnrs_al: list[float] = []
             for h0 in range(0, len(eval_held), chunk_h):
                 sub_held = eval_held[h0 : h0 + chunk_h]
-                c_eval = len(sub_held)
                 h_imgs = images.sample_rgb_batch(sub_held, "half", dev)
                 f_imgs = images.sample_rgb_batch(sub_held, "full", dev)
-                hh, hw = h_imgs.shape[1], h_imgs.shape[2]
-                Kh = torch.diag(torch.tensor([float(hw) / float(images.width), float(hh) / float(images.height), 1.0], device=dev)) @ K_f
-                bg_half, bg_full = h_imgs.mean(dim=(1, 2)), f_imgs.mean(dim=(1, 2))
                 T_init_b = torch.stack([field.view_pose_w2c(hv).detach() for hv in sub_held], dim=0)
-
-                with torch.no_grad():
-                    out_raw_b = render_gaussians_batch(
-                        means_f, quats_f, ls_f, op_f, sh_f, T_init_b, K_f, images.width, images.height,
-                        sh_degree=field.sh_degree, bg_color=bg_full, tile_size=self.cfg.tile_size,
-                        depth_chunk=self.cfg.depth_chunk, need_depth=False, backend=self.cfg.backend,
-                        surface_mode=surf_mode, packed=bool(getattr(self.cfg, "packed_gsplat", True)),
-                        antialiased=bool(getattr(self.cfg, "antialiased", True)),
-                    )
-                    best_psnr = [psnr_from_rgb(field.apply_views_exposure(out_raw_b.rgb, sub_held)[ci], f_imgs[ci]) for ci in range(c_eval)]
-
-                d_xi = torch.zeros((c_eval, 6), device=dev, dtype=torch.float32, requires_grad=True)
-                for n_st, lr0, lr1, use_h in ((30, 0.003, 0.0006, True), (30, 0.001, 0.0001, False)):
-                    opt_h = torch.optim.Adam([d_xi], lr=lr0)
-                    for st_h in range(n_st):
-                        opt_h.param_groups[0]["lr"] = lr0 + (lr1 - lr0) * (float(st_h) / float(max(1, n_st - 1)))
-                        opt_h.zero_grad(set_to_none=True)
-                        T_h = torch.bmm(se3_exp(d_xi), T_init_b)
-                        out_h = render_gaussians_batch(
-                            means_f, quats_f, ls_f, op_f, sh_f, T_h, Kh if use_h else K_f, hw if use_h else images.width, hh if use_h else images.height,
-                            sh_degree=field.sh_degree, bg_color=bg_half if use_h else bg_full, tile_size=self.cfg.tile_size,
-                            depth_chunk=self.cfg.depth_chunk, scale_blur_factor=(1.2 if use_h else 1.0), need_depth=False, backend=self.cfg.backend,
-                            surface_mode=surf_mode, packed=bool(getattr(self.cfg, "packed_gsplat", True)),
-                            antialiased=bool(getattr(self.cfg, "antialiased", True)),
-                        )
-                        (photometric_loss_batch(field.apply_views_exposure(out_h.rgb, sub_held), h_imgs if use_h else f_imgs, reduction="mean") * float(c_eval)).backward()
-                        torch.nn.utils.clip_grad_norm_([d_xi], 1.0)
-                        opt_h.step()
-                    with torch.no_grad():
-                        out_e = render_gaussians_batch(
-                            means_f, quats_f, ls_f, op_f, sh_f, torch.bmm(se3_exp(d_xi), T_init_b).detach(), K_f, images.width, images.height,
-                            sh_degree=field.sh_degree, bg_color=bg_full, tile_size=self.cfg.tile_size,
-                            depth_chunk=self.cfg.depth_chunk, need_depth=False, backend=self.cfg.backend,
-                            surface_mode=surf_mode, packed=bool(getattr(self.cfg, "packed_gsplat", True)),
-                            antialiased=bool(getattr(self.cfg, "antialiased", True)),
-                        )
-                        pred_e = field.apply_views_exposure(out_e.rgb, sub_held)
-                        for ci in range(c_eval):
-                            best_psnr[ci] = max(best_psnr[ci], psnr_from_rgb(pred_e[ci], f_imgs[ci]))
-                    del opt_h
-                all_psnrs_al.extend(best_psnr)
-                del d_xi, h_imgs, f_imgs
+                al_res = align_heldout_chunk(
+                    means_f, quats_f, ls_f, op_f, sh_f, T_init_b, K_f, h_imgs, f_imgs,
+                    sh_degree=field.sh_degree, backend=self.cfg.backend, surface_mode=surf_mode,
+                    packed=bool(getattr(self.cfg, "packed_gsplat", True)),
+                    antialiased=bool(getattr(self.cfg, "antialiased", True)),
+                    tile_size=self.cfg.tile_size, depth_chunk=self.cfg.depth_chunk,
+                    apply_fixed_exposure=lambda rgb_b, _sh=sub_held: field.apply_views_exposure(rgb_b, _sh),
+                    optimize_exposure=False,
+                )
+                all_psnrs_al.extend(al_res.aligned_psnrs)
+                del al_res, h_imgs, f_imgs
             heldout_aligned_psnr = round(sum(all_psnrs_al) / len(all_psnrs_al), 2)
 
         peak_mb = float(torch.cuda.max_memory_allocated(dev)) / (1024.0 * 1024.0) if dev.type == "cuda" else 0.0
         return ConsolidationReport(
             steps_run=self.cfg.consolidation_steps,
-            rigid_lock_events=0,
             adc_events=stats["adc_events"],
             geom_splits=stats["geom_splits"],
             geom_clones=stats["geom_clones"],
             pruned=stats["pruned"],
             app_conflict_boosts=stats["app_conflict_boosts"],
-            reciprocal_trials=0,
-            reciprocal_mutual_pulls=0,
-            reciprocal_mutual_pushes=0,
-            agem_projections=0,
             final_gaussians=field.num_gaussians,
             effective_bundle_count=1.0,
             train_psnr=train_psnr,

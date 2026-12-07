@@ -83,6 +83,14 @@ class ExplicitGaussianField(nn.Module):
     def num_gaussians(self) -> int:
         return int(self.means.size(0))
 
+    @property
+    def k1(self) -> float:
+        return float(self.distortion[0].item())
+
+    @property
+    def k2(self) -> float:
+        return float(self.distortion[1].item())
+
     def render_attributes(
         self,
         *,
