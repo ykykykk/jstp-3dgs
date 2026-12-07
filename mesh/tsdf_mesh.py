@@ -224,6 +224,8 @@ def _clean_mesh_for_isaac(
     *,
     min_cluster_tris: int = 200,
     min_cluster_frac: float = 0.004,
+    taubin_iters: int = 3,
+    skip_cluster_removal: bool = False,
 ) -> dict:
     """Remove floating islands, degenerate/non-manifold faces, and verify camera-facing outward normals."""
     import open3d as o3d
@@ -236,7 +238,7 @@ def _clean_mesh_for_isaac(
     mesh.remove_unreferenced_vertices()
 
     removed_islands = 0
-    if len(mesh.triangles) > 0:
+    if not skip_cluster_removal and len(mesh.triangles) > 0:
         tri_clusters, cluster_n_tris, _ = mesh.cluster_connected_triangles()
         tri_clusters_np = np.asarray(tri_clusters)
         cluster_n_np = np.asarray(cluster_n_tris)
@@ -251,9 +253,10 @@ def _clean_mesh_for_isaac(
                 mesh.remove_triangles_by_mask(drop_tri)
                 mesh.remove_unreferenced_vertices()
 
-    # Volume-preserving Taubin smoothing (3 iters removes Marching Cubes ripple & flat-surface chatter while keeping crisp edges)
+    # Volume-preserving Taubin smoothing (skip when GPU Surface Nets already smoothed vertices on GPU)
     if len(mesh.triangles) > 0:
-        mesh = mesh.filter_smooth_taubin(number_of_iterations=3)
+        if int(taubin_iters) > 0:
+            mesh = mesh.filter_smooth_taubin(number_of_iterations=int(taubin_iters))
         mesh.remove_degenerate_triangles()
         mesh.remove_non_manifold_edges()
         mesh.remove_unreferenced_vertices()
@@ -441,6 +444,7 @@ def extract_isaac_meshes(
     surface_mode: str = "2dgs",
     device: str = "auto",
     backend: str = "auto",
+    tsdf_backend: Literal["gpu_surfacenets", "open3d"] = "gpu_surfacenets",
     max_views: int = 200,
     render_max_edge: int = 800,
     alpha_thresh: float = 0.70,
@@ -594,23 +598,9 @@ def extract_isaac_meshes(
     eff_voxel = float(voxel_size) if voxel_size > 0.0 else max(1e-4, scene_scale / 280.0)
     eff_sdf_trunc = float(sdf_trunc) if sdf_trunc > 0.0 else (4.0 * eff_voxel)
 
-    # Step 2: Multi-view depth consistency filtering + Modern Sparse Hash VoxelBlockGrid TSDF Fusion
+    # Step 2: Multi-view depth consistency filtering + Sparse-Hash TSDF Fusion
     trunc_mult = max(2.0, float(eff_sdf_trunc) / max(1e-6, float(eff_voxel)))
-    print(
-        f"[Stage 4/4 TSDF] fusing {len(frames)} views via VoxelBlockGrid | voxel={eff_voxel:.5f} | trunc={trunc_mult:.1f}x | depth_trunc={eff_depth_trunc:.2f}...",
-        flush=True,
-    )
     t_fuse = perf_counter()
-    vbg = o3d.t.geometry.VoxelBlockGrid(
-        attr_names=("tsdf", "weight", "color"),
-        attr_dtypes=(o3d.core.float32, o3d.core.float32, o3d.core.float32),
-        attr_channels=((1), (1), (3)),
-        voxel_size=float(eff_voxel),
-        block_resolution=16,
-        block_count=50_000,
-        device=o3d.core.Device("CPU:0"),
-    )
-    K_o3d = o3d.core.Tensor(K_np.astype(np.float64))
 
     # Pairwise camera proximity + viewing-direction alignment (critical for back-and-forth aerial drone surveys!)
     cam_d2 = np.sum((cam_pos[:, None, :] - cam_pos[None, :, :]) ** 2, axis=-1)
@@ -646,32 +636,104 @@ def extract_isaac_meshes(
         if n_before > 0:
             kept_px_ratios.append(float(n_after) / float(n_before))
         fused_depths.append(d_cur)
-        if n_after < 16:
-            continue
-
-        ext_o3d = o3d.core.Tensor(np.linalg.inv(c2w_list[vi]).astype(np.float64))
-        depth_t = o3d.t.geometry.Image(o3d.core.Tensor(np.ascontiguousarray(d_cur, dtype=np.float32)))
-        color_t = o3d.t.geometry.Image(o3d.core.Tensor(np.ascontiguousarray(rgbs_u8[vi].astype(np.float32) / 255.0)))
-        frustum_blocks = vbg.compute_unique_block_coordinates(
-            depth_t, K_o3d, ext_o3d, 1.0, float(eff_depth_trunc), float(trunc_mult)
-        )
-        if frustum_blocks.shape[0] == 0:
-            continue
-        vbg.integrate(
-            frustum_blocks, depth_t, color_t, K_o3d, ext_o3d, 1.0, float(eff_depth_trunc), float(trunc_mult)
-        )
 
     w_thresh = 2.0 if len(frames) >= 16 else 1.0
-    mesh_sfm = vbg.extract_triangle_mesh(weight_threshold=w_thresh).to_legacy()
-    if len(mesh_sfm.triangles) == 0 and w_thresh > 0.5:
-        mesh_sfm = vbg.extract_triangle_mesh(weight_threshold=0.5).to_legacy()
-    del vbg
-    gc.collect()
+    tsdf_backend_used = str(tsdf_backend)
+    mesh_sfm: o3d.geometry.TriangleMesh | None = None
+    gpu_sn_stats: dict | None = None
+
+    if tsdf_backend_used == "gpu_surfacenets":
+        from .gpu_tsdf import fuse_and_extract_gpu_surface_nets
+
+        print(
+            f"[Stage 4/4 TSDF] fusing {len(frames)} views via GPU-Direct-TSDF SurfaceNets | "
+            f"voxel={eff_voxel:.5f} | trunc={trunc_mult:.1f}x | depth_trunc={eff_depth_trunc:.2f}...",
+            flush=True,
+        )
+        pre_dec = max(int(lidar_target_faces) * 3 // 2, 950_000) if int(lidar_target_faces) > 0 else 0
+        verts_np, tris_np, cols_np, gpu_sn_stats = fuse_and_extract_gpu_surface_nets(
+            fused_depths,
+            rgbs_u8,
+            c2w_list,
+            K_np,
+            voxel_size=eff_voxel,
+            sdf_trunc=eff_sdf_trunc,
+            depth_trunc=eff_depth_trunc,
+            weight_threshold=w_thresh,
+            device=dev,
+            block_res=2,
+            max_active_voxels=22_000_000,
+            taubin_iters=2,
+            min_cluster_tris=min_cluster_tris,
+            min_cluster_frac=min_cluster_frac,
+            pre_decimate_target=pre_dec,
+        )
+        if len(tris_np) > 0:
+            mesh_sfm = o3d.geometry.TriangleMesh()
+            mesh_sfm.vertices = o3d.utility.Vector3dVector(verts_np)
+            mesh_sfm.triangles = o3d.utility.Vector3iVector(tris_np)
+            mesh_sfm.vertex_colors = o3d.utility.Vector3dVector(cols_np)
+            if "voxel_size_used" in gpu_sn_stats:
+                eff_voxel = float(gpu_sn_stats["voxel_size_used"])
+        else:
+            print("[Stage 4/4 TSDF] GPU SurfaceNets returned 0 triangles; falling back to Open3D VoxelBlockGrid", flush=True)
+            tsdf_backend_used = "open3d"
+
+    if mesh_sfm is None:
+        tsdf_backend_used = "open3d"
+        print(
+            f"[Stage 4/4 TSDF] fusing {len(frames)} views via Open3D VoxelBlockGrid | "
+            f"voxel={eff_voxel:.5f} | trunc={trunc_mult:.1f}x | depth_trunc={eff_depth_trunc:.2f}...",
+            flush=True,
+        )
+        vbg = o3d.t.geometry.VoxelBlockGrid(
+            attr_names=("tsdf", "weight", "color"),
+            attr_dtypes=(o3d.core.float32, o3d.core.float32, o3d.core.float32),
+            attr_channels=((1), (1), (3)),
+            voxel_size=float(eff_voxel),
+            block_resolution=16,
+            block_count=50_000,
+            device=o3d.core.Device("CPU:0"),
+        )
+        K_o3d = o3d.core.Tensor(K_np.astype(np.float64))
+        for vi, d_cur in enumerate(fused_depths):
+            if int(np.count_nonzero(d_cur > 0.05)) < 16:
+                continue
+            ext_o3d = o3d.core.Tensor(np.linalg.inv(c2w_list[vi]).astype(np.float64))
+            depth_t = o3d.t.geometry.Image(o3d.core.Tensor(np.ascontiguousarray(d_cur, dtype=np.float32)))
+            color_t = o3d.t.geometry.Image(o3d.core.Tensor(np.ascontiguousarray(rgbs_u8[vi].astype(np.float32) / 255.0)))
+            frustum_blocks = vbg.compute_unique_block_coordinates(
+                depth_t, K_o3d, ext_o3d, 1.0, float(eff_depth_trunc), float(trunc_mult)
+            )
+            if frustum_blocks.shape[0] == 0:
+                continue
+            vbg.integrate(
+                frustum_blocks, depth_t, color_t, K_o3d, ext_o3d, 1.0, float(eff_depth_trunc), float(trunc_mult)
+            )
+
+        mesh_sfm = vbg.extract_triangle_mesh(weight_threshold=w_thresh).to_legacy()
+        if len(mesh_sfm.triangles) == 0 and w_thresh > 0.5:
+            mesh_sfm = vbg.extract_triangle_mesh(weight_threshold=0.5).to_legacy()
+        del vbg
+        gc.collect()
 
     # Step 3: Floater removal, Taubin micro-ripple smoothing, manifold cleanup & outward camera-facing normal verification
-    mesh_sfm, clean_stats = _clean_mesh_for_isaac(
-        mesh_sfm, cam_pos, min_cluster_tris=min_cluster_tris, min_cluster_frac=min_cluster_frac
-    )
+    if tsdf_backend_used == "gpu_surfacenets":
+        mesh_sfm, clean_stats = _clean_mesh_for_isaac(
+            mesh_sfm,
+            cam_pos,
+            min_cluster_tris=min_cluster_tris,
+            min_cluster_frac=min_cluster_frac,
+            taubin_iters=0,
+            skip_cluster_removal=True,
+        )
+        if gpu_sn_stats is not None:
+            clean_stats["raw_triangles"] = int(gpu_sn_stats.get("raw_triangles", clean_stats["raw_triangles"]))
+            clean_stats["removed_floater_islands"] = int(gpu_sn_stats.get("removed_floater_islands", 0))
+    else:
+        mesh_sfm, clean_stats = _clean_mesh_for_isaac(
+            mesh_sfm, cam_pos, min_cluster_tris=min_cluster_tris, min_cluster_frac=min_cluster_frac
+        )
     print(
         f"[Stage 4/4 Clean] raw={clean_stats['raw_triangles']:,} -> clean={clean_stats['clean_triangles']:,} tris | "
         f"removed_islands={clean_stats['removed_floater_islands']} | outward_nrm={clean_stats['outward_normal_agreement']:.3f} ({perf_counter() - t_fuse:.1f}s)",
@@ -805,6 +867,7 @@ def extract_isaac_meshes(
         "status": "ok",
         "elapsed_s": elapsed,
         "surface_mode": surface_mode,
+        "tsdf_backend": tsdf_backend_used,
         "views_fused": len(frames),
         "render_resolution": [rw, rh],
         "voxel_size": round(eff_voxel, 6),

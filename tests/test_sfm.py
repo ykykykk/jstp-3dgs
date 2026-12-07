@@ -181,9 +181,9 @@ def test_world_graph_aligner_single_multi_and_resume(dev: torch.device) -> None:
     assert 5 in rep.rejected_views and len(rep.admitted_views) >= 4 and rep.num_local_worlds == 1
     assert torch.isfinite(field.distortion).all() and abs(rep.calibrated_k1) < 1.0 and abs(rep.calibrated_k2) < 1.0
 
-    # Multi-world + disk resume
+    # Multi-world + disk resume (explicitly exercises incremental WorldGraph Sim(3) stitching)
     imgs8 = _make_synth_orbit_scene(8, 64, 48, 70.0, dev)
-    cfg_m = cfg.with_overrides(local_world_size=4, local_world_overlap=2, resume=True)
+    cfg_m = cfg.with_overrides(sfm_mode="incremental", local_world_size=4, local_world_overlap=2, resume=True)
     with tempfile.TemporaryDirectory() as td:
         _, _, r1 = WorldGraphAligner(cfg_m).align_and_initialize(imgs8, checkpoint_dir=td)
         assert r1.num_local_worlds >= 2 and len(r1.admitted_views) >= 5
@@ -192,9 +192,93 @@ def test_world_graph_aligner_single_multi_and_resume(dev: torch.device) -> None:
         assert r2.admitted_views == r1.admitted_views
 
 
+def test_ccr_global_rotation_and_ray_consensus(dev: torch.device) -> None:
+    from ..core.geometry import rodrigues_to_mat
+    from ..sfm.ccr_global import global_rotation_averaging, solve_ccr_positions
+
+    torch.manual_seed(77)
+    # 7 cameras: 6 on an orbit ring + 1 pure-rotation view sharing exact center with view 0!
+    V = 7
+    R_gt_list, c_gt_list = [], []
+    for i in range(6):
+        ang = 2.0 * math.pi * float(i) / 6.0
+        c = torch.tensor([2.5 * math.cos(ang), 0.25 * math.sin(2.0 * ang), 2.5 * math.sin(ang)], device=dev, dtype=torch.float32)
+        fwd = F.normalize(-c, dim=0)
+        up = torch.tensor([0.0, -1.0, 0.0], device=dev, dtype=torch.float32)
+        right = F.normalize(torch.linalg.cross(up, fwd, dim=0), dim=0)
+        up2 = torch.linalg.cross(fwd, right, dim=0)
+        R_gt_list.append(torch.stack((right, up2, fwd), dim=0))
+        c_gt_list.append(c)
+    # View 6: exact zero-translation pure-rotation (15 deg yaw from view 0)
+    R_pure = rodrigues_to_mat(torch.tensor([0.0, 0.26, 0.05], device=dev)) @ R_gt_list[0]
+    R_gt_list.append(R_pure)
+    c_gt_list.append(c_gt_list[0].clone())
+    R_gt = torch.stack(R_gt_list, dim=0)
+    c_gt = torch.stack(c_gt_list, dim=0)
+
+    # 1. Global SO(3) rotation averaging with small noise + 1 grossly corrupted outlier edge
+    ei_l, ej_l, Rji_l, w_l = [], [], [], []
+    for i in range(V):
+        for j in range(i + 1, V):
+            R_ji = R_gt[j] @ R_gt[i].t()
+            if (i, j) == (1, 4):
+                R_ji = rodrigues_to_mat(torch.tensor([1.2, -0.9, 0.7], device=dev)) @ R_ji  # corrupted outlier!
+            else:
+                R_ji = rodrigues_to_mat(torch.randn(3, device=dev) * 0.004) @ R_ji
+            ei_l.append(i)
+            ej_l.append(j)
+            Rji_l.append(R_ji)
+            w_l.append(1.0)
+    R_est, _ = global_rotation_averaging(
+        V,
+        torch.tensor(ei_l, device=dev, dtype=torch.long),
+        torch.tensor(ej_l, device=dev, dtype=torch.long),
+        torch.stack(Rji_l, dim=0),
+        torch.tensor(w_l, device=dev, dtype=torch.float32),
+        dev,
+    )
+    # Align global gauge at view 0 and check all 7 cameras (including pure-rotation view 6!)
+    R_align = R_gt[0].t() @ R_est[0]
+    R_aligned = R_est @ R_align.t()
+    dR = torch.bmm(R_aligned, R_gt.transpose(-1, -2))
+    cos_err = ((dR[:, 0, 0] + dR[:, 1, 1] + dR[:, 2, 2] - 1.0) * 0.5).clamp(-1.0, 1.0)
+    err_deg = torch.acos(cos_err) * (180.0 / math.pi)
+    assert float(err_deg.max().item()) < 0.8, f"CCR SO(3) averaging error too large: {err_deg.tolist()}"
+
+    # 2. Cheirality-Convex Joint Ray-Consensus (CCR) with 5% corrupted ray outliers
+    M = 48
+    X_gt = torch.randn(M, 3, device=dev) * 0.65
+    ov_l, ok_l, od_l = [], [], []
+    for k in range(M):
+        for v in range(V):
+            vec = X_gt[k] - c_gt[v]
+            if float((R_gt[v, 2] @ vec).item()) > 0.3:
+                d_w = F.normalize(vec, dim=0)
+                if (k * V + v) % 23 == 0:
+                    d_w = F.normalize(d_w + torch.tensor([0.35, -0.25, 0.15], device=dev), dim=0)  # 4% outlier rays
+                ov_l.append(v)
+                ok_l.append(k)
+                od_l.append(d_w)
+    obs_v = torch.tensor(ov_l, dtype=torch.long)
+    obs_k = torch.tensor(ok_l, dtype=torch.long)
+    obs_d = torch.stack(od_l, dim=0).cpu()
+    c_est, X_est = solve_ccr_positions(V, M, obs_v, obs_k, obs_d, dev, num_iters=14)
+    # Verify cheirality + reprojection ray angle accuracy (scale-invariant!)
+    vec_est = X_est[obs_k.to(dev)] - c_est[obs_v.to(dev)]
+    z_est = (R_gt[obs_v.to(dev), 2] * vec_est).sum(dim=-1)
+    assert float((z_est > 0.05).float().mean().item()) > 0.96, "CCR failed cheirality!"
+    ang_err = torch.acos((F.normalize(vec_est, dim=-1) * obs_d.to(dev)).sum(dim=-1).clamp(-1.0, 1.0)) * (180.0 / math.pi)
+    assert float(ang_err.median().item()) < 0.25, f"CCR median ray error too large: {float(ang_err.median().item()):.3f} deg"
+    # Pure-rotation camera 6 must sit at exact same position as camera 0 (zero parallax collapse!)
+    c_scale = float((c_est - c_est.mean(dim=0, keepdim=True)).norm(dim=-1).median().item())
+    pure_gap = float((c_est[6] - c_est[0]).norm().item()) / max(1e-6, c_scale)
+    assert pure_gap < 0.02, f"Pure-rotation camera drifted from view 0: rel_gap={pure_gap:.4f}"
+
+
 TESTS: list[tuple[str, object, bool]] = [
     ("sfm_rootsift_bow_fransac_kruppa", test_rootsift_bow_fransac_and_kruppa, True),
     ("sfm_lm_schur_ba_focal_distortion", test_lm_schur_ba_focal_and_distortion, True),
     ("sfm_trackbank_ooc_merge_anchors", test_trackbank_ooc_merge_and_anchors, True),
+    ("sfm_ccr_global_rotation_and_ray_consensus", test_ccr_global_rotation_and_ray_consensus, True),
     ("sfm_world_graph_single_multi_resume", test_world_graph_aligner_single_multi_and_resume, False),
 ]

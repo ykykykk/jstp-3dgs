@@ -11,6 +11,7 @@ from ..mesh import (
     compute_isaac_alignment_transform,
     extract_isaac_meshes,
     filter_depth_multiview_consistency,
+    fuse_and_extract_gpu_surface_nets,
     resolve_metric_scale,
 )
 
@@ -133,7 +134,63 @@ def test_tsdf_isaac_mesh_end_to_end(dev: torch.device) -> None:
         assert 'def Mesh "PhysXCollisionMesh"' in coll_usd_txt and ',]' not in coll_usd_txt
 
 
+def test_gpu_surface_nets_watertight_winding_and_islands(dev: torch.device) -> None:
+    # Exact analytical sphere of radius R=0.80 centered at origin viewed from 10 surrounding cameras
+    R_sph = 0.80
+    h, w = 80, 96
+    K = np.array([[90.0, 0.0, 48.0], [0.0, 90.0, 40.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    ys, xs = np.meshgrid(np.arange(h, dtype=np.float64) + 0.5, np.arange(w, dtype=np.float64) + 0.5, indexing="ij")
+    rays_cam = np.stack(((xs - 48.0) / 90.0, (ys - 40.0) / 90.0, np.ones_like(xs)), axis=-1)
+
+    up_src = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    c2w_list, depths, rgbs = [], [], []
+    for k, a in enumerate(np.linspace(0.0, 2.0 * np.pi, 10, endpoint=False)):
+        elev = -0.6 if (k % 2 == 0) else 0.6
+        eye = np.array([2.2 * np.cos(a), elev, 2.2 * np.sin(a)], dtype=np.float64)
+        c2w = make_opencv_lookat_c2w(eye, np.zeros(3), up_src)
+        rays_w = rays_cam @ c2w[:3, :3].T
+        d_norm = np.linalg.norm(rays_w, axis=-1, keepdims=True)
+        rd = rays_w / np.maximum(1e-9, d_norm)
+        # Ray-sphere intersection: ||eye + t * rd||^2 = R^2
+        b = np.sum(eye[None, None, :] * rd, axis=-1)
+        c = float(np.dot(eye, eye) - R_sph * R_sph)
+        disc = b * b - c
+        hit = disc > 0.0
+        t_hit = np.where(hit, -b - np.sqrt(np.maximum(0.0, disc)), 0.0)
+        z_cam = np.where(hit & (t_hit > 0.1), t_hit / np.maximum(1e-9, d_norm[..., 0]), 0.0).astype(np.float32)
+        c2w_list.append(c2w)
+        depths.append(z_cam)
+        rgbs.append(np.full((h, w, 3), 180, dtype=np.uint8))
+
+    verts, tris, cols, stats = fuse_and_extract_gpu_surface_nets(
+        depths,
+        rgbs,
+        c2w_list,
+        K,
+        voxel_size=0.05,
+        sdf_trunc=0.18,
+        depth_trunc=5.0,
+        weight_threshold=1.0,
+        device=dev,
+        block_res=2,
+        taubin_iters=2,
+        min_cluster_tris=20,
+        min_cluster_frac=0.02,
+    )
+    assert len(tris) >= 400 and len(verts) >= 200
+    assert np.isfinite(verts).all() and np.isfinite(cols).all()
+    radii = np.linalg.norm(verts, axis=-1)
+    assert float(np.median(np.abs(radii - R_sph))) < 0.035, f"Sphere radius error too high: {np.median(np.abs(radii - R_sph)):.4f}"
+    # Guaranteed outward right-hand winding: triangle normal must align with outward radial vector!
+    v0, v1, v2 = verts[tris[:, 0]], verts[tris[:, 1]], verts[tris[:, 2]]
+    fn = np.cross(v1 - v0, v2 - v0)
+    cent = (v0 + v1 + v2) / 3.0
+    outward_agree = float(np.mean(np.sum(fn * cent, axis=-1) > 0.0))
+    assert outward_agree > 0.95, f"GPU SurfaceNets outward winding failed: agreement={outward_agree:.3f}"
+
+
 TESTS: list[tuple[str, object, bool]] = [
     ("mesh_multiview_filter_and_isaac_align", test_multiview_depth_filter_and_isaac_alignment, True),
+    ("mesh_gpu_surface_nets_watertight_winding", test_gpu_surface_nets_watertight_winding_and_islands, True),
     ("mesh_tsdf_isaac_end_to_end", test_tsdf_isaac_mesh_end_to_end, True),
 ]

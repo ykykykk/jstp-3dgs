@@ -446,6 +446,68 @@ def test_v2_2dgs_packed_surfel_losses_and_halo_hygiene(dev: torch.device) -> Non
         assert o_emp.rgb.shape == (2, 48, 64, 3) and float(o_emp.alpha.max().item()) == 0.0
 
 
+def test_direct_surfel_zncc_plane_sweep_and_orientation(dev: torch.device) -> None:
+    from ..core.geometry import quat_to_rotmat
+    from ..train.direct_surfel import _normal_to_quat, _plane_sweep_zncc_single
+
+    torch.manual_seed(91)
+    # 1. Exact local +Z surface normal alignment invariant for _normal_to_quat
+    n_gt = F.normalize(torch.randn(128, 3, device=dev), dim=-1)
+    q_n = _normal_to_quat(n_gt)
+    R_n = quat_to_rotmat(q_n)
+    local_z = R_n[:, :, 2]
+    assert float((local_z - n_gt).abs().max().item()) < 1e-5, "Surfel local +Z axis failed to match target normal!"
+    det_r = torch.linalg.det(R_n)
+    assert float((det_r - 1.0).abs().max().item()) < 1e-5, "Surfel tangent frame is not right-handed SO(3)!"
+
+    # 2. Pure-geometry ZNCC plane-sweep depth recovery on a textured fronto-parallel plane at Z_gt = 2.40
+    H, W = 64, 80
+    fx, fy, cx, cy = 80.0, 80.0, 40.0, 32.0
+    K = torch.tensor([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], device=dev, dtype=torch.float32)
+    z_gt = 2.40
+
+    def _plane_texture(x_w: torch.Tensor, y_w: torch.Tensor) -> torch.Tensor:
+        r = 0.5 + 0.35 * torch.sin(5.0 * x_w + 2.3 * y_w) * torch.cos(3.7 * y_w)
+        g = 0.5 + 0.35 * torch.cos(6.1 * x_w - 4.2 * y_w)
+        b = 0.5 + 0.35 * torch.sin(4.4 * x_w * x_w + 5.5 * y_w)
+        return torch.stack((r, g, b), dim=0).clamp(0.0, 1.0)
+
+    ys = torch.arange(H, device=dev, dtype=torch.float32) + 0.5
+    xs = torch.arange(W, device=dev, dtype=torch.float32) + 0.5
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+
+    def _render_plane_view(tx: float, ty: float) -> tuple[torch.Tensor, torch.Tensor]:
+        # Camera translated at (-tx, -ty, 0) in world -> T_w2c has translation (+tx, +ty, 0)
+        xw = ((gx - cx) / fx) * z_gt - tx
+        yw = ((gy - cy) / fy) * z_gt - ty
+        img = _plane_texture(xw, yw)
+        T = torch.eye(4, device=dev, dtype=torch.float32)
+        T[0, 3] = tx
+        T[1, 3] = ty
+        return img, T
+
+    ref_img, T_ref = _render_plane_view(0.0, 0.0)
+    src0, T_s0 = _render_plane_view(0.18, 0.0)
+    src1, T_s1 = _render_plane_view(-0.16, 0.10)
+    d_est, zncc_best, _ = _plane_sweep_zncc_single(
+        ref_img.unsqueeze(0),
+        torch.stack((src0, src1), dim=0),
+        T_ref,
+        torch.stack((T_s0, T_s1), dim=0),
+        K,
+        d_min=1.0,
+        d_max=5.0,
+        num_planes=48,
+        depth_chunk=16,
+    )
+    # Inspect interior patch (away from shifted borders)
+    d_mid = d_est[12:H - 12, 14:W - 14]
+    z_mid = zncc_best[12:H - 12, 14:W - 14]
+    rel_err = float((d_mid - z_gt).abs().median().item()) / z_gt
+    assert rel_err < 0.02, f"DirectSurfel ZNCC plane-sweep median rel depth err too high: {rel_err:.4f}"
+    assert float(z_mid.median().item()) > 0.85, f"DirectSurfel ZNCC score too low: {float(z_mid.median().item()):.3f}"
+
+
 TESTS: list[tuple[str, object, bool]] = [
     ("train_renderer_autograd_chunk_parity", test_renderer_autograd_chunk_and_gsplat_parity, True),
     ("train_unified_growth_surfel_safe_adam", test_unified_growth_binomial_surfel_safe_and_adam, True),
@@ -453,4 +515,5 @@ TESTS: list[tuple[str, object, bool]] = [
     ("train_refine_poses_and_exposure", test_refine_poses_and_exposure_training, True),
     ("train_block_engine_halo_sync", test_spatial_block_engine_halo_sync, True),
     ("train_v2_2dgs_packed_losses_halo_hygiene", test_v2_2dgs_packed_surfel_losses_and_halo_hygiene, True),
+    ("train_direct_surfel_zncc_plane_sweep", test_direct_surfel_zncc_plane_sweep_and_orientation, True),
 ]

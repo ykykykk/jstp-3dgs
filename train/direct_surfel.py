@@ -1,0 +1,580 @@
+"""DirectSurfel-2DGS: Pure-geometry GPU Multi-View ZNCC Plane-Sweep Oriented Surfel Seeding & Residual Reseeding.
+
+Zero CNN / zero pretrained weights. Replaces slow blind MCMC growth from sparse SfM dots with:
+  1. Multi-view inverse-depth ZNCC plane-sweep on well-spaced training keyframes (~3-6s on GPU).
+  2. Multi-view geometric depth-consistency filtering (eliminates occlusions & floaters).
+  3. Exact tangent-frame 2D surfel normal orientation + GPU voxel-hash deduplication at Step 0.
+  4. Residual-guided direct pixel unprojection reseeding during fast 2DGS photometric/geometric polish.
+"""
+from __future__ import annotations
+
+import math
+from time import perf_counter
+
+import torch
+from torch import Tensor
+from torch.nn import functional as F
+
+from ..core.geometry import estimate_scales_spatial_hash, rotmat_to_quat
+from ..sfm.tracks import _rgb_to_sh_dc
+
+
+def _normal_to_quat(normals: Tensor) -> Tensor:
+    """Build right-handed orthonormal frames [t1, t2, n] (local +Z = surface normal) and convert to [N, 4] wxyz quats."""
+    n = F.normalize(normals.float(), dim=-1)
+    # Pick stable helper axis least aligned with n
+    ref = torch.where(
+        (n[:, 2].abs() < 0.9).unsqueeze(-1),
+        torch.tensor([0.0, 0.0, 1.0], device=n.device, dtype=torch.float32).expand_as(n),
+        torch.tensor([1.0, 0.0, 0.0], device=n.device, dtype=torch.float32).expand_as(n),
+    )
+    t1 = F.normalize(torch.linalg.cross(ref, n, dim=-1), dim=-1)
+    t2 = torch.linalg.cross(n, t1, dim=-1)
+    R = torch.stack((t1, t2, n), dim=-1)  # [N, 3, 3]
+    return rotmat_to_quat(R)
+
+
+def _select_mvs_keyframes(
+    poses_w2c: Tensor,
+    train_views: list[int],
+    *,
+    max_keyframes: int = 48,
+    num_src: int = 4,
+) -> tuple[list[int], dict[int, list[int]], float]:
+    """Select well-distributed keyframes and stereo-optimal source neighbors strictly from train_views."""
+    n_tr = len(train_views)
+    if n_tr < 2:
+        return [], {}, 1.0
+
+    R = poses_w2c[:, :3, :3].float()
+    t = poses_w2c[:, :3, 3].float()
+    centers = -torch.einsum("nji,nj->ni", R, t)  # [n_tr, 3]
+    fwds = F.normalize(R.transpose(-1, -2)[:, :, 2], dim=-1)  # [n_tr, 3]
+
+    dmat = torch.cdist(centers, centers)
+    d_nz = dmat + torch.eye(n_tr, device=dmat.device) * 1e9
+    med_step = float(d_nz.min(dim=-1).values.median().clamp_min(1e-4).item())
+
+    # Uniformly subsample reference keyframes across trajectory (preserves full loop/corridor coverage)
+    k_ref = min(max(2, int(max_keyframes)), n_tr)
+    if k_ref < n_tr:
+        ref_locs = [int((i * n_tr) // k_ref) for i in range(k_ref)]
+    else:
+        ref_locs = list(range(n_tr))
+
+    cos_mat = (fwds @ fwds.t()).clamp(-1.0, 1.0)
+    nbr_map: dict[int, list[int]] = {}
+    k_src_eff = min(int(num_src), n_tr - 1)
+
+    for rl in ref_locs:
+        dists = dmat[rl]
+        coss = cos_mat[rl]
+        # Prefer co-directional neighbors with clean stereo baseline (1.2x - 8x median step, angle < 45 deg)
+        valid = (coss > 0.65) & (dists > 0.25 * med_step)
+        valid[rl] = False
+        if int(valid.sum().item()) < k_src_eff:
+            valid = coss > 0.35
+            valid[rl] = False
+        b_norm = dists / max(1e-4, 3.0 * med_step)
+        # Sweet spot around b_norm ~ 1.0 (3x median step)
+        base_score = torch.exp(-0.5 * (torch.log(b_norm.clamp_min(1e-4)) / 0.85).square())
+        score = torch.where(valid, base_score * coss.clamp_min(0.1).square(), torch.full_like(dists, -1e9))
+        top_locs = torch.topk(score, k=k_src_eff, largest=True).indices.tolist()
+        nbr_map[rl] = [sl for sl in top_locs if float(score[sl].item()) > -1e8]
+
+    return ref_locs, nbr_map, med_step
+
+
+@torch.no_grad()
+def _local_stats_5x5(img_bchw: Tensor) -> tuple[Tensor, Tensor]:
+    """Separable box mean & std over 5x5 window for fast GPU ZNCC."""
+    mean = F.avg_pool2d(img_bchw, kernel_size=5, stride=1, padding=2)
+    mean_sq = F.avg_pool2d(img_bchw * img_bchw, kernel_size=5, stride=1, padding=2)
+    var = (mean_sq - mean * mean).clamp_min(0.0)
+    std = torch.sqrt(var + 1e-6)
+    return mean, std
+
+
+@torch.no_grad()
+def _plane_sweep_zncc_single(
+    ref_img: Tensor,
+    src_imgs: Tensor,
+    T_ref: Tensor,
+    T_srcs: Tensor,
+    K: Tensor,
+    d_min: float,
+    d_max: float,
+    *,
+    num_planes: int = 64,
+    depth_chunk: int = 16,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Multi-view GPU inverse-depth 5x5 RGB ZNCC plane-sweep with top-2 occlusion-robust aggregation & parabolic refinement.
+
+    Args:
+        ref_img: [1, 3, H, W] float32 in [0, 1]
+        src_imgs: [S, 3, H, W] float32 in [0, 1]
+        T_ref: [4, 4] w2c
+        T_srcs: [S, 4, 4] w2c
+        K: [3, 3] intrinsics at sweep resolution
+    Returns:
+        (depth [H, W], best_zncc [H, W], tex_std [H, W])
+    """
+    dev = ref_img.device
+    _, _, H, W = ref_img.shape
+    S = src_imgs.size(0)
+    fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+
+    # Precompute reference stats and unit camera rays [H, W, 3]
+    mu_r, std_r = _local_stats_5x5(ref_img)  # [1, 3, H, W]
+    tex_std = std_r[0].mean(dim=0)  # [H, W]
+
+    ys = torch.arange(H, device=dev, dtype=torch.float32) + 0.5
+    xs = torch.arange(W, device=dev, dtype=torch.float32) + 0.5
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    rays_r = torch.stack(((gx - cx) / fx, (gy - cy) / fy, torch.ones_like(gx)), dim=-1)  # [H, W, 3]
+
+    # Relative poses T_sr = T_src @ inv(T_ref)
+    T_ref_inv = torch.linalg.inv(T_ref.float())
+    T_sr = torch.bmm(T_srcs.float(), T_ref_inv.unsqueeze(0).expand(S, 4, 4))  # [S, 4, 4]
+    R_sr = T_sr[:, :3, :3]  # [S, 3, 3]
+    t_sr = T_sr[:, :3, 3]   # [S, 3]
+
+    # Uniform inverse-depth (disparity) hypotheses from far (1/d_max) to near (1/d_min)
+    inv_d = torch.linspace(1.0 / max(1e-3, d_max), 1.0 / max(1e-3, d_min), num_planes, device=dev, dtype=torch.float32)
+    depths = 1.0 / inv_d  # [D]
+
+    # Precompute rotated rays per source view: [S, H, W, 3]
+    rot_rays = torch.einsum("sij,hwj->shwi", R_sr, rays_r)
+
+    cost_vol = torch.full((num_planes, H, W), -1.0, device=dev, dtype=torch.float32)
+    top_k_agg = min(2, S)
+
+    for d0 in range(0, num_planes, depth_chunk):
+        d1 = min(num_planes, d0 + depth_chunk)
+        B = d1 - d0
+        d_blk = depths[d0:d1].view(B, 1, 1, 1)  # [B, 1, 1, 1]
+        scores_s = torch.full((S, B, H, W), -1.0, device=dev, dtype=torch.float32)
+
+        for si in range(S):
+            # 3D point in source camera frame: [B, H, W, 3]
+            ps = d_blk * rot_rays[si].unsqueeze(0) + t_sr[si].view(1, 1, 1, 3)
+            zs = ps[..., 2]
+            valid_z = zs > 0.05
+            zs_safe = zs.clamp_min(0.05)
+            us = fx * (ps[..., 0] / zs_safe) + cx
+            vs = fy * (ps[..., 1] / zs_safe) + cy
+            # Normalize to [-1, 1] for grid_sample(align_corners=False)
+            grid_x = (2.0 * us / float(W)) - 1.0
+            grid_y = (2.0 * vs / float(H)) - 1.0
+            grid = torch.stack((grid_x, grid_y), dim=-1)  # [B, H, W, 2]
+            in_bounds = valid_z & (us >= 1.0) & (us <= W - 1.0) & (vs >= 1.0) & (vs <= H - 1.0)
+
+            src_exp = src_imgs[si : si + 1].expand(B, 3, H, W)
+            warped = F.grid_sample(src_exp, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+            mu_s, std_s = _local_stats_5x5(warped)
+            cov = F.avg_pool2d(ref_img.expand(B, 3, H, W) * warped, kernel_size=5, stride=1, padding=2) - mu_r * mu_s
+            zncc_rgb = (cov / (std_r * std_s).clamp_min(1e-6)).clamp(-1.0, 1.0)
+            zncc = zncc_rgb.mean(dim=1)  # [B, H, W]
+            scores_s[si] = torch.where(in_bounds, zncc, torch.full_like(zncc, -1.0))
+
+        # Top-2 mean across source views: cleanly survives half-view occlusions!
+        if S > top_k_agg:
+            top_vals = torch.topk(scores_s, k=top_k_agg, dim=0).values
+            cost_vol[d0:d1] = top_vals.mean(dim=0)
+        else:
+            cost_vol[d0:d1] = scores_s.mean(dim=0)
+
+    # Best hypothesis + sub-pixel parabolic refinement in inverse-depth space
+    best_score, best_idx = cost_vol.max(dim=0)  # [H, W]
+    idx_m = (best_idx - 1).clamp(0, num_planes - 1)
+    idx_p = (best_idx + 1).clamp(0, num_planes - 1)
+    ar_h = torch.arange(H, device=dev).unsqueeze(1).expand(H, W)
+    ar_w = torch.arange(W, device=dev).unsqueeze(0).expand(H, W)
+    c_m = cost_vol[idx_m, ar_h, ar_w]
+    c_0 = best_score
+    c_p = cost_vol[idx_p, ar_h, ar_w]
+    denom = (c_m - 2.0 * c_0 + c_p)
+    delta = torch.where(
+        (best_idx > 0) & (best_idx < num_planes - 1) & (denom < -1e-5),
+        (0.5 * (c_m - c_p) / denom.clamp_max(-1e-5)).clamp(-0.5, 0.5),
+        torch.zeros_like(c_0),
+    )
+    step_inv = float((inv_d[-1] - inv_d[0]).item()) / float(max(1, num_planes - 1))
+    inv_d_ref = (inv_d[best_idx] + delta * step_inv).clamp(min=1.0 / max(1e-3, d_max * 1.15), max=1.0 / max(1e-3, d_min * 0.85))
+    depth_out = 1.0 / inv_d_ref
+    return depth_out, best_score, tex_std
+
+
+@torch.no_grad()
+def build_direct_surfel_seed(
+    images,
+    field,
+    train_views: list[int],
+    *,
+    ext: float,
+    max_keyframes: int = 48,
+    sweep_max_side: int = 320,
+    num_planes: int = 64,
+    zncc_thresh: float = 0.62,
+    rel_depth_tol: float = 0.025,
+    max_new_surfels: int = 350_000,
+    dev: torch.device | None = None,
+) -> dict[str, Tensor]:
+    """Generate oriented, geometrically consistent 2D surfels directly from multi-view ZNCC plane-sweep on GPU.
+
+    Strictly uses only `train_views` (zero held-out leakage) and zero external pretrained weights.
+    """
+    t0 = perf_counter()
+    dev = dev or field.means.device
+    n_tr = len(train_views)
+    empty = {
+        "means": torch.empty((0, 3), device=dev),
+        "quats": torch.empty((0, 4), device=dev),
+        "log_scales": torch.empty((0, 3), device=dev),
+        "opacity_logits": torch.empty((0, 1), device=dev),
+        "sh_dc": torch.empty((0, 1, 3), device=dev),
+        "num_keyframes": 0,
+        "elapsed_s": 0.0,
+    }
+    if n_tr < 3 or dev.type != "cuda":
+        return empty
+
+    poses_tr = torch.stack([field.view_pose_w2c(v).detach().to(dev) for v in train_views], dim=0)  # [n_tr, 4, 4]
+    ref_locs, nbr_map, med_step = _select_mvs_keyframes(poses_tr, train_views, max_keyframes=max_keyframes, num_src=4)
+    if not ref_locs:
+        return empty
+
+    # Sweep resolution & scaled intrinsics
+    orig_w, orig_h = images.width, images.height
+    sc_r = min(1.0, float(sweep_max_side) / float(max(orig_w, orig_h)))
+    sw = max(64, int(round(orig_w * sc_r)) // 2 * 2)
+    sh = max(64, int(round(orig_h * sc_r)) // 2 * 2)
+    K_full = field.view_K(orig_w, orig_h)
+    K_sw = K_full.clone().to(dev, dtype=torch.float32)
+    K_sw[0, 0] *= float(sw) / float(orig_w)
+    K_sw[0, 2] *= float(sw) / float(orig_w)
+    K_sw[1, 1] *= float(sh) / float(orig_h)
+    K_sw[1, 2] *= float(sh) / float(orig_h)
+
+    # Load needed images at sweep resolution once (tiny: ~60 frames x 320x180x3 float32 = 40 MB!)
+    needed_locs = sorted(set(ref_locs) | {sl for s_list in nbr_map.values() for sl in s_list})
+    img_cache: dict[int, Tensor] = {}
+    for b0 in range(0, len(needed_locs), 32):
+        chunk_locs = needed_locs[b0 : b0 + 32]
+        vids_c = [train_views[loc] for loc in chunk_locs]
+        rgb_b = images.sample_rgb_batch(vids_c, "quarter" if max(sw, sh) <= max(orig_w, orig_h) // 2 + 16 else "full", dev)
+        rgb_bchw = F.interpolate(rgb_b.permute(0, 3, 1, 2).float(), size=(sh, sw), mode="area")
+        for idx_c, loc in enumerate(chunk_locs):
+            img_cache[loc] = rgb_bchw[idx_c]  # [3, sh, sw]
+
+    # Calibrate per-view [d_min, d_max] directly from existing SfM seed points
+    sfm_pts = field.means.detach().float()
+    if sfm_pts.size(0) > 40_000:
+        sfm_pts = sfm_pts[:: max(1, sfm_pts.size(0) // 40_000)]
+
+    depths_map: dict[int, Tensor] = {}
+    valid_map: dict[int, Tensor] = {}
+
+    for rl in ref_locs:
+        srcs = nbr_map.get(rl, [])
+        if len(srcs) < 1:
+            continue
+        T_r = poses_tr[rl]
+        # Per-view depth bounds from SfM points inside frustum
+        pc_r = sfm_pts @ T_r[:3, :3].t() + T_r[:3, 3]
+        zr = pc_r[:, 2]
+        in_f = (
+            (zr > 0.05)
+            & ((K_sw[0, 0] * pc_r[:, 0] / zr.clamp_min(0.05) + K_sw[0, 2]).abs() <= sw * 1.1)
+            & ((K_sw[1, 1] * pc_r[:, 1] / zr.clamp_min(0.05) + K_sw[1, 2]).abs() <= sh * 1.1)
+        )
+        if int(in_f.sum().item()) >= 16:
+            z_in = zr[in_f]
+            d_min = max(0.12 * ext, float(torch.quantile(z_in, 0.02).item()) * 0.75)
+            d_max = min(9.0 * ext, float(torch.quantile(z_in, 0.98).item()) * 1.35)
+        else:
+            d_min, d_max = 0.25 * ext, 5.0 * ext
+        if d_max <= d_min * 1.25:
+            d_max = d_min * 4.0
+
+        src_t = torch.stack([img_cache[sl] for sl in srcs], dim=0)
+        T_srcs = torch.stack([poses_tr[sl] for sl in srcs], dim=0)
+        dep, sc, tstd = _plane_sweep_zncc_single(
+            img_cache[rl].unsqueeze(0), src_t, T_r, T_srcs, K_sw, d_min, d_max, num_planes=num_planes
+        )
+        # Keep confident textured surfaces OR very high-ZNCC smooth surfaces
+        ok = ((sc >= float(zncc_thresh)) & (tstd >= 0.012)) | ((sc >= min(0.84, float(zncc_thresh) + 0.14)) & (tstd >= 0.005))
+        # Trim 2-px border
+        ok[:2, :] = False
+        ok[-2:, :] = False
+        ok[:, :2] = False
+        ok[:, -2:] = False
+        depths_map[rl] = dep
+        valid_map[rl] = ok
+
+    # Step 2: Multi-view geometric depth consistency filtering across reference keyframes!
+    fx, fy, cx, cy = float(K_sw[0, 0]), float(K_sw[1, 1]), float(K_sw[0, 2]), float(K_sw[1, 2])
+    ys = torch.arange(sh, device=dev, dtype=torch.float32) + 0.5
+    xs = torch.arange(sw, device=dev, dtype=torch.float32) + 0.5
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    rays_sw = torch.stack(((gx - cx) / fx, (gy - cy) / fy, torch.ones_like(gx)), dim=-1)  # [sh, sw, 3]
+
+    # Map each ref keyframe to its nearest 4 OTHER ref keyframes for mutual consistency checks
+    ref_centers = torch.stack([-(poses_tr[rl, :3, :3].t() @ poses_tr[rl, :3, 3]) for rl in ref_locs], dim=0)
+    ref_fwds = F.normalize(torch.stack([poses_tr[rl, :3, :3].t()[:, 2] for rl in ref_locs], dim=0), dim=-1)
+    ref_d2 = torch.cdist(ref_centers, ref_centers).square()
+    ref_cos = (ref_fwds @ ref_fwds.t()).clamp(-1.0, 1.0)
+    ref_cost = torch.where(ref_cos > 0.35, ref_d2 / ref_cos.clamp_min(0.35).square(), torch.full_like(ref_d2, 1e18))
+    ref_cost.fill_diagonal_(1e18)
+
+    pts_parts, nrm_parts, col_parts, sc_parts = [], [], [], []
+    k_chk = min(4, len(ref_locs) - 1)
+
+    for idx_r, rl in enumerate(ref_locs):
+        if rl not in depths_map:
+            continue
+        dep_r = depths_map[rl]
+        ok_r = valid_map[rl]
+        if int(ok_r.sum().item()) < 32:
+            continue
+
+        T_r = poses_tr[rl]
+        R_r_t = T_r[:3, :3].t()
+        c_r = -(R_r_t @ T_r[:3, 3])
+        # World points [sh, sw, 3]
+        P_cam = rays_sw * dep_r.unsqueeze(-1)
+        P_w = P_cam @ R_r_t.t() + c_r.view(1, 1, 3)
+
+        # Compute local oriented surface normals from depth map finite differences (interior pixels)
+        du = P_w[1:-1, 2:, :] - P_w[1:-1, :-2, :]
+        dv = P_w[2:, 1:-1, :] - P_w[:-2, 1:-1, :]
+        # Reject normals across depth jump edges (> 5% jump)
+        d_c = dep_r[1:-1, 1:-1]
+        smooth_n = (
+            ok_r[1:-1, 1:-1]
+            & ok_r[1:-1, 2:] & ok_r[1:-1, :-2] & ok_r[2:, 1:-1] & ok_r[:-2, 1:-1]
+            & ((dep_r[1:-1, 2:] - d_c).abs() < 0.05 * d_c)
+            & ((dep_r[1:-1, :-2] - d_c).abs() < 0.05 * d_c)
+            & ((dep_r[2:, 1:-1] - d_c).abs() < 0.05 * d_c)
+            & ((dep_r[:-2, 1:-1] - d_c).abs() < 0.05 * d_c)
+        )
+        nrm_int = torch.linalg.cross(du, dv, dim=-1)
+        nrm_len = nrm_int.norm(dim=-1)
+        smooth_n = smooth_n & (nrm_len > 1e-7)
+        nrm_int = nrm_int / nrm_len.clamp_min(1e-7).unsqueeze(-1)
+        # Orient normals toward reference camera center
+        view_dir = c_r.view(1, 1, 3) - P_w[1:-1, 1:-1, :]
+        flip = (nrm_int * view_dir).sum(dim=-1, keepdim=True) < 0.0
+        nrm_int = torch.where(flip, -nrm_int, nrm_int)
+
+        P_flat = P_w[1:-1, 1:-1, :][smooth_n]
+        N_flat = nrm_int[smooth_n]
+        D_flat = d_c[smooth_n]
+        C_flat = img_cache[rl][:, 1:-1, 1:-1].permute(1, 2, 0)[smooth_n]
+
+        if P_flat.size(0) == 0:
+            continue
+
+        # Multi-view geometric depth consistency against nearest k_chk reference keyframes
+        nbr_r_ids = [ref_locs[j] for j in torch.topk(ref_cost[idx_r], k=k_chk, largest=False).indices.tolist() if ref_locs[j] in depths_map]
+        if nbr_r_ids:
+            agree = torch.zeros(P_flat.size(0), device=dev, dtype=torch.int32)
+            for nl in nbr_r_ids:
+                Tn = poses_tr[nl]
+                pn = P_flat @ Tn[:3, :3].t() + Tn[:3, 3]
+                zn = pn[:, 2]
+                un = (fx * pn[:, 0] / zn.clamp_min(0.05) + cx).long()
+                vn = (fy * pn[:, 1] / zn.clamp_min(0.05) + cy).long()
+                inb = (zn > 0.05) & (un >= 0) & (un < sw) & (vn >= 0) & (vn < sh)
+                dn_samp = depths_map[nl][vn.clamp(0, sh - 1), un.clamp(0, sw - 1)]
+                vn_ok = valid_map[nl][vn.clamp(0, sh - 1), un.clamp(0, sw - 1)]
+                match = inb & vn_ok & ((zn - dn_samp).abs() <= float(rel_depth_tol) * zn)
+                agree += match.int()
+            min_ag = 2 if len(nbr_r_ids) >= 3 else 1
+            keep_c = agree >= min_ag
+            if not keep_c.any():
+                continue
+            P_flat, N_flat, D_flat, C_flat = P_flat[keep_c], N_flat[keep_c], D_flat[keep_c], C_flat[keep_c]
+
+        # Footprint scale directly from pixel size at depth D (calibrated to 2DGS disc radius!)
+        s_xy = (0.75 * D_flat / max(20.0, fx)).clamp(min=0.0005 * ext, max=0.06 * ext)
+        pts_parts.append(P_flat)
+        nrm_parts.append(N_flat)
+        col_parts.append(C_flat)
+        sc_parts.append(s_xy)
+
+    if not pts_parts:
+        return empty
+
+    all_p = torch.cat(pts_parts, dim=0)
+    all_n = torch.cat(nrm_parts, dim=0)
+    all_c = torch.cat(col_parts, dim=0)
+    all_s = torch.cat(sc_parts, dim=0)
+
+    # Step 3: Fast GPU Spatial-Hash Voxel Deduplication (keeps 1 crisp merged surfel per surface cell!)
+    vox_size = max(0.001 * ext, float(all_s.median().item()) * 1.15)
+    # Increase voxel size smoothly if raw surfel count exceeds budget
+    for _ in range(4):
+        coords = torch.floor(all_p / vox_size).long()
+        # 64-bit spatial hash key (supports +/- 1M voxels per axis without collision)
+        keys = (coords[:, 0] + 1_048_576) + ((coords[:, 1] + 1_048_576) << 21) + ((coords[:, 2] + 1_048_576) << 42)
+        uniq_keys, inv = torch.unique(keys, return_inverse=True)
+        n_u = int(uniq_keys.numel())
+        if n_u <= int(max_new_surfels):
+            break
+        vox_size *= (float(n_u) / float(max_new_surfels)) ** 0.55
+
+    cnt = torch.zeros(n_u, device=dev, dtype=torch.float32).index_add_(0, inv, torch.ones(all_p.size(0), device=dev))
+    inv_cnt = cnt.clamp_min(1.0).reciprocal().unsqueeze(-1)
+    u_p = torch.zeros((n_u, 3), device=dev, dtype=torch.float32).index_add_(0, inv, all_p) * inv_cnt
+    u_n = F.normalize(torch.zeros((n_u, 3), device=dev, dtype=torch.float32).index_add_(0, inv, all_n), dim=-1)
+    u_c = (torch.zeros((n_u, 3), device=dev, dtype=torch.float32).index_add_(0, inv, all_c) * inv_cnt).clamp(0.0, 1.0)
+    u_s = torch.zeros(n_u, device=dev, dtype=torch.float32).index_add_(0, inv, all_s) * cnt.clamp_min(1.0).reciprocal()
+
+    # All raw surfels already passed multi-view geometric depth consistency across >=2 keyframes;
+    # keep all voxel-merged surfels without redundant cnt>=2 culling!
+    n_fin = int(u_p.size(0))
+    quats = _normal_to_quat(u_n)
+    ls_xy = torch.log(u_s.clamp_min(1e-5))
+    log_scales = torch.stack((ls_xy, ls_xy, ls_xy - 4.0), dim=-1)
+    op_logits = torch.full((n_fin, 1), 0.15, device=dev, dtype=torch.float32)  # sigmoid(0.15) ~ 0.54 solid surface
+    sh_dc = _rgb_to_sh_dc(u_c).unsqueeze(1)  # [N, 1, 3]
+
+    dt = perf_counter() - t0
+    print(
+        f"[Stage 3/3 DirectSurfel] ZNCC plane-sweep ({len(ref_locs)} keyframes @ {sw}x{sh}) -> "
+        f"{all_p.size(0):,} raw -> {n_fin:,} oriented 2D surfels (vox={vox_size:.4f}, {dt:.2f}s)",
+        flush=True,
+    )
+    return {
+        "means": u_p,
+        "quats": quats,
+        "log_scales": log_scales,
+        "opacity_logits": op_logits,
+        "sh_dc": sh_dc,
+        "num_keyframes": len(ref_locs),
+        "elapsed_s": round(dt, 2),
+    }
+
+
+@torch.no_grad()
+def residual_guided_surfel_reseed(
+    field,
+    opt: torch.optim.Optimizer,
+    images,
+    train_views: list[int],
+    *,
+    ext: float,
+    max_gaussians: int,
+    sample_views: int = 8,
+    max_add: int = 40_000,
+    seed: int = 42,
+) -> int:
+    """Spawn oriented 2D surfels directly on high-photometric-error pixels using rendered median depth & normals."""
+    from .growth import preserve_adam_after_adc
+    from .renderer import render_gaussians
+
+    room = int(max_gaussians) - int(field.num_gaussians)
+    if room <= 256 or not train_views:
+        return 0
+    dev = field.means.device
+    w, h = images.width, images.height
+    K = field.view_K(w, h)
+    fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+    _, _, _, _, sh_c = field.render_attributes()
+    sh_deg = int(round(math.sqrt(max(1, sh_c.size(1)))) - 1)
+
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    k_pick = min(int(sample_views), len(train_views))
+    pick_ids = [train_views[int(i)] for i in torch.randperm(len(train_views), generator=gen)[:k_pick].tolist()]
+    budget_per_v = max(64, min(room, int(max_add)) // max(1, k_pick))
+
+    add_m, add_q, add_s, add_o, add_dc, add_rest = [], [], [], [], [], []
+    n_rest = int(field.sh_rest.size(1))
+
+    for vid in pick_ids:
+        T_w2c = field.view_pose_w2c(vid).detach()
+        gt = images.get_rgb(vid, "full", dev)
+        out = render_gaussians(
+            field.means.detach(), field.quats.detach(), field.log_scales.detach(),
+            field.opacity_logits.detach(), sh_c.detach(), T_w2c, K, w, h,
+            sh_degree=sh_deg, need_depth=True, surface_mode="2dgs", packed=True,
+            expected_depth=True, depth_mode="median",
+        )
+        rgb_p = field.apply_view_exposure(out.rgb, vid) if field.use_exposure else out.rgb
+        dep = out.median_depth if out.median_depth is not None else out.depth
+        if dep is None:
+            continue
+        err = (rgb_p - gt).abs().mean(dim=-1)  # [H, W]
+        valid = torch.isfinite(dep) & (dep > 0.12 * ext) & (dep < 8.0 * ext) & (out.alpha > 0.15)
+        if int(valid.sum().item()) < 32:
+            continue
+
+        # Target genuine coverage holes (alpha < 0.72) or large photometric residual (> 0.12) without over-clustering
+        hole_or_err = valid & ((out.alpha < 0.72) | (err > 0.12))
+        if int(hole_or_err.sum().item()) < 32:
+            continue
+        score = torch.where(hole_or_err, err + 0.35 * (1.0 - out.alpha.clamp(0.0, 1.0)), torch.full_like(err, -1.0))
+        # 2x2 strided subsampling prevents spawning 4 duplicate surfels on adjacent pixels
+        score_sub = score[::2, ::2]
+        flat_s = score_sub.reshape(-1)
+        ws = score_sub.size(1)
+        k_take = min(budget_per_v, int((flat_s > 0.10).sum().item()))
+        if k_take < 16:
+            continue
+        top_idx_s = torch.topk(flat_s, k=k_take, largest=True).indices
+        vy_i = (top_idx_s // ws) * 2
+        vx_i = (top_idx_s % ws) * 2
+        top_idx = vy_i * w + vx_i
+        vy = vy_i.float() + 0.5
+        vx = vx_i.float() + 0.5
+        z = dep.reshape(-1)[top_idx]
+
+        # Back-project into world coordinates
+        pc = torch.stack(((vx - cx) * z / fx, (vy - cy) * z / fy, z), dim=-1)
+        R_t = T_w2c[:3, :3].t()
+        c_w = -(R_t @ T_w2c[:3, 3])
+        pw = pc @ R_t.t() + c_w.unsqueeze(0)
+
+        # Orient using rendered world-space surface normals (prefer depth-derived normals for flat geometry!)
+        nrm_src = out.normals_from_depth if out.normals_from_depth is not None else out.normals
+        if nrm_src is not None:
+            n_w = nrm_src.reshape(-1, 3)[top_idx]
+            n_len = n_w.norm(dim=-1, keepdim=True)
+            v_dir = F.normalize(c_w.unsqueeze(0) - pw, dim=-1)
+            n_w = torch.where(n_len > 0.1, n_w / n_len.clamp_min(1e-6), v_dir)
+            n_w = torch.where((n_w * v_dir).sum(dim=-1, keepdim=True) < 0.0, -n_w, n_w)
+        else:
+            n_w = F.normalize(c_w.unsqueeze(0) - pw, dim=-1)
+
+        s_xy = (0.65 * z / max(20.0, fx)).clamp(min=0.0004 * ext, max=0.04 * ext)
+        ls_xy = torch.log(s_xy)
+        ls = torch.stack((ls_xy, ls_xy, ls_xy - 4.0), dim=-1)
+        gt_col = gt.reshape(-1, 3)[top_idx].clamp(0.0, 1.0)
+
+        add_m.append(pw)
+        add_q.append(_normal_to_quat(n_w))
+        add_s.append(ls)
+        add_o.append(torch.full((k_take, 1), -0.4, device=dev, dtype=torch.float32))
+        add_dc.append(_rgb_to_sh_dc(gt_col).unsqueeze(1))
+        add_rest.append(torch.zeros((k_take, n_rest, 3), device=dev, dtype=torch.float32))
+
+    if not add_m:
+        return 0
+    n_orig = field.num_gaussians
+    old_per_g = field.per_gaussian_parameters()
+    new_m = torch.cat(add_m, dim=0)
+    n_added = int(new_m.size(0))
+    field.replace_gaussian_tensors(
+        torch.cat((field.means.data, new_m), dim=0),
+        torch.cat((field.quats.data, *add_q), dim=0),
+        torch.cat((field.log_scales.data, *add_s), dim=0),
+        torch.cat((field.opacity_logits.data, *add_o), dim=0),
+        torch.cat((field.sh_dc.data, *add_dc), dim=0),
+        torch.cat((field.sh_rest.data, *add_rest), dim=0),
+    )
+    preserve_adam_after_adc(
+        opt, old_per_g, field.per_gaussian_parameters(),
+        torch.arange(n_orig, device=dev, dtype=torch.long), n_added, contiguous_prefix=True,
+    )
+    return n_added

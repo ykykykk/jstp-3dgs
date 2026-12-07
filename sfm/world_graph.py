@@ -11,6 +11,7 @@ import torch
 from ..config import JSTP3DGSConfig
 from ..core.hardware import compute_auto_profile, configure_torch_backends
 from ..core.jstp_priors import SceneScaleCalibration
+from .ccr_global import align_global_ccr
 from .features import (
     ViewFeatures,
     deserialize_view_features,
@@ -126,11 +127,74 @@ class WorldGraphAligner(_LocalWorldMixin, _GlobalStitchMixin):
             gc.collect()
 
         # Partition view graph into W >= 1 worlds (single world is W=1 special case)
-        world_subsets = partition_view_graph_into_worlds(v, edges, world_size=self.cfg.local_world_size, overlap=self.cfg.local_world_overlap)
         if dev.type == "cuda":
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats(dev)
         t_s2 = perf_counter()
+
+        # v3.0 default: CCR-SfM (Cheirality-Convex Joint Ray-Consensus Global SfM)
+        if getattr(self.cfg, "sfm_mode", "ccr") == "ccr" and v >= 4 and len(edges) >= 3:
+            try:
+                res = align_global_ccr(
+                    self,
+                    images,
+                    feats,
+                    edges,
+                    dev=dev,
+                    store_dev=store_dev,
+                    spatial_loop_expand=(v >= 48),
+                )
+                min_admit_ccr = max(3, int(0.45 * v))
+                if len(res["admitted_views"]) >= min_admit_ccr and res["ba_reproj_px"] < max(4.0, 0.008 * float(max(images.width, images.height))):
+                    field = self._build_seed_field(
+                        images,
+                        res["track_bank"],
+                        res["poses_w2c"],
+                        res["admitted_views"],
+                        ext=res["ext"],
+                        calibrated_focal=res["calibrated_focal_px"],
+                        k1=res["calibrated_k1"],
+                        k2=res["calibrated_k2"],
+                        dev=dev,
+                        field_builder=field_builder,
+                    )
+                    dt_s2 = perf_counter() - t_s2
+                    s2_peak_mb = (
+                        round(float(torch.cuda.max_memory_allocated(dev)) / (1024.0 * 1024.0), 1)
+                        if dev.type == "cuda"
+                        else 0.0
+                    )
+                    report = AlignmentReport(
+                        admitted_views=res["admitted_views"],
+                        rejected_views=res["rejected_views"],
+                        reserve_events=res["reserve_events"],
+                        loop_closures=res["loop_closures"],
+                        num_tracks=len(res["track_bank"]),
+                        seed_pair=res["seed_pair"],
+                        sensory_stats={"avg_kpts": float(sum(vf.kpts_xy.size(0) for vf in feats)) / max(1.0, float(v)), "num_edges": float(len(edges))},
+                        per_view_status=res["per_view_status"],
+                        ba_median_reproj_norm=round(res["ba_reproj"], 5),
+                        num_local_worlds=1,
+                        ba_median_reproj_px=round(res["ba_reproj_px"], 3),
+                        stage1_seconds=round(dt_s1, 2),
+                        stage2_seconds=round(dt_s2, 2),
+                        calibrated_focal_px=round(res["calibrated_focal_px"], 2),
+                        focal_sweep_px=round(res["focal_sweep_px"], 2),
+                        calibrated_k1=round(res["calibrated_k1"], 6),
+                        calibrated_k2=round(res["calibrated_k2"], 6),
+                        stage1_peak_vram_mb=s1_peak_mb,
+                        stage2_peak_vram_mb=s2_peak_mb,
+                    )
+                    return field, res["cal"], report
+                print(
+                    f"[Stage 2/3 CCR Fallback] admitted {len(res['admitted_views'])}/{v} "
+                    f"(reproj={res['ba_reproj_px']:.2f}px); falling back to incremental WorldGraph",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"[Stage 2/3 CCR Fallback] {exc!r}; falling back to incremental WorldGraph", flush=True)
+
+        world_subsets = partition_view_graph_into_worlds(v, edges, world_size=self.cfg.local_world_size, overlap=self.cfg.local_world_overlap)
 
         if len(world_subsets) == 1:
             res = self._align_local_world(images, feats, edges, world_subsets[0], is_final_world=True)

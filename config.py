@@ -1,11 +1,11 @@
-"""Clean v2.3 configuration (fast 2DGS surfel geometry + packed 3DGS + Isaac Sim mesh extraction presets)."""
+"""Clean v3.0 configuration (CCR-SfM + DirectSurfel-2DGS + GPU-Direct-TSDF + Isaac Sim USD presets)."""
 from dataclasses import dataclass, replace
 from typing import Literal
 
 
 @dataclass(frozen=True)
 class JSTP3DGSConfig:
-    """Configuration for zero-COLMAP, zero-3D-GT JSTP-3DGS v2.3 (2DGS surfels + packed 3DGS + Isaac Sim TSDF/USD)."""
+    """Configuration for zero-COLMAP, zero-3D-GT JSTP-3DGS v3.0 (CCR-SfM + DirectSurfel-2DGS + GPU-Direct-TSDF/USD)."""
 
     # Image ingestion & ordering
     max_images: int = 0
@@ -27,7 +27,8 @@ class JSTP3DGSConfig:
     depth_chunk: int = 64
     sh_degree: int = 3
 
-    # Zero-COLMAP SfM (RootSIFT + BoW + LO-F-RANSAC + WorldGraph Sim(3) + float64 LM Schur BA)
+    # Zero-COLMAP SfM (RootSIFT + BoW + LO-F-RANSAC + CCR-SfM Global Solver + float64 LM Schur BA)
+    sfm_mode: Literal["ccr", "incremental"] = "ccr"
     top_k_neighbors: int = 16
     beam_width: int = 3
     max_matches_per_pair: int = 1024
@@ -48,10 +49,11 @@ class JSTP3DGSConfig:
     max_gaussians: int = 250_000
     use_exposure: bool = False
 
-    # Stage 3 training, multi-view gradient conflict attribution, 2DGS geometric priors & adaptive growth
-    consolidation_steps: int = 2500
+    # Stage 3 training: DirectSurfel-2DGS GPU MVS seeding, multi-view gradient conflict attribution & adaptive growth
+    direct_surfel_init: bool = True
+    consolidation_steps: int = 2000
     adc_interval: int = 100
-    adc_until_step: int = 1600
+    adc_until_step: int = 1300
     pos_grad_thresh: float = 0.00020
     pos_grad_thresh_2dgs: float = 0.00006
     split_rad_px: float = 5.0
@@ -97,6 +99,9 @@ class JSTP3DGSConfig:
     block_context_splats: bool = True
     resume: bool = False
 
+    # Stage 4 mesh backend
+    tsdf_backend: Literal["gpu_surfacenets", "open3d"] = "gpu_surfacenets"
+
     # Hardware auto-saturation
     auto_gpu_saturate: bool = True
     consolidate_batch_views: int = 0
@@ -112,6 +117,7 @@ _SMOKE = JSTP3DGSConfig(
     image_width=128,
     image_height=86,
     sh_degree=2,
+    direct_surfel_init=False,
     top_k_neighbors=4,
     beam_width=2,
     max_matches_per_pair=160,
@@ -141,9 +147,9 @@ _STANDARD = JSTP3DGSConfig(
     min_inliers=18,
     local_world_size=256,
     max_gaussians=350_000,
-    consolidation_steps=2500,
+    consolidation_steps=2000,
     adc_interval=100,
-    adc_until_step=1600,
+    adc_until_step=1300,
     ckpt_interval=500,
 )
 
@@ -158,11 +164,11 @@ _ULTRA = JSTP3DGSConfig(
     min_inliers=18,
     local_world_size=256,
     max_gaussians=1_500_000,
-    consolidation_steps=4500,
+    consolidation_steps=2400,
     adc_interval=100,
-    adc_until_step=3000,
+    adc_until_step=1600,
     coarse_warmup_frac=0.06,
-    ckpt_interval=1500,
+    ckpt_interval=800,
     mcmc_dead_opacity=0.05,
     mcmc_noise_scale=0.10,
     mcmc_growth_ratio=0.10,

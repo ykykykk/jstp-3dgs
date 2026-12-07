@@ -111,6 +111,9 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         streaming_data=args.streaming,
         backend=args.backend,
         surface_mode=getattr(args, "surface_mode", None),
+        sfm_mode=getattr(args, "sfm_mode", None),
+        direct_surfel_init=getattr(args, "direct_surfel_init", None),
+        tsdf_backend=getattr(args, "tsdf_backend", None),
         local_world_size=args.local_world_size,
         num_spatial_blocks=args.num_blocks,
         block_max_gaussians=args.block_max_gaussians,
@@ -552,6 +555,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
                 surface_mode=cfg.surface_mode,
                 device=str(dev),
                 backend=cfg.backend,
+                tsdf_backend=cfg.tsdf_backend,
                 up_axis=str(getattr(args, "mesh_up_axis", "z")),
                 metric_scale=float(getattr(args, "metric_scale", 1.0) or 1.0),
                 camera_height_m=float(getattr(args, "camera_height_m", 0.0) or 0.0),
@@ -726,6 +730,7 @@ def cmd_extract_mesh(args: argparse.Namespace) -> None:
         surface_mode=str(getattr(args, "surface_mode", "2dgs")),
         device=str(getattr(args, "device", "auto")),
         backend=str(getattr(args, "backend", "auto")),
+        tsdf_backend=str(getattr(args, "tsdf_backend", "gpu_surfacenets")),
         max_views=int(getattr(args, "max_views", 200)),
         render_max_edge=int(getattr(args, "render_max_edge", 800)),
         alpha_thresh=float(getattr(args, "alpha_thresh", 0.70)),
@@ -816,6 +821,14 @@ def main(argv=None) -> None:
     pr.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     pr.add_argument("--backend", default=None, choices=("auto", "torch_tile", "gsplat"))
     pr.add_argument("--surface-mode", default=None, choices=("2dgs", "3dgs"), help="Gaussian surface mode: 2dgs (fast surfels + exact depth/normals for meshes, default) or 3dgs (packed antialiased)")
+    pr.add_argument("--sfm-mode", default=None, choices=("ccr", "incremental"), help="Stage 2 SfM solver: ccr (v3.0 Cheirality-Convex Global SfM, default) or incremental (legacy WorldGraph)")
+    pr.add_argument(
+        "--direct-surfel-init",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable v3.0 DirectSurfel-2DGS GPU multi-view ZNCC plane-sweep Step-0 seeding (default: ON)",
+    )
+    pr.add_argument("--tsdf-backend", default=None, choices=("gpu_surfacenets", "open3d"), help="Stage 4 TSDF backend: gpu_surfacenets (v3.0 GPU Sparse-Hash SurfaceNets, default) or open3d (CPU VoxelBlockGrid)")
     pr.add_argument("--extract-mesh", action="store_true", help="Automatically extract Isaac Sim LiDAR & PhysX collision meshes after Stage 3")
     pr.add_argument("--mesh-up-axis", default="z", choices=("z", "y", "none"), help="Up axis for exported meshes (default: z for Isaac Sim)")
     pr.add_argument("--metric-scale", type=float, default=1.0, help="Optional metric scale multiplier for exported meshes")
@@ -910,6 +923,7 @@ def main(argv=None) -> None:
     pmesh.add_argument("--surface-mode", default="2dgs", choices=("2dgs", "3dgs"))
     pmesh.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     pmesh.add_argument("--backend", default="auto", choices=("auto", "torch_tile", "gsplat"))
+    pmesh.add_argument("--tsdf-backend", default="gpu_surfacenets", choices=("gpu_surfacenets", "open3d"), help="TSDF backend: gpu_surfacenets (v3.0 GPU Sparse-Hash SurfaceNets, default) or open3d")
     pmesh.add_argument("--max-views", type=int, default=200)
     pmesh.add_argument("--render-max-edge", type=int, default=800)
     pmesh.add_argument("--alpha-thresh", type=float, default=0.70)

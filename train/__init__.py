@@ -1,5 +1,6 @@
-"""Training subsystem: dual-backend renderer, JSTP losses, unified MCMC growth & SceneTrainer."""
+"""Training subsystem: dual-backend renderer, DirectSurfel-2DGS MVS seeding, adaptive growth & SceneTrainer."""
 from .block_engine import SpatialBlockEngine
+from .direct_surfel import build_direct_surfel_seed, residual_guided_surfel_reseed
 from .growth import (
     apply_unified_growth_step,
     compute_binomial_relocation_state,
@@ -38,6 +39,7 @@ __all__ = [
     "SpatialBlockEngine",
     "_gsplat_available",
     "apply_unified_growth_step",
+    "build_direct_surfel_seed",
     "check_gsplat_parity",
     "compute_batch_loss",
     "compute_binomial_relocation_state",
@@ -53,5 +55,6 @@ __all__ = [
     "render_gaussians",
     "render_gaussians_batch",
     "reset_adam_rows",
+    "residual_guided_surfel_reseed",
     "track_reprojection_anchor_loss",
 ]

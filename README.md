@@ -1,25 +1,43 @@
-# `jstp_3dgs` — 零 COLMAP 纯几何 2DGS/3DGS + Isaac Sim Real-to-Sim 重建管线
+# `jstp_3dgs` v3.0 — 零 COLMAP 纯几何 CCR-SfM + DirectSurfel-2DGS + GPU-Direct-TSDF 重建管线
 
-一套独立、轻量、**不依赖外部 COLMAP 二进制、也不依赖 VGGT / MASt3R 等任何外部 3D 预训练权重**的纯 Python/PyTorch 三维重建与机器人仿真资产（Real-to-Sim）交付管线：
+一套独立、轻量、**不依赖外部 COLMAP 二进制、也不依赖 VGGT / MASt3R 等任何外部 3D 预训练权重**的纯 Python/PyTorch 三维重建与机器人仿真资产（Real-to-Sim）交付管线。`v3.0.0` 在 Stage 2 / 3 / 4 引入了三项自研纯几何 GPU 核心算法：
 
-- **Stage 1–2（内置纯几何 GPU SfM）**：GPU 批量 DoG + RootSIFT + BoW TF-IDF 检索（支持乱序图片）+ LO-F-RANSAC + 空间闭环 + 多世界 `Sim(3)` 拼接（含低视差拐角自动多世界回退 `AutoMultiWorld`）+ float64 解析 3×3 Schur 补 LM BA（支持焦距与 Brown-Conrady `(k1, k2)` 畸变联合标定）。
-- **Stage 3（CUDA Packed 2DGS / 3DGS）**：直调 `gsplat_2dgs_packed` 光栅化（无 CUDA 时自动降级纯 PyTorch `torch_tile`），配备几何锁定训练、跨视角梯度冲突归因自适应 MCMC 增长、蛇形 Halo Sync 千万级分块流式合并与自动径向预去畸变。
-- **Stage 4（Isaac Sim PhysX & RTX LiDAR 交付）**：PyTorch GPU 多视角深度一致性过滤 + 稀疏 `VoxelBlockGrid` TSDF 融合 + 外法向流形清理 + 零依赖原生 OpenUSD（`scene_isaac.usda` / `mesh_lidar.usda` / `mesh_collision.usda`）。
+- **Stage 1–2（`CCR-SfM`：手性凸射线共识全局 SfM，`sfm/ccr_global.py`）**：
+  - GPU 批量 DoG + RootSIFT + BoW TF-IDF 检索（支持乱序图片）+ LO-F-RANSAC；
+  - 批量 GPU Essential 分解 + 标定纯旋转 Kabsch 兜底（免疫 0° 视差原地拐角）→ 谱/MST + Cauchy-IRLS `SO(3)` 全局旋转平均 → GPU 向量化已知旋转轨迹并查集 → **手性凸联合射线共识（CCR）**解析 3×3 轨迹 Schur 消元 + KKT 均值深度约束与 `1/z²` 尺度不变重加权 → 空间闭环 + 两阶段 float64 解析 Schur LM BA（保留传统多世界增量 `Sim(3)` 求解作为 `--sfm-mode incremental` 回退）。
+- **Stage 3（`DirectSurfel-2DGS`：纯几何 GPU 多视角 ZNCC 平面扫描定向面元初始化，`train/direct_surfel.py`）**：
+  - Step 0 直接在训练关键帧上执行 64 平面逆深度 `5×5` RGB ZNCC 平面扫描 + 几何深度一致性过滤 + 切平面正交标架法向定向 + GPU 体素哈希去重（~5s 生成数十万已定向 2D 面元），替代传统稀疏点盲目生长；配合 `B=4` Packed 2DGS 光栅化（无 CUDA 时自动降级纯 PyTorch `torch_tile`）、跨视角梯度冲突归因自适应 MCMC 增长、蛇形 Halo Sync 千万级分块流式合并与自动径向预去畸变。
+- **Stage 4（`GPU-Direct-TSDF`：纯 PyTorch GPU 稀疏哈希 TSDF + 对偶 Surface Nets，`mesh/gpu_tsdf.py`）**：
+  - 全程在 PyTorch GPU 完成多视角深度一致性滤波、紧致 `2³` 稀疏块 64-bit 哈希 TSDF 融合、零查表保证右手外法向绕序的 **GPU Dual Surface Nets** 等值面提取、GPU Shiloach-Vishkin 指针跳跃浮空碎块剔除、GPU Taubin 保体积平滑与网格预聚类，并零依赖导出原生 OpenUSD（`scene_isaac.usda` / `mesh_lidar.usda` / `mesh_collision.usda`，保留 Open3D CPU `VoxelBlockGrid` 作为 `--tsdf-backend open3d` 回退）。
 - **多尺度 ArUco 真实尺度标定**：按 ID 区间自动识别 `0.10–2.00 m` 标定板、生成 300-DPI A4/A3 嵌套打印纸、自动剔除墙面/离群标定板、流式 `Sim(3)` 变换 PLY（含 `l=1..3` 球谐 Wigner-D 旋转）。
 
-> **项目定位说明**：`jstp_3dgs` 属于作者个人项目系列前缀；本仓库本质是一套**经典多视角几何 SfM + 2DGS + TSDF/OpenUSD** 工程管线（`core/jstp_priors.py` 中保留了 5 个轻量级几何与梯度启发式先验），并非基于神经网络学习的世界模型。
+> **项目定位说明**：`jstp_3dgs` 属于作者个人项目系列前缀；本仓库本质是一套**纯多视角几何 SfM + 2DGS + GPU Surface Nets / OpenUSD** 工程管线（`core/jstp_priors.py` 中保留了 5 个轻量级几何与梯度启发式先验），并非基于神经网络学习的世界模型。
 
 ---
 
-## 实测基准（严格纯图像，零 COLMAP / 零外部预训练权重）
+## `v3.0.0` vs `v2.3.1` 实测对比（本地 RTX 3090，严格纯图像、零 COLMAP / 零外部权重）
+
+### 1. 实拍手持办公室长走廊闭环 (`office.mp4`, 192 视角 `960×540`)
+
+| 指标 | `v2.3.1`（传统多世界 + 稀疏 2DGS + CPU TSDF） | `v3.0.0`（`CCR-SfM` + `DirectSurfel-2DGS` + `GPU-Direct-TSDF`） | 提升 |
+| :--- | :---: | :---: | :---: |
+| **Stage 2 SfM 耗时** | `286.8 s` | **`57.4 s`** | **`5.0×` 加速** |
+| **入组视角 / 轨迹 / BA 误差** | `188/192` · `28,494` · `0.439 px` | **`192/192` (100%)** · **`38,522`** · **`0.379 px`** | **全入组、精度更高** |
+| **Stage 3 训练耗时（含初始化）** | `250.5 s`（4,500 步, `B=2`） | **`~183 s`**（`5.4s` DirectSurfel + 2,000 步, `B=4`） | **`1.4×` 加速** |
+| **训练 PSNR / 留出对齐 PSNR** | `27.89 dB` / `25.67 dB` | **`28.23 dB`** / **`26.25 dB`** | **`+0.34` / `+0.58 dB`** |
+| **Stage 4 网格 + USD 总耗时** | `155.9 s` | **`33.5 s`**（GPU Surface Nets 仅 `4.7 s`） | **`4.7×` 加速** |
+| **网格外法向一致率 / 流形 / LiDAR 命中** | `0.766` · Edge-Manifold · `86.2%` | **`0.780`** · Edge-Manifold · `83.6%` | **更平滑、外法向更稳** |
+| **Stage 2+3+4 核心总耗时** | `693.2 s`（11.6 min） | **`273.9 s`（4.6 min）** | **`2.5×` 加速** |
+
+### 2. 全场景实测基准汇总
 
 | 场景 | 输入视角 | 模式 / 预设 | 位姿与对齐 | 留出 PSNR（对齐后） | 峰值显存 | Isaac Sim 网格（LiDAR 命中率 / 相对深度误差） |
 | :--- | :---: | :--- | :--- | :---: | :---: | :--- |
 | **Mip-NeRF 360 Room** | 311 (`1200×800`) | 3DGS (`mega`) | 中位旋转误差 `0.084°` · 焦距误差 `0.06%` | `30.16 dB` | `10.9 GB` (T4) | — |
 | **Mip-NeRF 360 Bicycle** | 194 (`1200×800`) | 3DGS (`ultra`) | 中位旋转误差 `0.045°` · 焦距误差 `-0.02%` | `23.78 dB` | `7.1 GB` (T4) | — |
 | **Mip-NeRF 360 Garden** | 185 (`900×600`) | 2DGS (`ultra`) | 零 COLMAP 全对齐 | `23.78 dB`（4.8 min） | `4.4 GB` (3090) | `599,999` 面 · `96.19%` / `0.199%` |
-| **Mill-19 Rubble 航拍** | 1,678 (`1200×900`) | 2DGS (`giga`, 8 块) | `1,678/1,678` (100%) · 中位旋转 `0.791°` | `20.53 dB`（7.15M 高斯） | `4.7 GB` (3090) | `1,200,000` 面 · `98.92%` / `0.358%` |
-| **实拍手持办公室 (`office.mp4`)** | 192 (`960×540`) | 2DGS (`ultra`, `v2.3.1`) | `188/192` 全闭环 · BA `0.439 px` | `25.67 dB`（训练 `27.89`） | **`3.8 GB`** (3090) | `599,999` 面 · `86.16%` / `0.204%` |
+| **Mill-19 Rubble 航拍** | 1,678 (`1200×900`) | `CCR-SfM` + 2DGS (`giga`) | `1,678/1,678` · CCR 相对参考 ATE `0.003%` / `0.037°` · `0.386 px` | `20.53 dB`（7.15M 高斯） | `4.7 GB` (3090) | `1,200,000` 面 · `98.92%` / `0.358%` |
+| **实拍手持办公室 (`office.mp4`)** | 192 (`960×540`) | `v3.0.0` (`ultra`) | `192/192` 全闭环 · CCR `57.4s` · BA `0.379 px` | **`26.25 dB`**（训练 **`28.23`**） | `4.7 GB` (3090) | `599,999` 面 (`33.5s`) · `83.60%` / `0.363%` |
 
 ---
 
@@ -56,16 +74,17 @@ core/                # geometry (SE3/Sim3/Brown-Conrady/KD-Tree), jstp_priors (�
                      # data (Streaming LRU + 预去畸变), hardware (AutoComputeProfile), camera_paths,
                      # aruco_calib (多尺度 ArUco + Wigner-D SH 旋转)
   ▲
-sfm/                 # features (GPU RootSIFT+BoW+LO-F-RANSAC+纯旋转校准), ba_lm (float64 解析 Schur BA),
-                     # tracks (TrackBank+DLT), local_world, global_stitch (紧凑 CSR+Sim3), world_graph
+sfm/                 # ccr_global (v3.0 CCR-SfM 全局旋转平均+手性凸射线共识), features (GPU RootSIFT+BoW+LO-F-RANSAC),
+                     # ba_lm (float64 解析 Schur BA), tracks (TrackBank+DLT), local_world, global_stitch, world_graph
 field/               # ExplicitGaussianField + 流式/memmap/Sim(3) 变换/压缩 PLY I/O
-train/               # renderer (gsplat_2dgs_packed + 3DGS), renderer_torch (CPU/纯 PyTorch 兜底),
-                     # losses, growth (梯度冲突归因 + 自适应 MCMC + surfel 保护), trainer, block_engine
-mesh/                # tsdf_mesh (GPU 多视角滤波 + TSDF + Embree LiDAR 验收), isaac_usd (零依赖 .usda 导出)
+train/               # direct_surfel (v3.0 GPU ZNCC 平面扫描定向 2D 面元初始化), renderer (gsplat_2dgs_packed + 3DGS),
+                     # renderer_torch (CPU/纯 PyTorch 兜底), losses, growth, trainer, block_engine
+mesh/                # gpu_tsdf (v3.0 GPU 稀疏哈希 TSDF + Dual Surface Nets + GPU 碎块/Taubin/预聚类),
+                     # tsdf_mesh (GPU 多视角滤波 + Embree LiDAR 验收), isaac_usd (零依赖 .usda 导出)
 eval/                # heldout_align (早停位姿对齐), diagnostics (全量健康诊断), pose_eval (离线 COLMAP 对比)
 viewer.py            # 本地交互式 viser 查看器 + 360° 环绕视频 (render-orbit)
 cli.py               # 统一 CLI 入口
-tests/               # 7 个测试套件（25 项数学、SfM、2DGS、Mesh、ArUco 闭环不变量）+ runner.py
+tests/               # 7 个测试套件（28 项数学、CCR-SfM、DirectSurfel、GPU Surface Nets、Mesh、ArUco 闭环不变量）+ runner.py
 ```
 
 ---
@@ -73,7 +92,7 @@ tests/               # 7 个测试套件（25 项数学、SfM、2DGS、Mesh、Ar
 ## 常用命令
 
 ```powershell
-# 1. 全量 25 项不变量校验（支持 --device cuda / cpu / --fast / --only）
+# 1. 全量 28 项不变量校验（支持 --device cuda / cpu / --fast / --only）
 python -m jstp_3dgs verify --device cuda
 
 # 2. 环境与光栅化后端诊断
@@ -86,7 +105,10 @@ python -m jstp_3dgs reconstruct `
   --preset ultra --device cuda --holdout-every 8 --extract-mesh --no-render-orbit
 
 # 常用高阶开关：
-#   --auto-aruco                 # 自动检测 ArUco 标定板并输出 scene_metric.ply + 对齐网格与视频
+#   --sfm-mode {ccr,incremental}         # Stage 2 求解器（默认 ccr 全局手性凸射线共识）
+#   --[no-]direct-surfel-init            # Stage 3 GPU ZNCC 平面扫描 Step-0 定向面元初始化（默认 ON）
+#   --tsdf-backend {gpu_surfacenets,open3d}  # Stage 4 TSDF 后端（默认 gpu_surfacenets）
+#   --auto-aruco                         # 自动检测 ArUco 标定板并输出 scene_metric.ply + 对齐网格与视频
 #   --aruco-config markers.json  # 自定义标定板尺寸/原点/平面配置
 #   --optimize-distortion        # Stage 2 BA 联合标定 (k1, k2) 并在 2DGS 前自动去畸变
 #   --refine-poses               # Stage 3 前 25% 步数带轨迹锚点微调位姿（默认几何锁定）
