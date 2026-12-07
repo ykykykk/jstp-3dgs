@@ -134,6 +134,35 @@ class WorldGraphAligner(_LocalWorldMixin, _GlobalStitchMixin):
 
         if len(world_subsets) == 1:
             res = self._align_local_world(images, feats, edges, world_subsets[0], is_final_world=True)
+            # Auto multi-world recovery if a single-world pass stalled at a low-parallax / corridor turn
+            if len(res["rejected_views"]) >= max(12, int(0.15 * v)) and v >= 40:
+                auto_ws = max(32, min(64, v // 3))
+                auto_ov = max(12, auto_ws // 4)
+                auto_subsets = partition_view_graph_into_worlds(v, edges, world_size=auto_ws, overlap=auto_ov)
+                if len(auto_subsets) >= 2:
+                    print(
+                        f"[Stage 2/3 AutoMultiWorld] single-world admitted {len(res['admitted_views'])}/{v} "
+                        f"({len(res['rejected_views'])} rejected); retrying with {len(auto_subsets)} local worlds "
+                        f"(world_size={auto_ws}, overlap={auto_ov})",
+                        flush=True,
+                    )
+                    mw_field, mw_cal, mw_report = self._stitch_multi_world(
+                        images,
+                        feats,
+                        edges,
+                        auto_subsets,
+                        ckpt_root=ckpt_root,
+                        stage1_ckpt=stage1_ckpt,
+                        compact=compact,
+                        store_dev=store_dev,
+                        dev=dev,
+                        dt_s1=dt_s1,
+                        t_s2=t_s2,
+                        s1_peak_mb=s1_peak_mb,
+                        field_builder=field_builder,
+                    )
+                    if len(mw_report.admitted_views) > len(res["admitted_views"]) and mw_report.ba_median_reproj_px < 2.5:
+                        return mw_field, mw_cal, mw_report
             field = self._build_seed_field(
                 images,
                 res["track_bank"],

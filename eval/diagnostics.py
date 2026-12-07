@@ -398,6 +398,7 @@ def run_diagnostics(
             surf_mode = str((rep.get("config") or {}).get("surface_mode", "3dgs"))
             packed_d = bool((rep.get("config") or {}).get("packed_gsplat", True))
             aa_d = bool((rep.get("config") or {}).get("antialiased", True))
+            use_exp_diag = bool((rep.get("config") or {}).get("use_exposure", True))
             per_view: list[dict] = []
 
             ply_mm = PlyMemmapReader(ply_path) if stream_large_ply else None
@@ -425,7 +426,6 @@ def run_diagnostics(
                         sh_deg = int(round(math.sqrt(max(1, sh_f.size(1)))) - 1)
                     h_imgs = images.sample_rgb_batch(sub_held, "half", dev)
                     f_imgs = images.sample_rgb_batch(sub_held, "full", dev)
-                    use_exp_diag = bool((rep.get("config") or {}).get("use_exposure", True))
                     al_res = align_heldout_chunk(
                         means_f, quats_f, ls_f, op_f, sh_f, T_sub, K_f, h_imgs, f_imgs,
                         sh_degree=sh_deg, backend=backend, surface_mode=surf_mode,
@@ -463,12 +463,19 @@ def run_diagnostics(
                 mean_raw = round(sum(r["raw_psnr"] for r in per_view) / len(per_view), 2)
                 mean_al = round(sum(r["aligned_psnr"] for r in per_view) / len(per_view), 2)
                 mean_gain = round(mean_al - mean_raw, 2)
+                rots_sorted = sorted(float(r["d_rot_deg"]) for r in per_view)
+                med_rot = rots_sorted[len(rots_sorted) // 2]
+                max_rot = rots_sorted[-1]
                 worst_top4 = sorted(per_view, key=lambda r: r["raw_psnr"])[:4]
                 op_mean = gauss_health.get("opacity_mean")
                 if op_mean is not None and op_mean < 0.08:
                     hint = "opacity_collapse"
                 elif mean_gain >= 1.0:
-                    hint = "pose_drift"
+                    hint = (
+                        "exposure_shift"
+                        if (use_exp_diag and med_rot < 0.15 and max_rot < 0.35)
+                        else "pose_drift"
+                    )
                 elif mean_raw < 17.5:
                     hint = "focal_or_underfit"
                 else:

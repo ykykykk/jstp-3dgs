@@ -31,6 +31,7 @@ from .features import (
     estimate_focal_from_fundamental_edges,
     estimate_fundamental_ransac,
     estimate_homography_inlier_ratio,
+    estimate_pure_rotation_ransac,
     match_rootsift_pairs_gpu,
 )
 from .tracks import (
@@ -756,6 +757,7 @@ class _LocalWorldMixin:
 
         poses_w2c: dict[int, Tensor] = {s0: T0_norm, s1: T1_norm}
         admitted = {s0, s1}
+        rot_bridge_depth: dict[int, int] = {s0: 0, s1: 0}
         admitted_history: list[tuple[int, Tensor]] = [
             (s0, F.normalize(feats[s0].global_desc.to(dev), dim=0)),
             (s1, F.normalize(feats[s1].global_desc.to(dev), dim=0)),
@@ -796,16 +798,27 @@ class _LocalWorldMixin:
                 pts3d_t, pts2d_t, wt, Ku, float(Ku[0, 0].item()), pnp_thresh_px=pnp_thresh_px, max_med_reproj_px=max_med_reproj_px, min_pnp_inl=min_pnp_inl, beam_width=self.cfg.beam_width, pnp_iters=self.cfg.pnp_iters, seed=self.cfg.seed + u * 31, retry_mode=retry_mode
             )
 
-        def _try_essential_chain(u: int) -> tuple[Tensor, float, int] | None:
+        def _try_essential_chain(u: int) -> tuple[Tensor, float, int, float] | None:
             T_eye = torch.eye(4, device=dev, dtype=torch.float32)
             Ku = _focal_for_view(images, u, f_cur, dev)
             eff_f = float(Ku[0, 0].item())
             pts3d_u, pts2d_u, _ = self._gather_pnp_correspondences(
                 u, admitted, sub_edges, track_bank, feats, images, dev, adj_edges=view_adj.get(u, ()), edge_kp_cache=edge_kp_cache
             )
+            # Estimate typical inter-camera step so Essential translation scaling never teleports across the scene
+            max_step_cap = 1.5 * ext
+            if len(admitted) >= 4:
+                cam_cs = torch.stack([-(poses_w2c[vid][:3, :3].t() @ poses_w2c[vid][:3, 3]) for vid in admitted], dim=0)
+                d_cc = torch.cdist(cam_cs, cam_cs)
+                d_cc.fill_diagonal_(1e9)
+                nn_step = float(d_cc.min(dim=-1).values.median().item())
+                if math.isfinite(nn_step) and nn_step > 1e-4:
+                    max_step_cap = max(0.35 * ext, min(2.0 * ext, 6.0 * nn_step))
+
             best_score, best_pack = -1.0, None
             min_ess_edge = 18 if max(w, h) < 160 else max(45, 2 * min_pnp_inl)
             min_tr_req = max(6, min_pnp_inl // 2)
+            min_ess_par = 0.0 if max(w, h) < 160 else 1.5
             for a, edge in view_adj.get(u, ()):
                 if a not in admitted or edge.F_mat is None or edge.num_inliers < min_ess_edge:
                     continue
@@ -813,44 +826,118 @@ class _LocalWorldMixin:
                 _, _, tr_a_xyz = track_bank.get_view_obs(a, device=dev)
                 if tr_a_xyz is None or tr_a_xyz.size(0) < 4:
                     _, tr_a_xyz, _ = track_bank.all_active(device=dev)
-                d_world = 3.0 * ext
+                d_world = 2.5 * ext
                 if tr_a_xyz is not None and tr_a_xyz.size(0) >= 4:
                     za = (tr_a_xyz @ Ta[:3, :3].t() + Ta[:3, 3])[:, 2]
                     if int((za > 0.05).sum().item()) >= 4:
-                        d_world = float(za[za > 0.05].median().item())
+                        d_world = max(0.4 * ext, min(6.0 * ext, float(za[za > 0.05].median().item())))
 
                 pa_px = (edge.pts_i_px if edge.i == a else edge.pts_j_px).to(dev)
                 pu_px = (edge.pts_j_px if edge.i == a else edge.pts_i_px).to(dev)
                 F_use = edge.F_mat.to(dev) if edge.i == a else edge.F_mat.to(dev).t()
                 T_rel, _, par_deg = decompose_essential_from_F(F_use, Ka, Ku, pa_px, pu_px)
-                if max(w, h) >= 160 and par_deg < 3.0:
+                if par_deg < min_ess_par:
                     continue
                 pts_r, ok_r = triangulate_points(
                     pixel_to_norm(pa_px, Ka), pixel_to_norm(pu_px, Ku), T_eye, T_rel, min_parallax_deg=0.5, max_reproj_norm=max_med_reproj_px / max(20.0, eff_f)
                 )
                 z_ok_r = ok_r & (pts_r[:, 2] > 0.05)
                 n_ok = int(z_ok_r.sum().item())
-                if n_ok < max(min_pnp_inl, int(0.50 * pa_px.size(0))):
+                if n_ok < max(min_pnp_inl, int(0.55 * pa_px.size(0))):
                     continue
                 d_rel = float(pts_r[z_ok_r, 2].median().item())
                 if d_rel > 0.05:
                     T_rel = T_rel.clone()
-                    T_rel[:3, 3] = T_rel[:3, 3] * max(0.05, min(20.0, d_world / d_rel))
+                    t_scale = max(0.05, min(20.0, d_world / d_rel))
+                    t_vec = T_rel[:3, 3] * t_scale
+                    t_norm = float(t_vec.norm().item())
+                    if t_norm > max_step_cap:
+                        t_vec = t_vec * (max_step_cap / max(1e-6, t_norm))
+                    T_rel[:3, 3] = t_vec
                 T_prop = T_rel @ Ta
                 if len(admitted) >= 12:
-                    if pts3d_u is None or pts2d_u is None or pts3d_u.size(0) < min_tr_req:
+                    has_strong_blind_bridge = (
+                        edge.num_inliers >= max(50, 2 * min_pnp_inl)
+                        and n_ok >= max(24, int(0.60 * pa_px.size(0)))
+                        and par_deg >= min_ess_par
+                    )
+                    if pts3d_u is not None and pts2d_u is not None and pts3d_u.size(0) >= min_tr_req:
+                        pc_chk = pts3d_u @ T_prop[:3, :3].t() + T_prop[:3, 3]
+                        uv_chk = eff_f * (pc_chk[:, :2] / pc_chk[:, 2].clamp_min(0.05).unsqueeze(-1)) + torch.stack((Ku[0, 2], Ku[1, 2]))
+                        if int(((pc_chk[:, 2] > 0.05) & ((uv_chk - pts2d_u).norm(dim=-1) < pnp_thresh_px)).sum().item()) < min_tr_req:
+                            continue
+                    elif not has_strong_blind_bridge:
                         continue
-                    pc_chk = pts3d_u @ T_prop[:3, :3].t() + T_prop[:3, 3]
-                    uv_chk = eff_f * (pc_chk[:, :2] / pc_chk[:, 2].clamp_min(0.05).unsqueeze(-1)) + torch.stack((Ku[0, 2], Ku[1, 2]))
-                    if int(((pc_chk[:, 2] > 0.05) & ((uv_chk - pts2d_u).norm(dim=-1) < pnp_thresh_px)).sum().item()) < min_tr_req:
-                        continue
+                    elif pts3d_u is not None and pts2d_u is not None and pts3d_u.size(0) >= 4:
+                        pc_chk = pts3d_u @ T_prop[:3, :3].t() + T_prop[:3, 3]
+                        uv_chk = eff_f * (pc_chk[:, :2] / pc_chk[:, 2].clamp_min(0.05).unsqueeze(-1)) + torch.stack((Ku[0, 2], Ku[1, 2]))
+                        n_chk = int(((pc_chk[:, 2] > 0.05) & ((uv_chk - pts2d_u).norm(dim=-1) < 2.5 * pnp_thresh_px)).sum().item())
+                        if n_chk < max(2, pts3d_u.size(0) // 3):
+                            continue
                 elif pts3d_u is not None and pts2d_u is not None and pts3d_u.size(0) >= min_pnp_inl:
                     pc_chk = pts3d_u @ T_prop[:3, :3].t() + T_prop[:3, 3]
                     uv_chk = eff_f * (pc_chk[:, :2] / pc_chk[:, 2].clamp_min(0.05).unsqueeze(-1)) + torch.stack((Ku[0, 2], Ku[1, 2]))
                     if int(((pc_chk[:, 2] > 0.05) & ((uv_chk - pts2d_u).norm(dim=-1) < pnp_thresh_px)).sum().item()) < max(4, min_pnp_inl // 2):
                         continue
-                if float(n_ok) > best_score:
-                    best_score, best_pack = float(n_ok), (T_prop, 1.5, n_ok)
+                score_e = float(n_ok) * min(max(0.5, float(par_deg)), 12.0)
+                if score_e > best_score:
+                    best_score, best_pack = score_e, (T_prop, 1.5, n_ok, score_e)
+            return best_pack
+
+        def _try_rotation_chain(u: int) -> tuple[Tensor, float, int, int, float] | None:
+            """Bridge 1-2 frame pure-rotation pans (hard-capped depth <= 2 so camera centers never collapse)."""
+            Ku = _focal_for_view(images, u, f_cur, dev)
+            eff_f = float(Ku[0, 0].item())
+            pts3d_u, pts2d_u, wt_u = self._gather_pnp_correspondences(
+                u, admitted, sub_edges, track_bank, feats, images, dev, adj_edges=view_adj.get(u, ()), edge_kp_cache=edge_kp_cache
+            )
+            min_edge_rot = 16 if tiny_scene else 40
+            rot_thresh_px = max(3.5, 0.014 * float(max(w, h))) if tiny_scene else max(8.0, 0.012 * float(max(w, h)))
+            nbrs_adm = sorted(
+                (
+                    (edge.num_inliers, a, edge)
+                    for a, edge in view_adj.get(u, ())
+                    if a in admitted and rot_bridge_depth.get(a, 0) < 2 and edge.num_inliers >= min_edge_rot
+                ),
+                key=lambda item: item[0],
+                reverse=True,
+            )
+            best_score, best_pack = -1.0, None
+            for _, a, edge in nbrs_adm[:6]:
+                Ka, Ta = _focal_for_view(images, a, f_cur, dev), poses_w2c[a].detach().to(dev)
+                pa_px = (edge.pts_i_px if edge.i == a else edge.pts_j_px).to(dev)
+                pu_px = (edge.pts_j_px if edge.i == a else edge.pts_i_px).to(dev)
+                min_rot_inl = max(12 if tiny_scene else 28, int(0.45 * pa_px.size(0)))
+                R_rel, _, n_rot, med_px_r = estimate_pure_rotation_ransac(
+                    pa_px, pu_px, Ka, Ku, edge.weights.to(dev),
+                    iters=128, thresh_px=rot_thresh_px, min_inliers=min_rot_inl, seed=self.cfg.seed + u * 53 + a,
+                )
+                if R_rel is None or n_rot < min_rot_inl:
+                    continue
+                ang_deg = math.degrees(math.acos(max(-1.0, min(1.0, (float(torch.trace(R_rel).item()) - 1.0) * 0.5))))
+                if ang_deg > 48.0:
+                    continue
+                T_prop = se3_from_rt(R_rel @ Ta[:3, :3], R_rel @ Ta[:3, 3])
+                new_depth = rot_bridge_depth.get(a, 0) + 1
+                if pts3d_u is not None and pts2d_u is not None and wt_u is not None and pts3d_u.size(0) >= 6:
+                    pts2d_n = pixel_to_norm(pts2d_u, Ku)
+                    pc0 = pts3d_u @ T_prop[:3, :3].t() + T_prop[:3, 3]
+                    uv0 = eff_f * (pc0[:, :2] / pc0[:, 2].clamp_min(0.05).unsqueeze(-1)) + torch.stack((Ku[0, 2], Ku[1, 2]))
+                    inl0 = (pc0[:, 2] > 0.05) & ((uv0 - pts2d_u).norm(dim=-1) < 3.0 * pnp_thresh_px)
+                    n_inl0 = int(inl0.sum().item())
+                    if pts3d_u.size(0) >= 8 and n_inl0 < max(3, int(0.25 * pts3d_u.size(0))):
+                        continue
+                    if n_inl0 >= 6:
+                        T_ref = lm_refine_pose_single(
+                            T_prop, pts3d_u[inl0], pts2d_n[inl0], wt_u[inl0],
+                            huber_delta=pnp_thresh_px / max(20.0, eff_f), max_iters=10,
+                        )
+                        dR_chk = T_ref[:3, :3] @ T_prop[:3, :3].t()
+                        if math.degrees(math.acos(max(-1.0, min(1.0, (float(torch.trace(dR_chk).item()) - 1.0) * 0.5)))) < 15.0:
+                            T_prop = T_ref
+                score_r = float(n_rot) / max(1.0, med_px_r)
+                if score_r > best_score:
+                    best_score, best_pack = score_r, (T_prop, med_px_r, n_rot, new_depth, score_r)
             return best_pack
 
         def _admit_and_triangulate_wave(wave_items: list[tuple[int, Tensor, str, float, int, int]]) -> list[int]:
@@ -858,6 +945,8 @@ class _LocalWorldMixin:
             for u_pick, T_pick, status_tag, med_px, n_inl, n_beams in wave_items:
                 poses_w2c[u_pick] = T_pick.detach()
                 admitted.add(u_pick)
+                if not status_tag.startswith("admitted_rot_bridge"):
+                    rot_bridge_depth[u_pick] = 0
                 if u_pick in pending:
                     pending.remove(u_pick)
                 wave_vids.append(u_pick)
@@ -869,7 +958,8 @@ class _LocalWorldMixin:
 
                 Ku = _focal_for_view(images, u_pick, f_cur, dev)
                 tri_reproj_norm = tri_max_reproj_px / max(20.0, float(Ku[0, 0].item()))
-                obs_reproj_px = max(4.0, pnp_thresh_px)
+                obs_reproj_px = max(8.0, 1.8 * pnp_thresh_px) if status_tag.startswith("admitted_rot_bridge") else max(4.0, pnp_thresh_px)
+                is_bridge_view = status_tag.startswith("admitted_essential") or status_tag.startswith("admitted_rot_bridge")
                 d_u_norm = _get_desc_norm(u_pick)
 
                 for a, edge in view_adj.get(u_pick, ()):
@@ -922,8 +1012,14 @@ class _LocalWorldMixin:
                         pa_sub, pu_sub = pa_px, pu_px
                         idx_a_sub = idx_u_sub = None
 
+                    sparse_endpoint = (
+                        is_bridge_view
+                        or len(track_bank.view_to_tracks.get(a, ())) < 48
+                        or len(track_bank.view_to_tracks.get(u_pick, ())) < 48
+                    )
+                    tri_min_par = 0.8 if sparse_endpoint else 1.5
                     pts_new, ok_new = triangulate_points(
-                        pixel_to_norm(pa_sub, Ka), pixel_to_norm(pu_sub, Ku), poses_w2c[a].detach(), T_pick.detach(), min_parallax_deg=1.5, max_reproj_norm=tri_reproj_norm
+                        pixel_to_norm(pa_sub, Ka), pixel_to_norm(pu_sub, Ku), poses_w2c[a].detach(), T_pick.detach(), min_parallax_deg=tri_min_par, max_reproj_norm=tri_reproj_norm
                     )
                     ok_new = ok_new & (pts_new.norm(dim=-1) < 12.0 * ext)
                     if not ok_new.any():
@@ -1040,12 +1136,33 @@ class _LocalWorldMixin:
                 score_u, u_p, T_p, st, ni, nb = reserved_cands[0]
                 chosen_wave.append((u_p, T_p, st, float(ni) / max(1e-6, score_u), ni, nb))
             else:
+                # Rank fallback candidates by strongest F-edge connection to admitted views
+                fb_scored = []
+                for u_c in pending:
+                    max_e = max((e.num_inliers for a, e in view_adj.get(u_c, ()) if a in admitted), default=0)
+                    if max_e > 0:
+                        fb_scored.append((max_e, u_c))
+                fb_scored.sort(reverse=True)
+                fb_cands = [u_c for _, u_c in fb_scored[:16]] or frontier_u[:8]
+
                 ess_picked = None
-                for u in frontier_u[:4]:
+                best_ess_score = -1.0
+                for u in fb_cands:
                     ec = _try_essential_chain(u)
-                    if ec is not None:
+                    if ec is not None and ec[3] > best_ess_score:
+                        best_ess_score = ec[3]
                         ess_picked = (u, ec[0], "admitted_essential", ec[1], ec[2], 1)
-                        break
+                if ess_picked is None:
+                    best_rot_score = -1.0
+                    best_rot_depth = 1
+                    for u in fb_cands:
+                        rc = _try_rotation_chain(u)
+                        if rc is not None and rc[4] > best_rot_score:
+                            best_rot_score = rc[4]
+                            best_rot_depth = rc[3]
+                            ess_picked = (u, rc[0], "admitted_rot_bridge", rc[1], rc[2], 1)
+                    if ess_picked is not None:
+                        rot_bridge_depth[ess_picked[0]] = best_rot_depth
                 if ess_picked is None:
                     break
                 chosen_wave.append(ess_picked)

@@ -194,14 +194,14 @@ def compute_auto_profile(
 
 
 def configure_torch_backends(profile: AutoComputeProfile) -> None:
-    """Enable TF32 and cuDNN autotuner on Ampere+ GPUs without altering CPU behavior."""
+    """Enable TF32 on Ampere+ GPUs while keeping cuDNN benchmark off (avoids 12+ GB workspace bloat on 1D DoG blurs)."""
     global _TF32_CONFIGURED
     if profile.device_type != "cuda" or not profile.use_tf32:
         return
     try:
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
-        torch.backends.cudnn.benchmark = True
+        torch.backends.cudnn.benchmark = False
         if not _TF32_CONFIGURED:
             torch.set_float32_matmul_precision("high")
             _TF32_CONFIGURED = True

@@ -17,6 +17,7 @@ from ..sfm import (
     build_scene_bow_tfidf_sim,
     estimate_focal_from_fundamental_edges,
     estimate_fundamental_ransac,
+    estimate_pure_rotation_ransac,
     export_track_anchors,
     extract_rootsift_keypoints_batch,
     fuse_cross_world_edges,
@@ -93,6 +94,20 @@ def test_rootsift_bow_fransac_and_kruppa(dev: torch.device) -> None:
         edges[(0, ei + 1)] = _PairEdge(0, ei + 1, uv1[inl], uv2[inl], p1[inl], p2[inl], torch.ones(n_inl, device=dev), [], F_mat=F_mat, num_inliers=n_inl, homography_ratio=0.3)
     f_est, _ = estimate_focal_from_fundamental_edges(edges, w, h, dev=dev)
     assert abs(f_est - fx_gt) / fx_gt < 0.08, f"Kruppa focal off: est={f_est} gt={fx_gt}"
+
+    # Pure-rotation Kabsch RANSAC with 20% gross outliers (zero translation pan)
+    R_pan = rodrigues_to_mat(torch.tensor([0.05, 0.42, -0.03], device=dev))
+    pc_pan = pts3d @ R_pan.t()
+    uv_pan1 = (pts3d[:, :2] / pts3d[:, 2:3]) * fx_gt + torch.tensor([400.0, 300.0], device=dev)
+    uv_pan2 = (pc_pan[:, :2] / pc_pan[:, 2:3]) * fx_gt + torch.tensor([400.0, 300.0], device=dev)
+    uv_pan2_noisy = uv_pan2.clone()
+    uv_pan2_noisy[:24] += torch.tensor([180.0, -140.0], device=dev)  # 20% gross outliers
+    R_rec, inl_r, n_inr, med_err_r = estimate_pure_rotation_ransac(
+        uv_pan1, uv_pan2_noisy, K, K, iters=128, thresh_px=4.0, min_inliers=40, seed=77
+    )
+    assert R_rec is not None and n_inr >= 90 and med_err_r < 0.5
+    rot_err_deg = math.degrees(math.acos(max(-1.0, min(1.0, (float(torch.trace(R_rec @ R_pan.t()).item()) - 1.0) * 0.5))))
+    assert rot_err_deg < 0.1, f"Pure-rotation RANSAC angle error too high: {rot_err_deg}"
 
 
 def test_lm_schur_ba_focal_and_distortion(dev: torch.device) -> None:

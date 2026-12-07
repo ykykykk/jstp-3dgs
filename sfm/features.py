@@ -69,10 +69,12 @@ def _gauss_blur_b1hw(img: Tensor, sigma: float) -> Tensor:
     h, w = img.shape[-2], img.shape[-1]
     pad_w = min(r, max(0, w - 1))
     pad_h = min(r, max(0, h - 1))
-    x = F.pad(img, (r, r, 0, 0), mode="reflect" if pad_w >= r else "replicate")
-    x = F.conv2d(x, k.view(1, 1, 1, -1))
-    x = F.pad(x, (0, 0, r, r), mode="reflect" if pad_h >= r else "replicate")
-    return F.conv2d(x, k.view(1, 1, -1, 1))
+    # Disable cuDNN autotuner on separable 1D blurs (cuDNN benchmark can allocate >12 GB workspace on 1080p!)
+    with torch.backends.cudnn.flags(benchmark=False):
+        x = F.pad(img, (r, r, 0, 0), mode="reflect" if pad_w >= r else "replicate")
+        x = F.conv2d(x, k.view(1, 1, 1, -1))
+        x = F.pad(x, (0, 0, r, r), mode="reflect" if pad_h >= r else "replicate")
+        return F.conv2d(x, k.view(1, 1, -1, 1))
 
 
 def _build_sift_spatial_basis(device: torch.device) -> Tensor:
@@ -1074,6 +1076,110 @@ def decompose_essential_from_F(
         best_par = float(torch.acos(cos_p).median().item() * (180.0 / math.pi))
         best_ok = ok_full
     return best_T, best_ok, best_par
+
+
+@torch.no_grad()
+def estimate_pure_rotation_ransac(
+    pts1_px: Tensor,
+    pts2_px: Tensor,
+    K1: Tensor,
+    K2: Tensor,
+    weights: Tensor | None = None,
+    *,
+    iters: int = 128,
+    thresh_px: float = 8.0,
+    min_inliers: int = 20,
+    seed: int = 42,
+) -> tuple[Tensor | None, Tensor, int, float]:
+    """Calibrated 3-pt Kabsch (Procrustes) RANSAC recovering exact relative SO(3) R_21 for pure-rotation pans.
+
+    Immune to zero-translation singularity of E/F decomposition when handheld cameras pivot around corners.
+    """
+    n, dev = pts1_px.size(0), pts1_px.device
+    if n < max(3, min_inliers):
+        return None, torch.zeros(n, dtype=torch.bool, device=dev), 0, 1e6
+
+    K1d = K1.to(dev, dtype=torch.float64)
+    K2d = K2.to(dev, dtype=torch.float64)
+    p1d, p2d = pts1_px.to(dev, dtype=torch.float64), pts2_px.to(dev, dtype=torch.float64)
+    ones = torch.ones((n, 1), device=dev, dtype=torch.float64)
+    r1 = F.normalize(
+        torch.cat(
+            (
+                ((p1d[:, 0] - K1d[0, 2]) / K1d[0, 0].clamp_min(1e-6)).unsqueeze(-1),
+                ((p1d[:, 1] - K1d[1, 2]) / K1d[1, 1].clamp_min(1e-6)).unsqueeze(-1),
+                ones,
+            ),
+            dim=-1,
+        ),
+        dim=-1,
+    )
+    r2 = F.normalize(
+        torch.cat(
+            (
+                ((p2d[:, 0] - K2d[0, 2]) / K2d[0, 0].clamp_min(1e-6)).unsqueeze(-1),
+                ((p2d[:, 1] - K2d[1, 2]) / K2d[1, 1].clamp_min(1e-6)).unsqueeze(-1),
+                ones,
+            ),
+            dim=-1,
+        ),
+        dim=-1,
+    )
+
+    w = torch.ones(n, device=dev, dtype=torch.float64) if weights is None else weights.to(dev, dtype=torch.float64).clamp_min(1e-4)
+    gen = torch.Generator(device=dev).manual_seed(seed)
+    idx = torch.multinomial((w / w.sum()).float().expand(iters, -1), 3, replacement=False, generator=gen)
+
+    H = torch.bmm(r2[idx].transpose(1, 2), r1[idx])  # [B, 3, 3]
+    U, _, Vh = torch.linalg.svd(H)
+    R_cands = torch.bmm(U, Vh)
+    neg = torch.linalg.det(R_cands) < 0
+    if neg.any():
+        U_fix = U.clone()
+        U_fix[neg, :, 2] *= -1.0
+        R_cands = torch.bmm(U_fix, Vh)
+
+    fx2, fy2, cx2, cy2 = K2d[0, 0], K2d[1, 1], K2d[0, 2], K2d[1, 2]
+    t_px = float(max(1.0, thresh_px))
+    t2 = t_px * t_px
+
+    p2_rot = torch.einsum("bij,nj->bni", R_cands, r1)
+    z_ok = p2_rot[..., 2] > 0.05
+    z_s = p2_rot[..., 2].clamp_min(0.05)
+    u2_p = fx2 * (p2_rot[..., 0] / z_s) + cx2
+    v2_p = fy2 * (p2_rot[..., 1] / z_s) + cy2
+    err2 = (u2_p - p2d[:, 0].unsqueeze(0)).square() + (v2_p - p2d[:, 1].unsqueeze(0)).square()
+    msac = ((1.0 - err2 / t2).clamp_min(0.0) * z_ok.double() * w.unsqueeze(0)).sum(dim=-1)
+    best_b = int(msac.argmax().item())
+    R_best = R_cands[best_b]
+    inl = z_ok[best_b] & (err2[best_b] < t2)
+
+    for _ in range(2):
+        if int(inl.sum().item()) < max(3, min_inliers):
+            break
+        w_in = w[inl]
+        H_ref = (r2[inl] * w_in.unsqueeze(-1)).t() @ r1[inl]
+        Ur, _, Vhr = torch.linalg.svd(H_ref)
+        Rr = Ur @ Vhr
+        if float(torch.linalg.det(Rr).item()) < 0.0:
+            Ur = torch.cat((Ur[:, :2], -Ur[:, 2:3]), dim=1)
+            Rr = Ur @ Vhr
+        p_r = r1 @ Rr.t()
+        z_r = p_r[:, 2] > 0.05
+        zs_r = p_r[:, 2].clamp_min(0.05)
+        e2_r = (fx2 * (p_r[:, 0] / zs_r) + cx2 - p2d[:, 0]).square() + (fy2 * (p_r[:, 1] / zs_r) + cy2 - p2d[:, 1]).square()
+        inl_r = z_r & (e2_r < t2)
+        if int(inl_r.sum().item()) >= int(inl.sum().item()):
+            R_best, inl = Rr, inl_r
+
+    n_inl = int(inl.sum().item())
+    if n_inl < min_inliers:
+        return None, torch.zeros(n, dtype=torch.bool, device=dev), 0, 1e6
+    p_fin = r1 @ R_best.t()
+    zs_f = p_fin[:, 2].clamp_min(0.05)
+    err_f = torch.sqrt((fx2 * (p_fin[:, 0] / zs_f) + cx2 - p2d[:, 0]).square() + (fy2 * (p_fin[:, 1] / zs_f) + cy2 - p2d[:, 1]).square())
+    med_err = float(err_f[inl].median().item())
+    return R_best.float().detach(), inl, n_inl, med_err
 
 
 @torch.no_grad()
