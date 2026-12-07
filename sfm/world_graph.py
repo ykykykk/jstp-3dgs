@@ -1595,7 +1595,7 @@ class WorldGraphAligner:
         for li in order_loc:
             vi = admitted_sorted[li]
             wi_s = world_sets.get(vi)
-            valid_dir = cos_mat[li] > 0.35
+            valid_dir = cos_mat[li] > 0.15
             valid_dir[li] = False
             far_t = (idx_t - vi).abs() > 25
             if wi_s is not None:
@@ -1605,7 +1605,7 @@ class WorldGraphAligner:
                 mask = valid_dir & far_t
             if not mask.any():
                 continue
-            cost = torch.where(mask, d2_mat[li] / (cos_mat[li].clamp_min(0.35).square()), torch.full_like(d2_mat[li], 1e30))
+            cost = torch.where(mask, d2_mat[li] / (cos_mat[li].clamp_min(0.15).square()), torch.full_like(d2_mat[li], 1e30))
             k_take = min(k_spatial * 2, int(mask.sum().item()))
             top_locs = torch.topk(cost, k=k_take, largest=False).indices.tolist()
             added_for_i = 0
@@ -1790,6 +1790,49 @@ class WorldGraphAligner:
                 )
                 n_added += 1
         return n_added
+
+    @torch.no_grad()
+    def _polish_outlier_cameras_pnp(
+        self,
+        global_poses: dict[int, Tensor],
+        global_tracks: TrackBank,
+        admitted_sorted: list[int],
+        K_fn: Callable[[int], Tensor],
+        *,
+        anchor_view: int,
+        reproj_trigger_px: float = 1.8,
+        dev: torch.device,
+    ) -> int:
+        """Snap any camera stuck in a Cauchy/Huber local minimum (e.g. oblique return strips) via per-camera 6-DoF LM."""
+        n_fixed = 0
+        for vid in admitted_sorted:
+            if vid == anchor_view or vid not in global_poses:
+                continue
+            tids, pxs, xyzs = global_tracks.get_view_obs(vid, device=dev)
+            if pxs is None or xyzs is None or pxs.size(0) < 8:
+                continue
+            K_v = K_fn(vid).to(dev, dtype=torch.float32)
+            eff_f = max(20.0, float(K_v[0, 0].item()))
+            T0 = global_poses[vid].to(dev, dtype=torch.float32)
+            pc0 = xyzs @ T0[:3, :3].t() + T0[:3, 3]
+            z0 = pc0[:, 2]
+            uv0 = torch.stack((K_v[0, 0] * (pc0[:, 0] / z0.clamp_min(0.05)) + K_v[0, 2], K_v[1, 1] * (pc0[:, 1] / z0.clamp_min(0.05)) + K_v[1, 2]), dim=-1)
+            r0 = float(torch.where(z0 > 0.05, (uv0 - pxs).norm(dim=-1), torch.full_like(z0, 1e4)).median().item())
+            if r0 <= float(reproj_trigger_px):
+                continue
+            uv_n = pixel_to_norm(pxs, K_v)
+            T1 = lm_refine_pose_single(T0, xyzs, uv_n, huber_delta=20.0 / eff_f, max_iters=18)
+            T2 = lm_refine_pose_single(T1, xyzs, uv_n, huber_delta=3.0 / eff_f, max_iters=18)
+            pc2 = xyzs @ T2[:3, :3].t() + T2[:3, 3]
+            z2 = pc2[:, 2]
+            uv2 = torch.stack((K_v[0, 0] * (pc2[:, 0] / z2.clamp_min(0.05)) + K_v[0, 2], K_v[1, 1] * (pc2[:, 1] / z2.clamp_min(0.05)) + K_v[1, 2]), dim=-1)
+            r2 = float(torch.where(z2 > 0.05, (uv2 - pxs).norm(dim=-1), torch.full_like(z2, 1e4)).median().item())
+            if math.isfinite(r2) and r2 < 0.85 * r0:
+                global_poses[vid] = T2.detach()
+                n_fixed += 1
+        if n_fixed > 0:
+            print(f"[Stage 2/3 OutlierCamPolish] snapped {n_fixed} lagging cameras to sub-pixel track alignment", flush=True)
+        return n_fixed
 
     def align_and_initialize(
         self,
@@ -2246,6 +2289,13 @@ class WorldGraphAligner:
         global_tracks._view_obs_cache.clear()
         global_tracks._all_active_cache = None
 
+        n_snapped1 = self._polish_outlier_cameras_pnp(
+            global_poses, global_tracks, admitted_sorted,
+            lambda vid: _focal_for_view(images, vid, use_f_override, dev),
+            anchor_view=anchor_v0, reproj_trigger_px=1.8, dev=dev,
+        )
+        if n_snapped1 > 0:
+            global_tracks._view_obs_cache.clear()
         f_scale_box_mid: list[float] = []
         t_ba_mid = perf_counter()
         f_before_bam = use_f_override if use_f_override is not None else calibrated_focal
@@ -2361,6 +2411,11 @@ class WorldGraphAligner:
             if dev.type == "cuda":
                 torch.cuda.empty_cache()
 
+        self._polish_outlier_cameras_pnp(
+            global_poses, global_tracks, admitted_sorted,
+            lambda vid: _focal_for_view(images, vid, use_f_override, dev),
+            anchor_view=anchor_v0, reproj_trigger_px=1.5, dev=dev,
+        )
         retriangulate_tracks(global_tracks, global_poses, lambda vid: _focal_for_view(images, vid, use_f_override, dev), min_parallax_deg=0.8, max_reproj_px=max(2.8, 0.004 * float(images.width)), max_rad=12.0 * ext, device=dev)
         global_tracks._view_obs_cache.clear()
         global_tracks._all_active_cache = None
