@@ -1,4 +1,4 @@
-"""SceneTrainer: sync-free GPU 3DGS trainer with geometry-locked cameras (zero pose_drift) & unified JSTP-MCMC."""
+"""SceneTrainer: sync-free GPU 2DGS/3DGS trainer with geometry-locked cameras & adaptive MCMC growth."""
 from contextlib import contextmanager
 import copy
 from dataclasses import dataclass, field
@@ -165,7 +165,7 @@ class SceneTrainer:
         else:
             train_views, heldout_views = list(admitted_views), []
 
-        # §6.7 Measured factual view-transition weights
+        # Scale-equivariant view-transition sampling weights
         with torch.no_grad():
             poses_tr = torch.stack([field.view_pose_w2c(i) for i in train_views], dim=0)
             cam_cs_tr = -torch.einsum("nji,nj->ni", poses_tr[:, :3, :3].float(), poses_tr[:, :3, 3].float())

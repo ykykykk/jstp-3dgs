@@ -5,7 +5,9 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "jstp_3dgs"
 version = "2.3.1"
-description = "JSTP-native zero-COLMAP, zero-3D-GT 2DGS/3DGS + Isaac Sim Mesh & ArUco Metric Calibration Pipeline"
+description = "Zero-COLMAP, zero-pretrained-weights pure-geometry 2DGS/3DGS + Isaac Sim Real-to-Sim & ArUco Metric Calibration Pipeline"
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = [
     "torch>=2.1",
@@ -13,5 +15,36 @@ dependencies = [
     "pillow>=10.0",
 ]
 
-[tool.setuptools.packages.find]
-include = ["jstp_3dgs*"]
+[project.optional-dependencies]
+cuda = ["gsplat>=1.4"]
+mesh = ["open3d>=0.18", "trimesh>=4.0"]
+aruco = ["opencv-contrib-python-headless>=4.8"]
+viewer = ["viser>=0.2", "nerfview>=0.1", "imageio>=2.31", "imageio-ffmpeg>=0.5"]
+all = [
+    "gsplat>=1.4",
+    "open3d>=0.18",
+    "trimesh>=4.0",
+    "opencv-contrib-python-headless>=4.8",
+    "viser>=0.2",
+    "nerfview>=0.1",
+    "imageio>=2.31",
+    "imageio-ffmpeg>=0.5",
+]
+
+[project.scripts]
+jstp-3dgs = "jstp_3dgs.cli:main"
+
+[tool.setuptools]
+packages = [
+    "jstp_3dgs",
+    "jstp_3dgs.core",
+    "jstp_3dgs.eval",
+    "jstp_3dgs.field",
+    "jstp_3dgs.mesh",
+    "jstp_3dgs.sfm",
+    "jstp_3dgs.tests",
+    "jstp_3dgs.train",
+]
+
+[tool.setuptools.package-dir]
+jstp_3dgs = "."

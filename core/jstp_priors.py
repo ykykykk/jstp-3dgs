@@ -1,11 +1,11 @@
-"""Focused, empirically verified JSTP first-principles priors for pose-free 3DGS.
+"""Lightweight geometric & training priors for pose-free 2DGS/3DGS reconstruction.
 
-Retains only active, non-redundant JSTP principles:
+Retains five empirically verified training heuristics and geometric guards:
   - Scale-equivariant scene calibration (`SceneScaleCalibration`)
-  - §6.8 H4 empirical view-transition weighting (`measured_view_transition_weights`)
+  - Empirical view-transition sampling weights (`measured_view_transition_weights`)
   - Flat-disk-preserving needle aspect suppression (`needle_aspect_penalty`)
-  - §10.7 H9 conditional near-camera floater suppression (`near_camera_floater_penalty`)
-  - Position vs. appearance conflict attribution (`classify_conflict_signals`)
+  - Near-camera floater opacity suppression (`near_camera_floater_penalty`)
+  - Multi-view position vs. appearance gradient conflict attribution (`classify_conflict_signals`)
 """
 import math
 
@@ -24,7 +24,7 @@ def measured_view_transition_weights(
     floor: float = 1.0,
     chunk_size: int = 512,
 ) -> Tensor:
-    """JSTP §6.8 H4: strictly scale-equivariant weighting from actual view baselines & image diffs."""
+    """Scale-equivariant view sampling weights from nearest-neighbor baselines and thumbnail image diffs."""
     if max_weight < floor or floor <= 0.0:
         raise ValueError("Require 0 < floor <= max_weight")
     v = poses_w2c.size(0)
@@ -137,7 +137,7 @@ def near_camera_floater_penalty(
     *,
     near_radius: float = 0.15,
 ) -> Tensor:
-    """JSTP §10.7 H9: sync-free conditional negative suppression `-log(1 - P(floater))` inside near-plane danger zone."""
+    """Sync-free near-camera opacity suppression `-log(1 - P(floater))` inside the near-plane danger zone."""
     if depths_cam.numel() == 0 or near_radius <= 0.0:
         return depths_cam.new_zeros(())
     vis_m = visible_mask & torch.isfinite(depths_cam)
@@ -159,7 +159,7 @@ def classify_conflict_signals(
     pos_grad_thresh: float = 2.0e-4,
     conflict_thresh: float = 0.35,
 ) -> dict[str, Tensor]:
-    """JSTP multi-view gradient conflict attribution separating geometric blur from appearance-only specular shift."""
+    """Multi-view gradient conflict attribution separating geometric blur from appearance-only specular shift."""
     cnt = vis_counts.clamp_min(1.0)
     avg_pos_vec = pos_vec_acc.norm(dim=-1) / cnt
     avg_pos_abs = pos_abs_acc / cnt

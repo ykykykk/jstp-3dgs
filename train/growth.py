@@ -1,4 +1,4 @@
-"""Unified JSTP conflict-attribution + 3DGS-MCMC binomial relocation, surfel-safe needle splitting & Adam preservation."""
+"""Unified gradient conflict-attribution + 3DGS-MCMC binomial relocation, surfel-safe needle splitting & Adam preservation."""
 import math
 
 import torch
@@ -191,7 +191,7 @@ def apply_unified_growth_step(
     max_radii_px: Tensor | None = None,
     split_rad_px: float = 5.0,
 ) -> dict[str, int]:
-    """Unified JSTP conflict-attribution + error-driven adaptive 2DGS/3DGS growth, surfel-safe needle split & Adam preservation."""
+    """Unified gradient conflict-attribution + error-driven adaptive 2DGS/3DGS growth, surfel-safe needle split & Adam preservation."""
     signals = classify_conflict_signals(
         pos_vec_acc, pos_abs_acc, sh_vec_acc, sh_abs_acc, vis_counts,
         pos_grad_thresh=pos_grad_thresh, conflict_thresh=app_conflict_thresh,

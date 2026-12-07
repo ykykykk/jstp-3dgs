@@ -1,4 +1,4 @@
-"""Renderer autograd/parity, unified JSTP-MCMC growth, geometry-locked SceneTrainer & Halo Sync SpatialBlockEngine."""
+"""Renderer autograd/parity, unified adaptive MCMC growth, geometry-locked SceneTrainer & Halo Sync SpatialBlockEngine."""
 from pathlib import Path
 import tempfile
 

@@ -48,7 +48,7 @@ class JSTP3DGSConfig:
     max_gaussians: int = 250_000
     use_exposure: bool = False
 
-    # Stage 3 training, JSTP conflict attribution, 2DGS geometric priors & adaptive growth
+    # Stage 3 training, multi-view gradient conflict attribution, 2DGS geometric priors & adaptive growth
     consolidation_steps: int = 2500
     adc_interval: int = 100
     adc_until_step: int = 1600

@@ -1,4 +1,4 @@
-"""Photometric, surfel-friendly JSTP regularization, context-halo concatenation, and 2D-3D track anchor losses."""
+"""Photometric, surfel-friendly geometric regularization, context-halo concatenation, and 2D-3D track anchor losses."""
 import math
 
 import torch

@@ -170,7 +170,7 @@ def test_jstp_priors_surfel_needle_and_conflict(dev: torch.device) -> None:
     fl_far = float(near_camera_floater_penalty(torch.tensor([1.5, 2.5, 3.0], device=dev), vis, op, near_radius=0.20).item())
     assert fl_near > 0.5 and fl_far < 1e-4
 
-    # JSTP conflict attribution separates geometric blur from appearance-only conflict
+    # Multi-view gradient conflict attribution separates geometric blur from appearance-only conflict
     vis_c = torch.tensor([10.0, 10.0], device=dev)
     pos_vec = torch.tensor([[0.0001, 0.0], [0.0002, 0.0]], device=dev)
     pos_abs = torch.tensor([0.0005, 0.008], device=dev)   # 0: low pos grad, 1: high pos grad

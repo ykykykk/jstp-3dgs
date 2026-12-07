@@ -784,7 +784,7 @@ def cmd_calibrate_aruco(args: argparse.Namespace) -> None:
 
 
 def main(argv=None) -> None:
-    p = argparse.ArgumentParser(prog="jstp_3dgs", description="JSTP-native zero-COLMAP 3DGS")
+    p = argparse.ArgumentParser(prog="jstp_3dgs", description="Zero-COLMAP pure-geometry 2DGS/3DGS + Isaac Sim Real-to-Sim pipeline")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pv = sub.add_parser("verify", help="Run mathematical & architectural invariant suite (CPU or CUDA)")
