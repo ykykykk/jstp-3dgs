@@ -560,6 +560,100 @@ def test_native_res_tiled_parity_and_camera_lock(dev: torch.device) -> None:
     assert tr._resolve_freeze_cameras(None, 2.50, max_img_side=960) is False
 
 
+def test_v31_frustum_cull_ssim_and_area_split(dev: torch.device) -> None:
+    import math
+    from ..field.explicit import ExplicitGaussianField
+    from ..train.growth import _split_explicit_along_major
+    from ..train.renderer import render_gaussians, ssim_score_batch
+
+    # 1. Frustum culling in ExplicitGaussianField.render_attributes_for_views: forward & backward parity
+    torch.manual_seed(311)
+    n_vis, n_far = 60, 140
+    m_vis = torch.randn(n_vis, 3, device=dev) * 0.25 + torch.tensor([0.0, 0.0, 3.0], device=dev)
+    m_far = torch.randn(n_far, 3, device=dev) * 0.5 + torch.tensor([40.0, 0.0, -5.0], device=dev)
+    means0 = torch.cat((m_vis, m_far), dim=0)
+    quats0 = torch.nn.functional.normalize(torch.randn(n_vis + n_far, 4, device=dev), dim=-1)
+    ls0 = torch.full((n_vis + n_far, 3), -3.0, device=dev)
+    op0 = torch.full((n_vis + n_far, 1), 1.0, device=dev)
+    dc0 = torch.randn(n_vis + n_far, 1, 3, device=dev) * 0.3
+    rest0 = torch.randn(n_vis + n_far, 3, 3, device=dev) * 0.05
+
+    f_full = ExplicitGaussianField(means0, quats0, ls0, op0, dc0, num_views=1, init_focal=90.0, sh_degree=1, sh_rest=rest0)
+    f_cull = ExplicitGaussianField(means0, quats0, ls0, op0, dc0, num_views=1, init_focal=90.0, sh_degree=1, sh_rest=rest0)
+    T = torch.eye(4, device=dev)
+    W, H = 64, 48
+    K = torch.tensor([[90.0, 0.0, 32.0], [0.0, 90.0, 24.0], [0.0, 0.0, 1.0]], device=dev)
+    smode = "2dgs" if dev.type == "cuda" else "3dgs"
+
+    m_a, q_a, ls_a, op_a, sh_a = f_full.render_attributes(sh_degree_override=1)
+    o_full = render_gaussians(m_a, q_a, ls_a, op_a, sh_a, T, K, W, H, sh_degree=1, surface_mode=smode, packed=True)
+    (o_full.rgb ** 2).mean().backward()
+
+    a_idx, m_c, q_c, ls_c, op_c, sh_c = f_cull.render_attributes_for_views(
+        T, K, W, H, sh_degree_override=1, frustum_cull_min_n=1,
+    )
+    assert a_idx is not None and int(a_idx.numel()) == n_vis, f"expected {n_vis} active splats, got {a_idx}"
+    o_cull = render_gaussians(m_c, q_c, ls_c, op_c, sh_c, T, K, W, H, sh_degree=1, surface_mode=smode, packed=True)
+    (o_cull.rgb ** 2).mean().backward()
+
+    rgb_err = float((o_full.rgb.detach() - o_cull.rgb.detach()).abs().max().item())
+    grad_err = float((f_full.means.grad[:n_vis] - f_cull.means.grad[:n_vis]).abs().max().item())
+    assert rgb_err < 1e-4, f"frustum-culled forward RGB mismatch: {rgb_err}"
+    assert grad_err < 1e-4, f"frustum-culled backward grad mismatch: {grad_err}"
+    assert float(f_cull.means.grad[n_vis:].abs().max().item()) == 0.0
+
+    # 2. Fast batched separable 15-ch SSIM matches explicit 2D Gaussian conv2d SSIM (< 1e-5)
+    x = torch.rand(2, 48, 64, 3, device=dev)
+    y = (x + 0.15 * torch.randn_like(x)).clamp(0.0, 1.0)
+    ws = 11
+    ssim_fast = ssim_score_batch(x, y, window_size=ws)
+    coords = torch.arange(ws, device=dev, dtype=torch.float32) - ws // 2
+    g1 = torch.exp(-(coords ** 2) / (2.0 * 1.5 ** 2))
+    g1 = g1 / g1.sum()
+    k2 = (g1[:, None] * g1[None, :]).view(1, 1, ws, ws).expand(3, 1, ws, ws).contiguous()
+    pad = ws // 2
+    xp, yp = x.permute(0, 3, 1, 2), y.permute(0, 3, 1, 2)
+    mu_x = torch.nn.functional.conv2d(xp, k2, padding=pad, groups=3)
+    mu_y = torch.nn.functional.conv2d(yp, k2, padding=pad, groups=3)
+    sx2 = torch.nn.functional.conv2d(xp * xp, k2, padding=pad, groups=3) - mu_x * mu_x
+    sy2 = torch.nn.functional.conv2d(yp * yp, k2, padding=pad, groups=3) - mu_y * mu_y
+    sxy = torch.nn.functional.conv2d(xp * yp, k2, padding=pad, groups=3) - mu_x * mu_y
+    c1, c2 = 0.01 ** 2, 0.03 ** 2
+    ssim_ref = (((2.0 * mu_x * mu_y + c1) * (2.0 * sxy + c2)) / ((mu_x * mu_x + mu_y * mu_y + c1) * (sx2 + sy2 + c2).clamp_min(1e-8))).mean(dim=1)
+    ssim_err = float((ssim_fast - ssim_ref).abs().max().item())
+    assert ssim_err < 1e-5, f"separable SSIM mismatch vs 2D reference: {ssim_err}"
+
+    # 3. 2DGS surface-area-conserving split: two children together preserve/exceed parent disc area
+    n_sp = 32
+    ls_init = torch.stack((
+        torch.full((n_sp,), -2.5, device=dev),
+        torch.full((n_sp,), -3.0, device=dev),
+        torch.full((n_sp,), -7.0, device=dev),
+    ), dim=1)
+    f_sp = ExplicitGaussianField(
+        torch.zeros(n_sp, 3, device=dev),
+        torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=dev).expand(n_sp, 4).clone(),
+        ls_init,
+        torch.ones(n_sp, 1, device=dev),
+        torch.zeros(n_sp, 1, 3, device=dev),
+        num_views=1, init_focal=90.0, sh_degree=0,
+    )
+    opt_sp = torch.optim.Adam(f_sp.per_gaussian_parameters(), lr=1e-3)
+    area_before = float((torch.exp(ls_init[:, 0]) * torch.exp(ls_init[:, 1])).sum().item())
+    add_lists: tuple[list[torch.Tensor], ...] = ([], [], [], [], [], [])
+    n_added = _split_explicit_along_major(
+        f_sp, opt_sp, f_sp.per_gaussian_parameters(),
+        torch.arange(n_sp, device=dev), torch.exp(ls_init),
+        offset_frac=0.35, scale_mult=0.625, uniform_shrink=True, is_2dgs=True, add_lists=add_lists,
+    )
+    assert n_added == n_sp
+    ls_after = torch.cat((f_sp.log_scales.data, add_lists[2][0]), dim=0)
+    area_after = float((torch.exp(ls_after[:, 0]) * torch.exp(ls_after[:, 1])).sum().item())
+    assert area_after >= area_before * 1.05, f"2DGS split collapsed surface area: {area_after:.4f} < {area_before:.4f}"
+    flat_gap = float((torch.minimum(ls_after[:, 0], ls_after[:, 1]) - ls_after[:, 2]).min().item())
+    assert flat_gap >= 3.99, f"2DGS split lost flat normal scale_2: min_gap={flat_gap:.3f}"
+
+
 TESTS: list[tuple[str, object, bool]] = [
     ("train_renderer_autograd_chunk_parity", test_renderer_autograd_chunk_and_gsplat_parity, True),
     ("train_unified_growth_surfel_safe_adam", test_unified_growth_binomial_surfel_safe_and_adam, True),
@@ -569,4 +663,5 @@ TESTS: list[tuple[str, object, bool]] = [
     ("train_v2_2dgs_packed_losses_halo_hygiene", test_v2_2dgs_packed_surfel_losses_and_halo_hygiene, True),
     ("train_direct_surfel_zncc_plane_sweep", test_direct_surfel_zncc_plane_sweep_and_orientation, True),
     ("train_native_res_tiled_parity_and_camera_lock", test_native_res_tiled_parity_and_camera_lock, True),
+    ("train_v31_frustum_cull_ssim_and_area_split", test_v31_frustum_cull_ssim_and_area_split, True),
 ]

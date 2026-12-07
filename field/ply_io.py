@@ -742,6 +742,14 @@ def clean_and_orient_ply_for_export(
     if len(c2w_list) < 2:
         return {"num_before": int(n_total), "num_after": int(n_total), "pruned": 0, "upright_aligned": False}
 
+    # Idempotency & metric-frame guard: never re-rotate an already upright-aligned or ArUco Sim(3) scene
+    try:
+        raw_tf = json.loads(tf_p.read_text(encoding="utf-8"))
+        if raw_tf.get("sim3_applied") is not None or raw_tf.get("upright_aligned") is True:
+            upright_align = False
+    except Exception:
+        pass
+
     dtype = np.dtype([(p, "<f4") for p in props])
     f_rest_cols = [p for p in props if p.startswith("f_rest_")]
     n_rest = len(f_rest_cols)

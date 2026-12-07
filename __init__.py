@@ -1,4 +1,4 @@
-"""Zero-COLMAP, zero-pretrained-weights pure-geometry 2DGS/3DGS + Isaac Sim Real-to-Sim Pipeline (v2.3)."""
+"""Zero-COLMAP, zero-pretrained-weights pure-geometry CCR-SfM + DirectSurfel-2DGS + GPU-Direct-TSDF Pipeline (v3.1)."""
 from .config import PRESETS, JSTP3DGSConfig, get_preset_config
 from .core.data import ImageItem, ImageSet, StreamingImageStore, load_image_set
 from .field import ExplicitGaussianField

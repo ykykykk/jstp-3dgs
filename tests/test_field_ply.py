@@ -192,6 +192,20 @@ def test_clean_and_orient_ply_export_aerial_upright(dev: torch.device) -> None:
         diff = float((r_after - r_before).abs().mean().item())
         assert diff < 0.01, f"upright SH+quat rotation render mismatch: mean_abs_diff={diff}"
 
+        # Idempotency guard: running clean_and_orient_ply_for_export a second time must NOT re-rotate
+        info2 = clean_and_orient_ply_for_export(ply_p, tf_p, surface_mode="2dgs")
+        assert info2["upright_aligned"] is False and info2["num_after"] == n_terr
+
+        # Diagnostics pose-drift helper must invert upright_se3_applied back to original Stage-2 pose (< 1e-4 deg)
+        from ..eval.diagnostics import _c2w_transforms_to_w2c
+        T0_recovered = _c2w_transforms_to_w2c(
+            tf_obj["frames"][0]["transform_matrix"],
+            dev,
+            undo_transforms=[np.asarray(tf_obj["upright_se3_applied"], dtype=np.float64)],
+        )
+        d_pose = float((T0_recovered - poses_w2c[0].to(dev)).abs().max().item())
+        assert d_pose < 1e-4, f"diagnostics undo_transforms mismatch: max_abs={d_pose}"
+
 
 TESTS: list[tuple[str, object, bool]] = [
     ("field_explicit_and_radial_undistort", test_explicit_field_and_radial_undistort, True),

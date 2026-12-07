@@ -62,9 +62,36 @@ def _parse_nvidia_smi_csv(csv_path: Path) -> dict | None:
     }
 
 
-def _c2w_transforms_to_w2c(mat: list[list[float]], dev: torch.device) -> Tensor:
+def _undo_sim3_c2w_np(c2w: np.ndarray, S_4x4: np.ndarray) -> np.ndarray:
+    """Invert transform_transforms_json_sim3(S) on a 4x4 c2w matrix to recover the pre-transform frame."""
+    S_arr = np.asarray(S_4x4, dtype=np.float64)
+    A = S_arr[:3, :3]
+    t = S_arr[:3, 3]
+    scale = float(np.cbrt(max(1e-18, abs(float(np.linalg.det(A))))))
+    R = A / max(1e-12, scale)
+    u, _, vt = np.linalg.svd(R)
+    R = u @ vt
+    if float(np.linalg.det(R)) < 0.0:
+        u[:, 2] *= -1.0
+        R = u @ vt
+    out = np.eye(4, dtype=np.float64)
+    out[:3, :3] = R.T @ c2w[:3, :3]
+    out[:3, 3] = (R.T @ (c2w[:3, 3] - t)) / max(1e-12, scale)
+    return out
+
+
+def _c2w_transforms_to_w2c(
+    mat: list[list[float]],
+    dev: torch.device,
+    *,
+    undo_transforms: list[np.ndarray] | None = None,
+) -> Tensor:
     # transforms.json stores raw 4x4 camera-to-world inv(T_w2c)
-    c2w = torch.tensor(mat, device=dev, dtype=torch.float32)
+    c2w_np = np.asarray(mat, dtype=np.float64)
+    if undo_transforms:
+        for S_arr in undo_transforms:
+            c2w_np = _undo_sim3_c2w_np(c2w_np, S_arr)
+    c2w = torch.tensor(c2w_np, device=dev, dtype=torch.float32)
     return torch.linalg.inv(c2w)
 
 
@@ -151,6 +178,13 @@ def run_diagnostics(
                 if eff_holdout > 0
                 else set()
             )
+            # Undo post-Stage-3 export frame transforms (Sim(3) metric applied after upright SE(3))
+            # before measuring Stage-2 -> Stage-3 pose drift against stage2_alignment/state.pt.
+            undo_tf: list[np.ndarray] = []
+            if tf.get("sim3_applied") is not None:
+                undo_tf.append(np.asarray(tf["sim3_applied"], dtype=np.float64))
+            if tf.get("upright_se3_applied") is not None:
+                undo_tf.append(np.asarray(tf["upright_se3_applied"], dtype=np.float64))
             rots_tr, trans_tr, rots_ho, trans_ho = [], [], [], []
             for idx, fr in enumerate(tf["frames"]):
                 if not fr.get("admitted", True):
@@ -159,7 +193,7 @@ def run_diagnostics(
                 if vid >= field2.num_views:
                     continue
                 T_s2 = field2.view_pose_w2c(vid).detach().to(dev)
-                T_s3 = _c2w_transforms_to_w2c(fr["transform_matrix"], dev)
+                T_s3 = _c2w_transforms_to_w2c(fr["transform_matrix"], dev, undo_transforms=undo_tf or None)
                 dR = T_s3[:3, :3] @ T_s2[:3, :3].t()
                 ang = math.degrees(math.acos(max(-1.0, min(1.0, (float(torch.trace(dR).item()) - 1.0) * 0.5))))
                 c_s2 = -(T_s2[:3, :3].t() @ T_s2[:3, 3])
