@@ -256,7 +256,7 @@ def build_direct_surfel_seed(
     K_sw[1, 1] *= float(sh) / float(orig_h)
     K_sw[1, 2] *= float(sh) / float(orig_h)
 
-    # Load needed images at sweep resolution cleanly (per-chunk parallel prefetch avoids evicting 45MP RAM LRU!)
+    # Load needed images at sweep resolution cleanly (per-chunk parallel prefetch + per-frame GPU downsample avoids 8x537MB VRAM spike!)
     needed_locs = sorted(set(ref_locs) | {sl for s_list in nbr_map.values() for sl in s_list})
     img_cache: dict[int, Tensor] = {}
     is_huge_img = (orig_w * orig_h) >= 12_000_000
@@ -264,13 +264,20 @@ def build_direct_surfel_seed(
     for b0 in range(0, len(needed_locs), load_chunk):
         chunk_locs = needed_locs[b0 : b0 + load_chunk]
         vids_c = [train_views[loc] for loc in chunk_locs]
-        if is_huge_img and hasattr(images, "prefetch_indices"):
-            images.prefetch_indices(vids_c, max_workers=min(8, len(vids_c)))
-        rgb_b = images.sample_rgb_batch(vids_c, "quarter" if max(sw, sh) <= max(orig_w, orig_h) // 2 + 16 else "full", dev)
-        rgb_bchw = F.interpolate(rgb_b.permute(0, 3, 1, 2).float(), size=(sh, sw), mode="area")
-        for idx_c, loc in enumerate(chunk_locs):
-            img_cache[loc] = rgb_bchw[idx_c]  # [3, sh, sw]
-        del rgb_b, rgb_bchw
+        if is_huge_img:
+            if hasattr(images, "prefetch_indices"):
+                images.prefetch_indices(vids_c, max_workers=min(4, len(vids_c)))
+            for loc, vid_c in zip(chunk_locs, vids_c, strict=True):
+                rgb_q = images.get_rgb(vid_c, "quarter", dev)
+                rgb_sw = F.interpolate(rgb_q.permute(2, 0, 1).unsqueeze(0).float(), size=(sh, sw), mode="area")[0]
+                img_cache[loc] = rgb_sw
+                del rgb_q
+        else:
+            rgb_b = images.sample_rgb_batch(vids_c, "quarter" if max(sw, sh) <= max(orig_w, orig_h) // 2 + 16 else "full", dev)
+            rgb_bchw = F.interpolate(rgb_b.permute(0, 3, 1, 2).float(), size=(sh, sw), mode="area")
+            for idx_c, loc in enumerate(chunk_locs):
+                img_cache[loc] = rgb_bchw[idx_c]  # [3, sh, sw]
+            del rgb_b, rgb_bchw
 
     # Calibrate per-view [d_min, d_max] directly from existing SfM seed points
     sfm_pts = field.means.detach().float()
@@ -474,8 +481,12 @@ def residual_guided_surfel_reseed(
     sample_views: int = 8,
     max_add: int = 40_000,
     seed: int = 42,
+    native_tiles: list[tuple[int, int, int, int]] | None = None,
 ) -> int:
-    """Spawn oriented 2D surfels directly on high-photometric-error pixels using rendered median depth & normals."""
+    """Spawn oriented 2D surfels directly on high-photometric-error pixels using rendered median depth & normals.
+
+    Supports exact 1:1 native-pixel tiles on >4MP photos (zero downscaling, bounded VRAM even at 8M+ Gaussians!).
+    """
     from .growth import preserve_adam_after_adc
     from .renderer import render_gaussians
 
@@ -483,11 +494,9 @@ def residual_guided_surfel_reseed(
     if room <= 256 or not train_views:
         return 0
     dev = field.means.device
-    w, h = images.width, images.height
-    K = field.view_K(w, h)
-    fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
-    _, _, _, _, sh_c = field.render_attributes()
-    sh_deg = int(round(math.sqrt(max(1, sh_c.size(1)))) - 1)
+    orig_w, orig_h = images.width, images.height
+    K_full = field.view_K(orig_w, orig_h)
+    sh_deg = int(getattr(field, "sh_degree", 3))
 
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
     k_pick = min(int(sample_views), len(train_views))
@@ -497,29 +506,63 @@ def residual_guided_surfel_reseed(
     add_m, add_q, add_s, add_o, add_dc, add_rest = [], [], [], [], [], []
     n_rest = int(field.sh_rest.size(1))
 
-    for vid in pick_ids:
+    for idx_v, vid in enumerate(pick_ids):
         T_w2c = field.view_pose_w2c(vid).detach()
-        gt = images.get_rgb(vid, "full", dev)
+        if native_tiles:
+            tx, ty, cw, ch = native_tiles[int(torch.randint(0, len(native_tiles), (1,), generator=gen).item())]
+            gt = images.get_rgb_crop(vid, tx, ty, cw, ch, dev)
+            w, h = int(gt.size(1)), int(gt.size(0))
+            K = K_full.clone()
+            K[0, 2] = K[0, 2] - float(tx)
+            K[1, 2] = K[1, 2] - float(ty)
+        else:
+            gt = images.get_rgb(vid, "full", dev)
+            w, h = int(gt.size(1)), int(gt.size(0))
+            K = K_full
+        fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+        _, m_r, q_r, ls_r, op_r, sh_r = field.render_attributes_for_views(T_w2c, K, w, h, sh_degree_override=sh_deg)
         out = render_gaussians(
-            field.means.detach(), field.quats.detach(), field.log_scales.detach(),
-            field.opacity_logits.detach(), sh_c.detach(), T_w2c, K, w, h,
+            m_r.detach(), q_r.detach(), ls_r.detach(),
+            op_r.detach(), sh_r.detach(), T_w2c, K, w, h,
             sh_degree=sh_deg, need_depth=True, surface_mode="2dgs", packed=True,
             expected_depth=True, depth_mode="median",
         )
+        del m_r, q_r, ls_r, op_r, sh_r
         rgb_p = field.apply_view_exposure(out.rgb, vid) if field.use_exposure else out.rgb
         dep = out.median_depth if out.median_depth is not None else out.depth
         if dep is None:
             continue
         err = (rgb_p - gt).abs().mean(dim=-1)  # [H, W]
-        valid = torch.isfinite(dep) & (dep > 0.12 * ext) & (dep < 8.0 * ext) & (out.alpha > 0.15)
-        if int(valid.sum().item()) < 32:
+        dep_safe = torch.where(torch.isfinite(dep), dep, torch.zeros_like(dep))
+        valid_direct = (dep_safe > 0.12 * ext) & (dep_safe < 8.0 * ext) & (out.alpha > 0.15)
+        if int(valid_direct.sum().item()) < 32:
             continue
 
-        # Target genuine coverage holes (alpha < 0.72) or large photometric residual (> 0.12) without over-clustering
+        # Multi-pass spatial depth dilation so true coverage holes (alpha <= 0.15, e.g. smooth flat roofs)
+        # inherit exact surrounding surface depth and get sealed watertight with covering surfels!
+        dep_fill = torch.where(valid_direct, dep_safe, torch.zeros_like(dep_safe)).unsqueeze(0).unsqueeze(0)
+        w_fill = valid_direct.float().unsqueeze(0).unsqueeze(0)
+        for _ in range(6):
+            num_d = F.avg_pool2d(dep_fill, kernel_size=21, stride=1, padding=10)
+            den_d = F.avg_pool2d(w_fill, kernel_size=21, stride=1, padding=10)
+            has_nb = den_d > 1e-4
+            inpaint = torch.where(has_nb, num_d / den_d.clamp_min(1e-4), torch.zeros_like(num_d))
+            need_f = (w_fill < 0.5) & has_nb
+            dep_fill = torch.where(need_f, inpaint, dep_fill)
+            w_fill = torch.where(need_f, torch.ones_like(w_fill), w_fill)
+        dep_eff = dep_fill[0, 0]
+        valid = (w_fill[0, 0] > 0.5) & (dep_eff > 0.12 * ext) & (dep_eff < 8.0 * ext)
+        is_hole = valid & (out.alpha < 0.50)
+
+        # Target genuine coverage holes (alpha < 0.72, including true alpha=0 voids!) or large photometric residual (> 0.12)
         hole_or_err = valid & ((out.alpha < 0.72) | (err > 0.12))
         if int(hole_or_err.sum().item()) < 32:
             continue
-        score = torch.where(hole_or_err, err + 0.35 * (1.0 - out.alpha.clamp(0.0, 1.0)), torch.full_like(err, -1.0))
+        score = torch.where(
+            hole_or_err,
+            err + torch.where(is_hole, 0.75 * (1.0 - out.alpha.clamp(0.0, 1.0)), 0.35 * (1.0 - out.alpha.clamp(0.0, 1.0))),
+            torch.full_like(err, -1.0),
+        )
         # 2x2 strided subsampling prevents spawning 4 duplicate surfels on adjacent pixels
         score_sub = score[::2, ::2]
         flat_s = score_sub.reshape(-1)
@@ -533,7 +576,8 @@ def residual_guided_surfel_reseed(
         top_idx = vy_i * w + vx_i
         vy = vy_i.float() + 0.5
         vx = vx_i.float() + 0.5
-        z = dep.reshape(-1)[top_idx]
+        z = dep_eff.reshape(-1)[top_idx]
+        sel_hole = is_hole.reshape(-1)[top_idx]
 
         # Back-project into world coordinates
         pc = torch.stack(((vx - cx) * z / fx, (vy - cy) * z / fy, z), dim=-1)
@@ -541,26 +585,30 @@ def residual_guided_surfel_reseed(
         c_w = -(R_t @ T_w2c[:3, 3])
         pw = pc @ R_t.t() + c_w.unsqueeze(0)
 
-        # Orient using rendered world-space surface normals (prefer depth-derived normals for flat geometry!)
+        # Orient using rendered world-space surface normals (camera-facing fallback inside alpha=0 holes)
+        v_dir = F.normalize(c_w.unsqueeze(0) - pw, dim=-1)
         nrm_src = out.normals_from_depth if out.normals_from_depth is not None else out.normals
         if nrm_src is not None:
             n_w = nrm_src.reshape(-1, 3)[top_idx]
             n_len = n_w.norm(dim=-1, keepdim=True)
-            v_dir = F.normalize(c_w.unsqueeze(0) - pw, dim=-1)
-            n_w = torch.where(n_len > 0.1, n_w / n_len.clamp_min(1e-6), v_dir)
+            use_rn = (n_len > 0.1) & (~sel_hole.unsqueeze(-1))
+            n_w = torch.where(use_rn, n_w / n_len.clamp_min(1e-6), v_dir)
             n_w = torch.where((n_w * v_dir).sum(dim=-1, keepdim=True) < 0.0, -n_w, n_w)
         else:
-            n_w = F.normalize(c_w.unsqueeze(0) - pw, dim=-1)
+            n_w = v_dir
 
-        s_xy = (0.65 * z / max(20.0, fx)).clamp(min=0.0004 * ext, max=0.04 * ext)
+        # Hole-sealing surfels use wider 2.2x footprint & solid initial opacity so smooth flat roofs seal cleanly!
+        px_mult = torch.where(sel_hole, torch.full_like(z, 2.2), torch.full_like(z, 0.75))
+        s_xy = (px_mult * z / max(20.0, fx)).clamp(min=0.0004 * ext, max=0.04 * ext)
         ls_xy = torch.log(s_xy)
         ls = torch.stack((ls_xy, ls_xy, ls_xy - 4.0), dim=-1)
         gt_col = gt.reshape(-1, 3)[top_idx].clamp(0.0, 1.0)
+        op_init = torch.where(sel_hole, torch.full_like(z, 0.45), torch.full_like(z, -0.35)).unsqueeze(-1)
 
         add_m.append(pw)
         add_q.append(_normal_to_quat(n_w))
         add_s.append(ls)
-        add_o.append(torch.full((k_take, 1), -0.4, device=dev, dtype=torch.float32))
+        add_o.append(op_init)
         add_dc.append(_rgb_to_sh_dc(gt_col).unsqueeze(1))
         add_rest.append(torch.zeros((k_take, n_rest, 3), device=dev, dtype=torch.float32))
 

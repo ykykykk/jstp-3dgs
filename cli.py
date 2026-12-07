@@ -128,7 +128,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         block_max_gaussians=args.block_max_gaussians,
         use_exposure=True if getattr(args, "use_exposure", False) else None,
         refine_poses=True if getattr(args, "refine_poses", False) else None,
-        optimize_distortion=True if getattr(args, "optimize_distortion", False) else None,
+        optimize_distortion=getattr(args, "optimize_distortion", None),
         resume=True if args.resume else None,
     )
 
@@ -506,6 +506,21 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
                 flush=True,
             )
 
+    # For large high-density PLYs (>=2.5M Gaussians), also export a ~10x smaller SuperSplat .compressed.ply companion
+    compressed_ply_path: Path | None = None
+    if ply_path.is_file() and cons_rep.final_gaussians >= 2_500_000:
+        try:
+            comp_dst = out_dir / "scene.compressed.ply"
+            comp_meta = export_compressed_ply(ply_path, comp_dst, chunk_size=256, sh_degree=min(3, field.sh_degree))
+            compressed_ply_path = comp_dst
+            print(
+                f"[CompressPLY] {comp_meta['src_mb']:.1f} MB -> {comp_meta['dst_mb']:.1f} MB "
+                f"({comp_meta['compression_ratio']:.1f}x smaller, SuperSplat-ready: {comp_dst.name})",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[CompressPLY Warning] companion compressed export skipped ({exc!r})", flush=True)
+
     elapsed = round(perf_counter() - t0, 2)
     meta0 = images.get_meta(0)
     diag = get_backend_diagnostics()
@@ -537,6 +552,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         "per_view_psnr": per_view_psnr,
         "outputs": {
             "ply": str(ply_path),
+            "compressed_ply": str(compressed_ply_path) if compressed_ply_path else None,
             "transforms_json": str(tf_path),
             "preview_png": str(preview_path) if preview_path else None,
             "preview_native_1to1_png": str(preview_1to1_path) if preview_1to1_path else None,
@@ -922,7 +938,12 @@ def main(argv=None) -> None:
     pr.add_argument("--collision-approx", default="none", choices=("none", "sdf", "convexDecomposition"), help="UsdPhysics MeshCollisionAPI approximation for Isaac Sim")
     pr.add_argument("--use-exposure", action="store_true", help="Enable regularized per-view affine exposure adaptation for multi-flight outdoor lighting shifts")
     pr.add_argument("--refine-poses", action="store_true", help="Allow Stage 3 camera pose refinement (first 25%% steps with 2D-3D track anchors; default: geometry-locked)")
-    pr.add_argument("--optimize-distortion", action="store_true", help="Jointly optimize Brown-Conrady radial distortion (k1, k2) during Stage 2 BA")
+    pr.add_argument(
+        "--optimize-distortion",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Jointly optimize Brown-Conrady radial distortion (k1, k2) during Stage 2 BA (default: ON)",
+    )
     pr.add_argument("--max-images", type=int, default=None)
     pr.add_argument("--indices", default=None, help="Comma-separated 0-based image indices, e.g. 0,1,2,3")
     pr.add_argument("--width", type=int, default=None, help="Optional resize width (default: 0 = exact native full resolution)")

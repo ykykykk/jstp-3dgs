@@ -174,7 +174,7 @@ class SpatialBlockEngine:
                     max_gaussians=self.cfg.block_coarse_max_gaussians,
                     consolidation_steps=self.cfg.block_coarse_steps,
                     adc_until_step=max(1, int(0.75 * self.cfg.block_coarse_steps)),
-                    coarse_warmup_frac=0.10,
+                    coarse_warmup_frac=0.0,
                     progressive_sh=True,
                     mcmc_growth_ratio=max(0.12, self.cfg.mcmc_growth_ratio),
                 )

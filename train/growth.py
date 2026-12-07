@@ -143,7 +143,13 @@ def _split_explicit_along_major(
     log_m = math.log(float(scale_mult))
     if uniform_shrink:
         if is_2dgs:
-            field.log_scales.data[sp_idx, :2] = (field.log_scales.data[sp_idx, :2] + log_m).clamp_min(-9.0)
+            # Exact 2DGS surface-area-conserving split: shrink major axis by ~0.62 and minor axis by ~0.88
+            # so 2 * 0.62 * 0.88 = 1.09x area (eliminates -22%/split area collapse & smooth-roof black holes!).
+            minor_ax = 1 - major_ax
+            log_maj = math.log(max(0.50, min(0.75, float(scale_mult))))
+            log_min = math.log(max(0.84, min(0.94, math.sqrt(max(0.5, 0.54 / max(0.50, float(scale_mult)))))))
+            field.log_scales.data[sp_idx, major_ax] = (field.log_scales.data[sp_idx, major_ax] + log_maj).clamp_min(-9.0)
+            field.log_scales.data[sp_idx, minor_ax] = (field.log_scales.data[sp_idx, minor_ax] + log_min).clamp_min(-9.0)
             field.log_scales.data[sp_idx, 2] = torch.minimum(field.log_scales.data[sp_idx, 0], field.log_scales.data[sp_idx, 1]) - 4.0
         else:
             field.log_scales.data[sp_idx] = (field.log_scales.data[sp_idx] + log_m).clamp_min(-9.0)
@@ -223,7 +229,30 @@ def apply_unified_growth_step(
         sp_w = torch.where(in_hal, sp_w if sp_w is not None else torch.ones_like(op), 0.05)
 
     vis_ok = vis_counts > 0
+    use_rad_info = max_radii_px is not None and max_radii_px.numel() == n_orig
+    # Zero-waste recycling: recycle transparent haze, oversized pancakes, microscopic sub-pixel dust,
+    # and late-stage redundant low-contribution clutter straight onto highest-gradient detail regions!
     dead_mask = (op < float(dead_opacity)) | (scales_max >= max_scale_allowed)
+    if use_rad_info and n_orig >= 1024:
+        micro_dust = vis_ok & (max_radii_px < 0.75) & (scales_max < 2.0e-4 * float(ext)) & (op < 0.35)
+        dead_mask = dead_mask | micro_dust
+        if int(step) >= int(0.50 * float(max(1, adc_until_step))):
+            low_contrib = (
+                vis_ok
+                & (op < max(0.08, 1.5 * float(dead_opacity)))
+                & (max_radii_px < 1.2)
+                & (avg_pos_abs < 0.20 * float(pos_grad_thresh))
+            )
+            # Cap extra clutter recycling at 2% per ADC step so smooth low-texture roofs never lose coverage
+            n_lc = int(low_contrib.sum().item())
+            if n_lc > 0:
+                max_lc = max(64, int(0.02 * float(n_orig)))
+                if n_lc > max_lc:
+                    lc_idx = low_contrib.nonzero(as_tuple=False).squeeze(-1)
+                    pick_lc = lc_idx[torch.topk(op[lc_idx], k=max_lc, largest=False).indices]
+                    dead_mask[pick_lc] = True
+                else:
+                    dead_mask = dead_mask | low_contrib
     if int((~dead_mask).sum().item()) < min(64, max(8, n_orig // 2)):
         dead_mask = torch.zeros(n_orig, dtype=torch.bool, device=dev)
 
@@ -314,8 +343,17 @@ def apply_unified_growth_step(
                     ex_ax = sc_cur[extreme, :2].argmax(dim=-1) if is_2dgs else sc_cur[extreme].argmax(dim=-1)
                     field.log_scales.data[extreme, ex_ax] = (field.log_scales.data[extreme, ex_ax] + math.log(0.70)).clamp_min(-9.0)
 
-    # 2b. High-gradient screen-space & world-scale splitting (scale-invariant across tabletop & 150m aerial scenes!)
+    # 2b. High-gradient screen-space & world-scale splitting (paced across full ADC window to prevent premature saturation!)
     room_blob = max(0, int(max_gaussians) - n_orig - n_split)
+    rem_adc_events = max(1, (int(adc_until_step) - int(step)) // max(1, int(adc_interval)) + 1)
+    # Pace per-ADC additions over remaining ADC events when budget is large (>100k) so every region gets fair density!
+    if adaptive_growth and int(max_gaussians) >= 100_000 and rem_adc_events >= 3:
+        paced_total_cap = max(
+            128,
+            int(math.ceil(float(max(0, int(max_gaussians) - n_orig)) / max(1.0, 0.55 * float(rem_adc_events)))),
+        )
+    else:
+        paced_total_cap = max(96, int(math.ceil(float(n_orig) * max(0.24, float(growth_ratio)))))
     split_size_thresh = (0.008 if adaptive_growth else 0.05) * float(ext)
     min_split_scale = 1.5e-4 * float(ext)
     use_rad_split = max_radii_px is not None and max_radii_px.numel() == n_orig
@@ -331,7 +369,8 @@ def apply_unified_growth_step(
             if blob_idx.numel() > 1:
                 rad_w = max_radii_px[blob_idx].clamp_min(1.0) if use_rad_split else s_max_cur[blob_idx]
                 blob_idx = blob_idx[torch.argsort(geom_score[blob_idx] * rad_w, descending=True)]
-            bl_cap = max(64, int(math.ceil(float(n_orig) * (0.16 if adaptive_growth else 0.08))))
+            raw_bl_cap = max(64, int(math.ceil(float(n_orig) * (0.16 if adaptive_growth else 0.08))))
+            bl_cap = min(raw_bl_cap, max(64, int(0.75 * float(paced_total_cap)))) if adaptive_growth else raw_bl_cap
             bl_room = max(1, (room_blob * 2) // 3) if adaptive_growth else (room_blob // 2)
             bl_idx = blob_idx[: min(int(blob_idx.numel()), bl_room, bl_cap)]
             if bl_idx.numel() > 0:
@@ -340,14 +379,15 @@ def apply_unified_growth_step(
                 )
                 already_split[bl_idx] = True
 
-    # 3. Error/gradient-driven adaptive cloning (fine-detail growth without blind quota flooding)
+    # 3. Error/gradient-driven adaptive cloning (fine-detail growth paced across full ADC schedule!)
     room_grow = max(0, int(max_gaussians) - n_orig - n_split)
     n_grow = 0
     if room_grow > 0 and n_orig > 0:
         if adaptive_growth:
             hi_grad_mask = (~already_split) & (~app_only) & vis_ok & (op_work >= float(dead_opacity)) & geom_active
             elig_idx = hi_grad_mask.nonzero(as_tuple=False).squeeze(-1)
-            total_step_cap = max(96, int(math.ceil(float(n_orig) * max(0.24, float(growth_ratio)))))
+            raw_step_cap = max(96, int(math.ceil(float(n_orig) * max(0.24, float(growth_ratio)))))
+            total_step_cap = min(raw_step_cap, paced_total_cap)
             step_cap = max(0, total_step_cap - n_split)
             if elig_idx.numel() == 0 and n_split == 0 and n_orig < int(0.25 * float(max_gaussians)):
                 vis_live_g = ((~already_split) & vis_ok & (op_work >= float(dead_opacity))).nonzero(as_tuple=False).squeeze(-1)
@@ -378,10 +418,10 @@ def apply_unified_growth_step(
 
             if adaptive_growth:
                 o_old_g = op_work[grow_idx]
-                o_new_g = torch.where(o_old_g > 0.55, (0.88 * o_old_g).clamp(0.50, 0.995), o_old_g.clamp(0.004, 0.995))
+                o_new_g = torch.where(o_old_g > 0.55, (0.90 * o_old_g).clamp(0.55 if is_2dgs else 0.50, 0.995), o_old_g.clamp(0.004, 0.995))
                 field.opacity_logits.data[grow_idx] = torch.logit(o_new_g).unsqueeze(-1)
                 if is_2dgs:
-                    field.log_scales.data[grow_idx, :2] = (field.log_scales.data[grow_idx, :2] + math.log(0.82)).clamp(-10.0, 4.5)
+                    field.log_scales.data[grow_idx, :2] = (field.log_scales.data[grow_idx, :2] + math.log(0.86)).clamp(-10.0, 4.5)
                     field.log_scales.data[grow_idx, 2] = torch.minimum(field.log_scales.data[grow_idx, 0], field.log_scales.data[grow_idx, 1]) - 4.0
                 else:
                     field.log_scales.data[grow_idx] = (field.log_scales.data[grow_idx] + math.log(0.82)).clamp(-10.0, 4.5)

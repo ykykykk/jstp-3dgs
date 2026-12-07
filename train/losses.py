@@ -180,6 +180,7 @@ def _regularization_terms(
     exp_reg: Tensor,
     opacity_reg_scale: float = 1.0,
     vis_mask: Tensor | None = None,
+    sh_coeffs: Tensor | None = None,
 ) -> Tensor:
     # Sync-free visible-only regularization: invisible out-of-frustum Gaussians receive exact 0.0
     # gradient so Adam's g/|g| normalization never drains their opacity, scale, or SH3 specular colors.
@@ -188,7 +189,7 @@ def _regularization_terms(
     vis_cnt = vis_f.sum().clamp_min(1.0) if vis_f is not None else None
     is_2dgs = getattr(cfg, "surface_mode", "3dgs") == "2dgs"
 
-    sh_rest = getattr(field, "sh_rest", None)
+    sh_rest = sh_coeffs[:, 1:, :] if (sh_coeffs is not None and sh_coeffs.ndim == 3 and sh_coeffs.size(1) > 1) else getattr(field, "sh_rest", None)
     if sh_rest is not None and sh_rest.numel() > 0:
         if vis_f is not None and sh_rest.size(0) == log_scales.size(0):
             rest_reg = 0.002 * (sh_rest.square().mean(dim=(1, 2)) * vis_f).sum() / vis_cnt
@@ -299,7 +300,7 @@ def compute_view_loss(
     ext_norm = max(1.0, float(cal.extent_unit.item() / cal.baseline_unit.item()) if ext_val is None else float(ext_val))
     loss = _regularization_terms(
         cfg, field, log_scales, op_logits, p_loss, ext_norm,
-        exp_reg=exp_reg, opacity_reg_scale=opacity_reg_scale, vis_mask=out.visible_mask[:n_act],
+        exp_reg=exp_reg, opacity_reg_scale=opacity_reg_scale, vis_mask=out.visible_mask[:n_act], sh_coeffs=sh_coeffs,
     )
     if dist_weight > 0.0 or normal_weight > 0.0:
         loss = loss + _surface_geometry_loss(
@@ -371,7 +372,7 @@ def compute_batch_loss(
     vis_act_b = out_b.visible_mask[:, :n_act].any(dim=0)
     loss = _regularization_terms(
         cfg, field, log_scales, op_logits, p_loss, ext_norm,
-        exp_reg=exp_reg, opacity_reg_scale=opacity_reg_scale, vis_mask=vis_act_b,
+        exp_reg=exp_reg, opacity_reg_scale=opacity_reg_scale, vis_mask=vis_act_b, sh_coeffs=sh_coeffs,
     )
     if dist_weight > 0.0 or normal_weight > 0.0:
         loss = loss + _surface_geometry_loss(

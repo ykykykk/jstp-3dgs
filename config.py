@@ -164,10 +164,10 @@ _ULTRA = JSTP3DGSConfig(
     rootsift_max_kpts=4096,
     min_inliers=18,
     local_world_size=256,
-    max_gaussians=1_500_000,
-    consolidation_steps=2400,
+    max_gaussians=3_000_000,
+    consolidation_steps=3600,
     adc_interval=100,
-    adc_until_step=1600,
+    adc_until_step=2400,
     coarse_warmup_frac=0.0,
     ckpt_interval=800,
     mcmc_dead_opacity=0.05,
@@ -176,8 +176,8 @@ _ULTRA = JSTP3DGSConfig(
     needle_split_ratio=8.0,
     needle_reg_weight=0.04,
     needle_aspect_thresh=6.0,
-    opacity_reg_weight=0.0007,
-    scale_reg_weight=0.0004,
+    opacity_reg_weight=0.0005,
+    scale_reg_weight=0.00015,
     dist_loss_weight=0.01,
     normal_loss_weight=0.05,
 )
@@ -218,8 +218,8 @@ _MEGA = JSTP3DGSConfig(
     needle_split_ratio=8.0,
     needle_reg_weight=0.04,
     needle_aspect_thresh=6.0,
-    opacity_reg_weight=0.0007,
-    scale_reg_weight=0.0004,
+    opacity_reg_weight=0.0005,
+    scale_reg_weight=0.00015,
     dist_loss_weight=0.01,
     normal_loss_weight=0.05,
     resume=True,
@@ -247,11 +247,24 @@ _GIGA = replace(
     ckpt_interval=1050,
 )
 
-# 4 primary v1.0 presets + backward-compatible legacy CLI aliases
+_HIGH_DENSITY = replace(
+    _ULTRA,
+    streaming_data=True,
+    cache_ram_mb=2048,
+    max_gaussians=8_000_000,
+    consolidation_steps=16000,
+    adc_interval=100,
+    adc_until_step=11200,
+    ckpt_interval=2000,
+    resume=True,
+)
+
+# 5 primary presets + backward-compatible legacy CLI aliases
 PRESETS: dict[str, JSTP3DGSConfig] = {
     "smoke": _SMOKE,
     "standard": _STANDARD,
     "ultra": _ULTRA,
+    "high_density": _HIGH_DENSITY,
     "mega": _MEGA,
     "giga": _GIGA,
     "cpu_smoke": _SMOKE,

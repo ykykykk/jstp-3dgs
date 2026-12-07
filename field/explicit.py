@@ -119,8 +119,57 @@ class ExplicitGaussianField(nn.Module):
         height: int,
         *,
         sh_degree_override: int | None = None,
+        frustum_cull_min_n: int = 1_500_000,
+        margin: float = 0.30,
     ) -> tuple[Tensor | None, Tensor, Tensor, Tensor, Tensor, Tensor]:
-        """Zero-copy fast path: gsplat natively frustum-culls on GPU faster than Python gather."""
+        """Return render attributes; for >=1.5M Gaussians on crops/tiles, GPU frustum-cull before SH cat to save GBs of VRAM."""
+        n = int(self.means.size(0))
+        deg = self.sh_degree if sh_degree_override is None else min(self.sh_degree, max(0, int(sh_degree_override)))
+        if n >= int(frustum_cull_min_n) and width > 0 and height > 0:
+            with torch.no_grad():
+                T_b = T_batch.unsqueeze(0) if T_batch.ndim == 2 else T_batch
+                c = int(T_b.size(0))
+                K_b = K_batch.unsqueeze(0).expand(c, 3, 3) if K_batch.ndim == 2 else K_batch
+                m_det = self.means.detach().float()
+                if c == 1:
+                    pc = m_det @ T_b[0, :3, :3].float().t() + T_b[0, :3, 3].float().unsqueeze(0)
+                    z = pc[:, 2]
+                    z_safe = z.clamp_min(0.05)
+                    u = K_b[0, 0, 0].float() * (pc[:, 0] / z_safe) + K_b[0, 0, 2].float()
+                    v = K_b[0, 1, 1].float() * (pc[:, 1] / z_safe) + K_b[0, 1, 2].float()
+                    keep = (z > 0.02) & (
+                        (z < 1.2)
+                        | ((u >= -margin * width) & (u <= (1.0 + margin) * width) & (v >= -margin * height) & (v <= (1.0 + margin) * height))
+                    )
+                else:
+                    keep = torch.zeros(n, device=m_det.device, dtype=torch.bool)
+                    for ci in range(c):
+                        pc = m_det @ T_b[ci, :3, :3].float().t() + T_b[ci, :3, 3].float().unsqueeze(0)
+                        z = pc[:, 2]
+                        z_safe = z.clamp_min(0.05)
+                        u = K_b[ci, 0, 0].float() * (pc[:, 0] / z_safe) + K_b[ci, 0, 2].float()
+                        v = K_b[ci, 1, 1].float() * (pc[:, 1] / z_safe) + K_b[ci, 1, 2].float()
+                        keep |= (z > 0.02) & (
+                            (z < 1.2)
+                            | ((u >= -margin * width) & (u <= (1.0 + margin) * width) & (v >= -margin * height) & (v <= (1.0 + margin) * height))
+                        )
+                n_keep = int(keep.sum().item())
+            if 0 < n_keep < int(0.70 * n):
+                active_idx = keep.nonzero(as_tuple=False).squeeze(-1)
+                sh_dc_a = self.sh_dc[active_idx]
+                if deg <= 0 or self.k_sh <= 1 or self.sh_rest.size(1) == 0:
+                    sh_a = sh_dc_a
+                else:
+                    k_need = min(self.k_sh - 1, sh_coeff_count(deg) - 1, self.sh_rest.size(1))
+                    sh_a = torch.cat((sh_dc_a, self.sh_rest[active_idx, :k_need, :]), dim=1)
+                return (
+                    active_idx,
+                    self.means[active_idx],
+                    self.quats[active_idx],
+                    self.log_scales[active_idx].clamp(-10.0, 4.5),
+                    self.opacity_logits[active_idx].clamp(-8.0, 8.0),
+                    sh_a,
+                )
         means, quats, ls, op, sh = self.render_attributes(sh_degree_override=sh_degree_override)
         return None, means, quats, ls, op, sh
 

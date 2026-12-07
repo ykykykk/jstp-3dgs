@@ -781,7 +781,7 @@ def clean_and_orient_ply_for_export(
     r_cam = float(np.linalg.norm(cam_pos - med_pt[None, :], axis=1).max())
     r_keep = max(2.2 * r95, 1.8 * r_cam, 1.0)
     s_med = max(1e-6, float(np.median(s_smax[solid])))
-    s_max_cap = max(18.0 * s_med, 0.06 * r95)
+    s_max_cap = max(16.0 * s_med, 0.015 * r95)
 
     h_lo, h_hi = -1e18, 1e18
     if is_aerial:
