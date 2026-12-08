@@ -888,10 +888,17 @@ def align_global_ccr(
 
     axes = F.normalize(torch.stack([poses_w2c[gv][:3, 2].float() for gv in cc_views], dim=0), dim=-1)
     min_dot_span = float((axes @ axes.t()).min().clamp(-1.0, 1.0).item()) if len(cc_views) >= 2 else 1.0
-    do_focal_ba = use_focal_cal and len(cc_views) >= 8 and min_dot_span <= 0.94
     do_dist_ba = bool(aligner.cfg.optimize_distortion) and len(cc_views) >= 8 and max(w, h) >= 256
+    do_focal_ba_wide = use_focal_cal and len(cc_views) >= 8 and min_dot_span <= 0.94
+    # Nominal EXIF focal lengths (e.g. 35/36mm) often deviate 1-4% from true calibrated sensor optics;
+    # when multi-angle parallax is strong (min_dot_span <= 0.85), jointly refine f within +/-8% alongside (k1, k2).
+    do_focal_ba_exif = (not use_focal_cal) and do_dist_ba and len(cc_views) >= 16 and min_dot_span <= 0.85 and max(w, h) >= 512
+    do_focal_ba = do_focal_ba_wide or do_focal_ba_exif
+    focal_bounds = (-0.65, 0.55) if do_focal_ba_wide else (-0.08, 0.08)
+    if do_focal_ba and f_cur is None:
+        f_cur = float(meta0.fx_init)
 
-    # Step 5: 2-Pass Global LM Schur BA (+ radial k1/k2 self-calibration + spatial cross-strip loop closure!)
+    # Step 5: 2-Pass Global LM Schur BA (+ focal/k1/k2 self-calibration + spatial cross-strip loop closure!)
     t_s5 = perf_counter()
     f_sc1: list[float] = []
     dist1: list[float] = []
@@ -902,6 +909,7 @@ def align_global_ccr(
         max_iters=28, huber_delta_px=max(2.5, 0.0025 * float(max(w, h))),
         loss_type="cauchy", max_rad=12.0 * ext, max_filter_px=max(10.0, 0.008 * float(max(w, h))),
         optimize_focal=do_focal_ba, optimize_distortion=do_dist_ba,
+        focal_log_bounds=focal_bounds,
         focal_scale_out=f_sc1, distortion_out=dist1,
     )
     if do_focal_ba and f_sc1 and f_cur is not None:
@@ -1020,6 +1028,7 @@ def align_global_ccr(
         loss_type="huber", max_rad=12.0 * ext, max_filter_px=max(3.0, 0.0018 * float(max(w, h))),
         optimize_focal=do_focal_ba, optimize_distortion=do_dist_ba,
         init_k1=k1_cal, init_k2=k2_cal,
+        focal_log_bounds=focal_bounds,
         focal_scale_out=f_sc2, distortion_out=dist2,
     )
     calibrated_focal = f_before2
@@ -1047,6 +1056,7 @@ def align_global_ccr(
             loss_type="huber", max_rad=12.0 * ext, max_filter_px=max(2.5, 0.0012 * float(max(w, h))),
             optimize_focal=do_focal_ba, optimize_distortion=do_dist_ba,
             init_k1=k1_cal, init_k2=k2_cal,
+            focal_log_bounds=focal_bounds,
             focal_scale_out=f_sc3, distortion_out=dist3,
         )
         if do_focal_ba and f_sc3 and f_cur is not None:

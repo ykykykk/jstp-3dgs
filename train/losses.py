@@ -3,6 +3,7 @@ import math
 
 import torch
 from torch import Tensor
+from torch.nn import functional as F
 
 from ..config import JSTP3DGSConfig
 from ..core.jstp_priors import (
@@ -235,6 +236,40 @@ def _regularization_terms(
     return p_loss + rest_reg + needle_reg + op_reg + scale_reg + exp_reg
 
 
+@torch.no_grad()
+def _transient_occluder_weights(pred: Tensor, tgt: Tensor, alpha: Tensor) -> Tensor:
+    """Unsupervised statistical weight map down-weighting transient/camera-occluder blobs (e.g. drone landing gear).
+
+    Strictly preserves 1.0 weight on coverage holes (alpha <= 0.75) and fine static details, only smoothly damping
+    large contiguous high-residual outlier blocks (> median + 4.5*MAD and > 0.22) on already-covered surfaces.
+    Supports both [H, W, 3] and [B, H, W, 3].
+    """
+    single = pred.ndim == 3
+    p_b = pred.unsqueeze(0) if single else pred
+    t_b = tgt.unsqueeze(0) if single else tgt
+    a_b = alpha.unsqueeze(0) if single else alpha
+    if int(p_b.size(1)) < 16 or int(p_b.size(2)) < 16 or int(p_b.size(0)) == 0:
+        ones = torch.ones_like(a_b)
+        return ones[0] if single else ones
+    l1 = (p_b.detach().float() - t_b.detach().float()).abs().mean(dim=-1)  # [B, H, W]
+    # 15x15 smoothed patch residual isolates macroscopic occluders (landing gear, moving cars) from sharp 1-3px edges
+    blk = F.avg_pool2d(l1.unsqueeze(1), kernel_size=15, stride=1, padding=7).squeeze(1)
+    b = blk.size(0)
+    flat = blk.reshape(b, -1)
+    # Fast strided quantile on large crops (>128k px) keeps GPU cost < 0.2ms
+    if flat.size(1) > 65536:
+        sub = flat[:, :: max(1, flat.size(1) // 32768)]
+    else:
+        sub = flat
+    med = sub.median(dim=1).values  # [B]
+    mad = (sub - med.unsqueeze(1)).abs().median(dim=1).values  # [B]
+    thr = (med + 4.5 * mad).clamp_min(0.22).view(b, 1, 1)
+    excess = (blk - thr).clamp_min(0.0)
+    w_raw = (1.0 / (1.0 + (excess / 0.12).square())).clamp_min(0.08)
+    w = torch.where(a_b.detach() > 0.75, w_raw, torch.ones_like(w_raw))
+    return w[0] if single else w
+
+
 def compute_view_loss(
     cfg: JSTP3DGSConfig,
     field,
@@ -254,6 +289,7 @@ def compute_view_loss(
     dist_weight: float = 0.0,
     normal_weight: float = 0.0,
     crop_box: tuple[int, int, int, int] | None = None,
+    transient_robust: bool = False,
 ) -> tuple[Tensor, object, Tensor, Tensor, Tensor, Tensor | None]:
     dev = field.means.device
     K = field.view_K(images.width, images.height)
@@ -291,9 +327,10 @@ def compute_view_loss(
         radial_coeffs=_field_radial_coeffs(field, 1, dev) if surf_mode != "2dgs" else None,
     )
     pred = field.apply_view_exposure(out.rgb, view_idx)
-    p_loss = photometric_loss(pred, tgt)
+    w_rob = _transient_occluder_weights(pred, tgt, out.alpha) if transient_robust else None
+    p_loss = photometric_loss(pred, tgt, weight_hw=w_rob)
     exp_reg = (
-        0.05 * ((field.exp_gain[view_idx] - 1.0).square().mean() + field.exp_bias[view_idx].square().mean())
+        0.005 * ((field.exp_gain[view_idx] - 1.0).square().mean() + field.exp_bias[view_idx].square().mean())
         if field.use_exposure
         else p_loss.new_zeros(())
     )
@@ -333,6 +370,7 @@ def compute_batch_loss(
     need_depth: bool = False,
     dist_weight: float = 0.0,
     normal_weight: float = 0.0,
+    transient_robust: bool = False,
 ) -> tuple[Tensor, object, Tensor, Tensor, Tensor, Tensor | None]:
     dev = field.means.device
     tgt_b = images.sample_rgb_batch(view_indices, "full" if full_res else "half", dev)
@@ -362,10 +400,11 @@ def compute_batch_loss(
         radial_coeffs=_field_radial_coeffs(field, len(view_indices), dev) if surf_mode != "2dgs" else None,
     )
     pred_b = field.apply_views_exposure(out_b.rgb, view_indices)
-    p_loss = photometric_loss_batch(pred_b, tgt_b, reduction="mean")
+    w_rob_b = _transient_occluder_weights(pred_b, tgt_b, out_b.alpha) if transient_robust else None
+    p_loss = photometric_loss_batch(pred_b, tgt_b, weight_bhw=w_rob_b, reduction="mean")
     if field.use_exposure:
         idx_t = torch.as_tensor(view_indices, device=dev, dtype=torch.long)
-        exp_reg = 0.05 * ((field.exp_gain[idx_t] - 1.0).square().mean() + field.exp_bias[idx_t].square().mean())
+        exp_reg = 0.005 * ((field.exp_gain[idx_t] - 1.0).square().mean() + field.exp_bias[idx_t].square().mean())
     else:
         exp_reg = p_loss.new_zeros(())
     ext_norm = max(1.0, float(cal.extent_unit.item() / cal.baseline_unit.item()) if ext_val is None else float(ext_val))

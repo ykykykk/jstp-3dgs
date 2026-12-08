@@ -1,4 +1,4 @@
-"""Clean v3.0 configuration (CCR-SfM + DirectSurfel-2DGS + GPU-Direct-TSDF + Isaac Sim USD presets)."""
+"""Clean v3.2 configuration (CCR-SfM + DirectSurfel + Auto-MultiBlock High-Density 3DGS/2DGS + GPU-Direct-TSDF)."""
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -48,15 +48,16 @@ class JSTP3DGSConfig:
     # Scene field representation (zero-VRAM-tax ExplicitGaussianField)
     max_gaussians: int = 250_000
     use_exposure: bool = False
+    transient_robust_loss: bool = True
 
-    # Stage 3 training: DirectSurfel-2DGS GPU MVS seeding, multi-view gradient conflict attribution & adaptive growth
+    # Stage 3 training: DirectSurfel GPU MVS seeding, multi-view gradient conflict attribution & adaptive growth
     direct_surfel_init: bool = True
     consolidation_steps: int = 2000
     adc_interval: int = 100
     adc_until_step: int = 1300
     pos_grad_thresh: float = 0.00020
     pos_grad_thresh_2dgs: float = 0.00006
-    split_rad_px: float = 5.0
+    split_rad_px: float = 4.0
     app_conflict_thresh: float = 0.35
     transition_max_weight: float = 4.0
     floater_neg_weight: float = 0.04
@@ -119,6 +120,7 @@ _SMOKE = JSTP3DGSConfig(
     sh_degree=2,
     direct_surfel_init=False,
     optimize_distortion=False,
+    transient_robust_loss=False,
     top_k_neighbors=4,
     beam_width=2,
     max_matches_per_pair=160,
@@ -167,7 +169,8 @@ _ULTRA = JSTP3DGSConfig(
     max_gaussians=3_000_000,
     consolidation_steps=3600,
     adc_interval=100,
-    adc_until_step=2400,
+    adc_until_step=2200,
+    split_rad_px=3.5,
     coarse_warmup_frac=0.0,
     ckpt_interval=800,
     mcmc_dead_opacity=0.05,
@@ -178,8 +181,8 @@ _ULTRA = JSTP3DGSConfig(
     needle_aspect_thresh=6.0,
     opacity_reg_weight=0.0005,
     scale_reg_weight=0.00015,
-    dist_loss_weight=0.01,
-    normal_loss_weight=0.05,
+    dist_loss_weight=0.005,
+    normal_loss_weight=0.025,
 )
 
 _MEGA = JSTP3DGSConfig(
@@ -249,12 +252,25 @@ _GIGA = replace(
 
 _HIGH_DENSITY = replace(
     _ULTRA,
+    surface_mode="3dgs",
+    use_exposure=True,
+    transient_robust_loss=True,
     streaming_data=True,
     cache_ram_mb=2048,
-    max_gaussians=8_000_000,
-    consolidation_steps=16000,
+    max_gaussians=14_000_000,
+    num_spatial_blocks=0,
+    block_max_gaussians=3_500_000,
+    block_halo_ratio=0.16,
+    halo_max_splats_per_neighbor=96_000,
+    block_coarse_steps=2500,
+    block_coarse_max_gaussians=550_000,
+    block_context_splats=True,
+    consolidation_steps=10000,
     adc_interval=100,
-    adc_until_step=11200,
+    adc_until_step=5500,
+    split_rad_px=3.0,
+    dist_loss_weight=0.002,
+    normal_loss_weight=0.008,
     ckpt_interval=2000,
     resume=True,
 )

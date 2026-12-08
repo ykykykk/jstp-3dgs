@@ -122,11 +122,16 @@ class SpatialBlockEngine:
     ) -> tuple[ConsolidationReport, Path]:
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-        n_blocks = (
-            self.cfg.num_spatial_blocks
-            if self.cfg.num_spatial_blocks > 0
-            else max(1, math.ceil(self.cfg.max_gaussians / max(1, self.cfg.block_max_gaussians)))
-        )
+        if self.cfg.num_spatial_blocks > 0:
+            n_blocks = int(self.cfg.num_spatial_blocks)
+        else:
+            is_huge_res = (images.width * images.height) > 4_000_000
+            if len(admitted_views) < 48 and self.cfg.max_gaussians <= 4_000_000 and not is_huge_res:
+                n_blocks = 1
+            else:
+                n_blocks = max(1, math.ceil(self.cfg.max_gaussians / max(1, self.cfg.block_max_gaussians)))
+                if len(admitted_views) < 48 and not is_huge_res:
+                    n_blocks = min(n_blocks, 2)
 
         if n_blocks <= 1:
             single_ckpt = (out_dir / "stage3_single" / "step_ckpt.pt") if self.cfg.resume else None
@@ -418,6 +423,7 @@ class SpatialBlockEngine:
                 block_label=f"Block {seq_pos + 1}/{len(ordered_blocks)} (id={blk.block_id})",
                 heldout_views_override=b_held,
                 freeze_cameras=True,
+                freeze_exposure=(self.cfg.block_coarse_steps > 0),
                 context_gaussians=ctx_gpu,
                 interior_bounds=(blk.interior_min, blk.interior_max),
                 halo_bounds=(blk.halo_min, blk.halo_max),

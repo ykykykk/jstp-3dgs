@@ -81,6 +81,7 @@ def _render_gsplat_2dgs_batch(
     track_2d_grad: bool = False,
     need_depth: bool = True,
     packed: bool = True,
+    absgrad: bool = False,
     distloss: bool = False,
     depth_mode: str = "median",
 ) -> BatchRenderOutput:
@@ -198,7 +199,7 @@ def _render_gsplat_2dgs_batch(
             flatten_ids,
             backgrounds=None,
             packed=True,
-            absgrad=False,
+            absgrad=bool(absgrad),
             distloss=bool(distloss),
         )
         alpha = alphas[:, :, :, 0]
@@ -262,7 +263,7 @@ def _render_gsplat_2dgs_batch(
         backgrounds=None,
         tile_size=tile_size,
         packed=False,
-        absgrad=False,
+        absgrad=bool(absgrad),
         distloss=bool(distloss),
         depth_mode=str(depth_mode),
     )
@@ -578,7 +579,7 @@ def render_gaussians_batch(
                     T_b, K_b, width, height,
                     sh_degree=sh_degree, bg_color=bg_color, tile_size=tile_size,
                     scale_blur_factor=scale_blur_factor, track_2d_grad=track_2d_grad,
-                    need_depth=need_depth, packed=packed, distloss=distloss, depth_mode=depth_mode,
+                    need_depth=need_depth, packed=packed, absgrad=absgrad, distloss=distloss, depth_mode=depth_mode,
                 )
             return _render_gsplat_batch(
                 means, quats, log_scales, opacity_logits, sh_coeffs,

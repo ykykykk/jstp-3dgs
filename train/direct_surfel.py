@@ -55,10 +55,24 @@ def _select_mvs_keyframes(
     d_nz = dmat + torch.eye(n_tr, device=dmat.device) * 1e9
     med_step = float(d_nz.min(dim=-1).values.median().clamp_min(1e-4).item())
 
-    # Uniformly subsample reference keyframes across trajectory (preserves full loop/corridor coverage)
+    # Hybrid keyframe selection: 50% uniform along trajectory + 50% spatial farthest-point sampling
+    # so outer perimeter aerial strips and sparse loop corners ALWAYS receive dense MVS coverage!
     k_ref = min(max(2, int(max_keyframes)), n_tr)
     if k_ref < n_tr:
-        ref_locs = [int((i * n_tr) // k_ref) for i in range(k_ref)]
+        k_uni = max(2, k_ref // 2)
+        chosen_set: list[int] = [int((i * n_tr) // k_uni) for i in range(k_uni)]
+        chosen_mask = torch.zeros(n_tr, dtype=torch.bool, device=dmat.device)
+        chosen_mask[chosen_set] = True
+        min_d_to_sel = dmat[:, chosen_set].min(dim=1).values
+        while len(chosen_set) < k_ref:
+            cand_d = torch.where(chosen_mask, torch.full_like(min_d_to_sel, -1.0), min_d_to_sel)
+            nxt = int(cand_d.argmax().item())
+            if float(cand_d[nxt].item()) < 0.0:
+                break
+            chosen_set.append(nxt)
+            chosen_mask[nxt] = True
+            min_d_to_sel = torch.minimum(min_d_to_sel, dmat[:, nxt])
+        ref_locs = sorted(chosen_set)
     else:
         ref_locs = list(range(n_tr))
 
@@ -205,6 +219,51 @@ def _plane_sweep_zncc_single(
     return depth_out, best_score, tex_std
 
 
+def _make_circular_kernel(radius: int, dev: torch.device) -> Tensor:
+    """Isotropic smooth circular-disk kernel [1, 1, 2r+1, 2r+1] (avoids L-inf box-filter square artifacts!)."""
+    r = max(1, int(radius))
+    ax = torch.arange(-r, r + 1, device=dev, dtype=torch.float32)
+    gy, gx = torch.meshgrid(ax, ax, indexing="ij")
+    dist2 = gx * gx + gy * gy
+    mask = dist2 <= float(r * r)
+    # Smooth radial cosine-like falloff inside circular disk
+    w = torch.where(mask, torch.exp(-0.5 * dist2 / max(1.0, (0.55 * float(r)) ** 2)), torch.zeros_like(dist2))
+    w = w / w.sum().clamp_min(1e-8)
+    return w.view(1, 1, 2 * r + 1, 2 * r + 1).contiguous()
+
+
+@torch.no_grad()
+def _inpaint_depth_circular_safe(
+    dep_hw: Tensor,
+    valid_hw: Tensor,
+    *,
+    radius: int = 9,
+    passes: int = 4,
+    max_rel_spread: float = 0.12,
+    require_surrounded: bool = False,
+) -> tuple[Tensor, Tensor]:
+    """Isotropic circular depth inpainting with edge-stopping spread guard (seals smooth roofs without square patches or cliff smearing)."""
+    dev = dep_hw.device
+    kern = _make_circular_kernel(radius, dev)
+    r = max(1, int(radius))
+    dep_fill = torch.where(valid_hw, dep_hw, torch.zeros_like(dep_hw)).unsqueeze(0).unsqueeze(0)
+    w_fill = valid_hw.float().unsqueeze(0).unsqueeze(0)
+    min_den = 0.22 if require_surrounded else 0.04
+    for _ in range(max(1, int(passes))):
+        num_d = F.conv2d(dep_fill, kern, padding=r)
+        den_d = F.conv2d(w_fill, kern, padding=r)
+        mean_d = num_d / den_d.clamp_min(1e-5)
+        # Edge-stopping guard: check weighted variance of surrounding known depths so we NEVER bridge across cliff/building jumps!
+        num_d2 = F.conv2d(dep_fill * dep_fill, kern, padding=r)
+        var_d = (num_d2 / den_d.clamp_min(1e-5) - mean_d * mean_d).clamp_min(0.0)
+        rel_std = torch.sqrt(var_d + 1e-10) / mean_d.clamp_min(1e-4)
+        smooth_ok = (den_d >= min_den) & (rel_std <= float(max_rel_spread))
+        need_f = (w_fill < 0.5) & smooth_ok
+        dep_fill = torch.where(need_f, mean_d, dep_fill)
+        w_fill = torch.where(need_f, torch.ones_like(w_fill), w_fill)
+    return dep_fill[0, 0], (w_fill[0, 0] > 0.5)
+
+
 @torch.no_grad()
 def build_direct_surfel_seed(
     images,
@@ -218,6 +277,7 @@ def build_direct_surfel_seed(
     zncc_thresh: float = 0.62,
     rel_depth_tol: float = 0.025,
     max_new_surfels: int = 350_000,
+    is_2dgs: bool = True,
     dev: torch.device | None = None,
 ) -> dict[str, Tensor]:
     """Generate oriented, geometrically consistent 2D surfels directly from multi-view ZNCC plane-sweep on GPU.
@@ -286,6 +346,8 @@ def build_direct_surfel_seed(
 
     depths_map: dict[int, Tensor] = {}
     valid_map: dict[int, Tensor] = {}
+    score_map: dict[int, Tensor] = {}
+    tstd_map: dict[int, Tensor] = {}
 
     for rl in ref_locs:
         srcs = nbr_map.get(rl, [])
@@ -315,7 +377,7 @@ def build_direct_surfel_seed(
             img_cache[rl].unsqueeze(0), src_t, T_r, T_srcs, K_sw, d_min, d_max, num_planes=num_planes
         )
         # Keep confident textured surfaces OR very high-ZNCC smooth surfaces
-        ok = ((sc >= float(zncc_thresh)) & (tstd >= 0.012)) | ((sc >= min(0.84, float(zncc_thresh) + 0.14)) & (tstd >= 0.005))
+        ok = ((sc >= float(zncc_thresh)) & (tstd >= 0.010)) | ((sc >= min(0.84, float(zncc_thresh) + 0.14)) & (tstd >= 0.004))
         # Trim 2-px border
         ok[:2, :] = False
         ok[-2:, :] = False
@@ -323,6 +385,8 @@ def build_direct_surfel_seed(
         ok[:, -2:] = False
         depths_map[rl] = dep
         valid_map[rl] = ok
+        score_map[rl] = sc
+        tstd_map[rl] = tstd
 
     # Step 2: Multi-view geometric depth consistency filtering across reference keyframes!
     fx, fy, cx, cy = float(K_sw[0, 0]), float(K_sw[1, 1]), float(K_sw[0, 2]), float(K_sw[1, 2])
@@ -331,7 +395,7 @@ def build_direct_surfel_seed(
     gy, gx = torch.meshgrid(ys, xs, indexing="ij")
     rays_sw = torch.stack(((gx - cx) / fx, (gy - cy) / fy, torch.ones_like(gx)), dim=-1)  # [sh, sw, 3]
 
-    # Map each ref keyframe to its nearest 4 OTHER ref keyframes for mutual consistency checks
+    # Map each ref keyframe to its nearest 6 OTHER ref keyframes for mutual consistency checks
     ref_centers = torch.stack([-(poses_tr[rl, :3, :3].t() @ poses_tr[rl, :3, 3]) for rl in ref_locs], dim=0)
     ref_fwds = F.normalize(torch.stack([poses_tr[rl, :3, :3].t()[:, 2] for rl in ref_locs], dim=0), dim=-1)
     ref_d2 = torch.cdist(ref_centers, ref_centers).square()
@@ -340,7 +404,7 @@ def build_direct_surfel_seed(
     ref_cost.fill_diagonal_(1e18)
 
     pts_parts, nrm_parts, col_parts, sc_parts = [], [], [], []
-    k_chk = min(4, len(ref_locs) - 1)
+    k_chk = min(6, len(ref_locs) - 1)
 
     for idx_r, rl in enumerate(ref_locs):
         if rl not in depths_map:
@@ -383,14 +447,19 @@ def build_direct_surfel_seed(
         N_flat = nrm_int[smooth_n]
         D_flat = d_c[smooth_n]
         C_flat = img_cache[rl][:, 1:-1, 1:-1].permute(1, 2, 0)[smooth_n]
+        S_flat = score_map[rl][1:-1, 1:-1][smooth_n]
 
         if P_flat.size(0) == 0:
             continue
 
         # Multi-view geometric depth consistency against nearest k_chk reference keyframes
+        # Uses adaptive coverage-aware agreement so high-overlap interiors require 3-view consensus (zero floaters)
+        # while low-overlap perimeter regions seen by only 2-3 keyframes are still cleanly seeded (zero edge voids!).
         nbr_r_ids = [ref_locs[j] for j in torch.topk(ref_cost[idx_r], k=k_chk, largest=False).indices.tolist() if ref_locs[j] in depths_map]
+        cons_mask_hw = torch.zeros((sh, sw), device=dev, dtype=torch.bool)
         if nbr_r_ids:
             agree = torch.zeros(P_flat.size(0), device=dev, dtype=torch.int32)
+            n_cov = torch.zeros(P_flat.size(0), device=dev, dtype=torch.int32)
             for nl in nbr_r_ids:
                 Tn = poses_tr[nl]
                 pn = P_flat @ Tn[:3, :3].t() + Tn[:3, 3]
@@ -401,19 +470,51 @@ def build_direct_surfel_seed(
                 dn_samp = depths_map[nl][vn.clamp(0, sh - 1), un.clamp(0, sw - 1)]
                 vn_ok = valid_map[nl][vn.clamp(0, sh - 1), un.clamp(0, sw - 1)]
                 match = inb & vn_ok & ((zn - dn_samp).abs() <= float(rel_depth_tol) * zn)
+                n_cov += inb.int()
                 agree += match.int()
-            min_ag = 3 if (is_huge_img and len(nbr_r_ids) >= 4) else (2 if len(nbr_r_ids) >= 3 else 1)
-            keep_c = agree >= min_ag
+            if is_huge_img:
+                req_ag = torch.where(n_cov >= 4, 3, torch.where(n_cov >= 2, 2, 1))
+                keep_c = (agree >= req_ag) & ((n_cov >= 2) | (S_flat >= max(0.76, float(zncc_thresh) + 0.08)))
+            else:
+                req_ag = torch.where(n_cov >= 3, 2, 1)
+                keep_c = agree >= req_ag
             if not keep_c.any():
                 continue
+            # Record surviving consistent pixels in 2D map for smooth low-texture roof inpainting
+            int_coords = smooth_n.nonzero(as_tuple=False)[keep_c]
+            cons_mask_hw[int_coords[:, 0] + 1, int_coords[:, 1] + 1] = True
             P_flat, N_flat, D_flat, C_flat = P_flat[keep_c], N_flat[keep_c], D_flat[keep_c], C_flat[keep_c]
+        else:
+            cons_mask_hw[1:-1, 1:-1] = smooth_n
 
-        # Footprint scale directly from pixel size at depth D (calibrated to 2DGS disc radius!)
+        # Footprint scale directly from pixel size at depth D (calibrated to disc/ellipsoid radius!)
         s_xy = (0.65 * D_flat / max(20.0, fx)).clamp(min=0.0004 * ext, max=0.04 * ext)
         pts_parts.append(P_flat)
         nrm_parts.append(N_flat)
         col_parts.append(C_flat)
         sc_parts.append(s_xy)
+
+        # Smooth low-texture surface planar fill (e.g. featureless 100m metal roofs / painted walls where ZNCC < thresh):
+        # 10-pass isotropic circular inpaint (r=9 @ 560px -> bridges up to ~180px roofs!) with strict rel_std <= 0.08 cliff stop!
+        if int(cons_mask_hw.sum().item()) >= 64:
+            r_fill = min(9, max(2, min(sh, sw) // 16))
+            p_fill = min(10, max(2, min(sh, sw) // 32))
+            dep_in, ok_in = _inpaint_depth_circular_safe(
+                dep_r, cons_mask_hw, radius=r_fill, passes=p_fill, max_rel_spread=0.08, require_surrounded=True
+            )
+            fill_m = ok_in & (~cons_mask_hw) & (tstd_map[rl] < 0.035)
+            # Subsample 2x2 so filled flat roofs add compact, solid overlapping base primitives without crowding budget
+            sub_m = torch.zeros_like(fill_m)
+            sub_m[2:-2:2, 2:-2:2] = fill_m[2:-2:2, 2:-2:2]
+            if sub_m.any():
+                P_f = (rays_sw[sub_m] * dep_in[sub_m].unsqueeze(-1)) @ R_r_t.t() + c_r.unsqueeze(0)
+                N_f = F.normalize(c_r.unsqueeze(0) - P_f, dim=-1)
+                C_f = img_cache[rl].permute(1, 2, 0)[sub_m]
+                S_f = (1.65 * dep_in[sub_m] / max(20.0, fx)).clamp(min=0.0005 * ext, max=0.04 * ext)
+                pts_parts.append(P_f)
+                nrm_parts.append(N_f)
+                col_parts.append(C_f)
+                sc_parts.append(S_f)
 
     if not pts_parts:
         return empty
@@ -448,14 +549,16 @@ def build_direct_surfel_seed(
     n_fin = int(u_p.size(0))
     quats = _normal_to_quat(u_n)
     ls_xy = torch.log(u_s.clamp_min(1e-5))
-    log_scales = torch.stack((ls_xy, ls_xy, ls_xy - 4.0), dim=-1)
+    z_offset = 4.0 if bool(is_2dgs) else 1.2
+    log_scales = torch.stack((ls_xy, ls_xy, ls_xy - z_offset), dim=-1)
     op_logits = torch.full((n_fin, 1), 0.15, device=dev, dtype=torch.float32)  # sigmoid(0.15) ~ 0.54 solid surface
     sh_dc = _rgb_to_sh_dc(u_c).unsqueeze(1)  # [N, 1, 3]
 
     dt = perf_counter() - t0
+    kind_s = "oriented 2D surfels" if bool(is_2dgs) else "surface-seated 3D ellipsoids"
     print(
         f"[Stage 3/3 DirectSurfel] ZNCC plane-sweep ({len(ref_locs)} keyframes @ {sw}x{sh}) -> "
-        f"{all_p.size(0):,} raw -> {n_fin:,} oriented 2D surfels (vox={vox_size:.4f}, {dt:.2f}s)",
+        f"{all_p.size(0):,} raw -> {n_fin:,} {kind_s} (vox={vox_size:.4f}, {dt:.2f}s)",
         flush=True,
     )
     return {
@@ -481,13 +584,20 @@ def residual_guided_surfel_reseed(
     sample_views: int = 8,
     max_add: int = 40_000,
     seed: int = 42,
+    surface_mode: str = "2dgs",
     native_tiles: list[tuple[int, int, int, int]] | None = None,
+    valid_tiles_by_view: dict[int, list[int]] | None = None,
+    view_priority: dict[int, float] | None = None,
+    halo_bounds: tuple[Tensor, Tensor] | None = None,
+    context_gaussians: dict[str, Tensor] | None = None,
 ) -> int:
-    """Spawn oriented 2D surfels directly on high-photometric-error pixels using rendered median depth & normals.
+    """Spawn oriented 2D surfels or surface-seated 3D ellipsoids on high-error / coverage-hole pixels.
 
-    Supports exact 1:1 native-pixel tiles on >4MP photos (zero downscaling, bounded VRAM even at 8M+ Gaussians!).
+    Uses isotropic circular edge-stopping depth inpainting (zero square-patch artifacts!) and supports exact 1:1
+    native-pixel tiles + multi-block halo-bounded reseeding.
     """
     from .growth import preserve_adam_after_adc
+    from .losses import concat_context_gaussians
     from .renderer import render_gaussians
 
     room = int(max_gaussians) - int(field.num_gaussians)
@@ -497,11 +607,28 @@ def residual_guided_surfel_reseed(
     orig_w, orig_h = images.width, images.height
     K_full = field.view_K(orig_w, orig_h)
     sh_deg = int(getattr(field, "sh_degree", 3))
+    is_2dgs = str(surface_mode).lower() == "2dgs"
 
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
     k_pick = min(int(sample_views), len(train_views))
-    pick_ids = [train_views[int(i)] for i in torch.randperm(len(train_views), generator=gen)[:k_pick].tolist()]
+    # Bias 65% of sampled views toward highest recent loss / lowest alpha views when tracked, 35% uniform random!
+    if view_priority and len(train_views) > k_pick:
+        k_prio = max(1, int(0.65 * float(k_pick)))
+        ranked = sorted(train_views, key=lambda v: float(view_priority.get(v, 0.0)), reverse=True)
+        prio_pool = ranked[: min(len(ranked), max(k_prio * 2, k_pick))]
+        perm_p = torch.randperm(len(prio_pool), generator=gen)[:k_prio].tolist()
+        chosen = [prio_pool[i] for i in perm_p]
+        chosen_set = set(chosen)
+        rem_views = [v for v in train_views if v not in chosen_set]
+        if rem_views and len(chosen) < k_pick:
+            perm_r = torch.randperm(len(rem_views), generator=gen)[: (k_pick - len(chosen))].tolist()
+            chosen.extend(rem_views[i] for i in perm_r)
+        pick_ids = chosen[:k_pick]
+    else:
+        pick_ids = [train_views[int(i)] for i in torch.randperm(len(train_views), generator=gen)[:k_pick].tolist()]
     budget_per_v = max(64, min(room, int(max_add)) // max(1, k_pick))
+    hal_min = halo_bounds[0].to(device=dev, dtype=torch.float32).view(1, 3) if halo_bounds is not None else None
+    hal_max = halo_bounds[1].to(device=dev, dtype=torch.float32).view(1, 3) if halo_bounds is not None else None
 
     add_m, add_q, add_s, add_o, add_dc, add_rest = [], [], [], [], [], []
     n_rest = int(field.sh_rest.size(1))
@@ -509,7 +636,12 @@ def residual_guided_surfel_reseed(
     for idx_v, vid in enumerate(pick_ids):
         T_w2c = field.view_pose_w2c(vid).detach()
         if native_tiles:
-            tx, ty, cw, ch = native_tiles[int(torch.randint(0, len(native_tiles), (1,), generator=gen).item())]
+            vtiles = valid_tiles_by_view.get(vid) if valid_tiles_by_view else None
+            if vtiles:
+                t_sel = vtiles[int(torch.randint(0, len(vtiles), (1,), generator=gen).item())]
+            else:
+                t_sel = int(torch.randint(0, len(native_tiles), (1,), generator=gen).item())
+            tx, ty, cw, ch = native_tiles[t_sel]
             gt = images.get_rgb_crop(vid, tx, ty, cw, ch, dev)
             w, h = int(gt.size(1)), int(gt.size(0))
             K = K_full.clone()
@@ -521,41 +653,35 @@ def residual_guided_surfel_reseed(
             K = K_full
         fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
         _, m_r, q_r, ls_r, op_r, sh_r = field.render_attributes_for_views(T_w2c, K, w, h, sh_degree_override=sh_deg)
-        out = render_gaussians(
-            m_r.detach(), q_r.detach(), ls_r.detach(),
-            op_r.detach(), sh_r.detach(), T_w2c, K, w, h,
-            sh_degree=sh_deg, need_depth=True, surface_mode="2dgs", packed=True,
-            expected_depth=True, depth_mode="median",
+        r_m, r_q, r_ls, r_op, r_sh, _ = concat_context_gaussians(
+            m_r.detach(), q_r.detach(), ls_r.detach(), op_r.detach(), sh_r.detach(),
+            context_gaussians, T_w2c=T_w2c, K=K, width=w, height=h,
         )
-        del m_r, q_r, ls_r, op_r, sh_r
+        out = render_gaussians(
+            r_m, r_q, r_ls, r_op, r_sh, T_w2c, K, w, h,
+            sh_degree=sh_deg, need_depth=True, surface_mode=("2dgs" if is_2dgs else "3dgs"),
+            packed=True, antialiased=True, expected_depth=True, depth_mode="median",
+        )
+        del m_r, q_r, ls_r, op_r, sh_r, r_m, r_q, r_ls, r_op, r_sh
         rgb_p = field.apply_view_exposure(out.rgb, vid) if field.use_exposure else out.rgb
-        dep = out.median_depth if out.median_depth is not None else out.depth
+        dep = out.median_depth if (is_2dgs and out.median_depth is not None) else out.depth
         if dep is None:
             continue
         err = (rgb_p - gt).abs().mean(dim=-1)  # [H, W]
         dep_safe = torch.where(torch.isfinite(dep), dep, torch.zeros_like(dep))
-        valid_direct = (dep_safe > 0.12 * ext) & (dep_safe < 8.0 * ext) & (out.alpha > 0.15)
+        valid_direct = (dep_safe > 0.12 * ext) & (dep_safe < 8.0 * ext) & (out.alpha > 0.20)
         if int(valid_direct.sum().item()) < 32:
             continue
 
-        # Multi-pass spatial depth dilation so true coverage holes (alpha <= 0.15, e.g. smooth flat roofs)
-        # inherit exact surrounding surface depth and get sealed watertight with covering surfels!
-        dep_fill = torch.where(valid_direct, dep_safe, torch.zeros_like(dep_safe)).unsqueeze(0).unsqueeze(0)
-        w_fill = valid_direct.float().unsqueeze(0).unsqueeze(0)
-        for _ in range(6):
-            num_d = F.avg_pool2d(dep_fill, kernel_size=21, stride=1, padding=10)
-            den_d = F.avg_pool2d(w_fill, kernel_size=21, stride=1, padding=10)
-            has_nb = den_d > 1e-4
-            inpaint = torch.where(has_nb, num_d / den_d.clamp_min(1e-4), torch.zeros_like(num_d))
-            need_f = (w_fill < 0.5) & has_nb
-            dep_fill = torch.where(need_f, inpaint, dep_fill)
-            w_fill = torch.where(need_f, torch.ones_like(w_fill), w_fill)
-        dep_eff = dep_fill[0, 0]
-        valid = (w_fill[0, 0] > 0.5) & (dep_eff > 0.12 * ext) & (dep_eff < 8.0 * ext)
-        is_hole = valid & (out.alpha < 0.50)
+        # Isotropic circular edge-stopping depth inpainting (seals smooth roof voids WITHOUT 121x121 box artifacts!)
+        dep_eff, valid_in = _inpaint_depth_circular_safe(
+            dep_safe, valid_direct, radius=11, passes=4, max_rel_spread=0.10, require_surrounded=False
+        )
+        valid = valid_in & (dep_eff > 0.12 * ext) & (dep_eff < 8.0 * ext)
+        is_hole = valid & (out.alpha < 0.55)
 
-        # Target genuine coverage holes (alpha < 0.72, including true alpha=0 voids!) or large photometric residual (> 0.12)
-        hole_or_err = valid & ((out.alpha < 0.72) | (err > 0.12))
+        # Target genuine coverage holes (alpha < 0.72) or large photometric residual (> 0.10)
+        hole_or_err = valid & ((out.alpha < 0.72) | (err > 0.10))
         if int(hole_or_err.sum().item()) < 32:
             continue
         score = torch.where(
@@ -563,11 +689,11 @@ def residual_guided_surfel_reseed(
             err + torch.where(is_hole, 0.75 * (1.0 - out.alpha.clamp(0.0, 1.0)), 0.35 * (1.0 - out.alpha.clamp(0.0, 1.0))),
             torch.full_like(err, -1.0),
         )
-        # 2x2 strided subsampling prevents spawning 4 duplicate surfels on adjacent pixels
+        # 2x2 strided subsampling prevents spawning 4 duplicate splats on adjacent pixels
         score_sub = score[::2, ::2]
         flat_s = score_sub.reshape(-1)
         ws = score_sub.size(1)
-        k_take = min(budget_per_v, int((flat_s > 0.10).sum().item()))
+        k_take = min(budget_per_v, int((flat_s > 0.09).sum().item()))
         if k_take < 16:
             continue
         top_idx_s = torch.topk(flat_s, k=k_take, largest=True).indices
@@ -585,7 +711,18 @@ def residual_guided_surfel_reseed(
         c_w = -(R_t @ T_w2c[:3, 3])
         pw = pc @ R_t.t() + c_w.unsqueeze(0)
 
-        # Orient using rendered world-space surface normals (camera-facing fallback inside alpha=0 holes)
+        # In multi-block mode, only spawn new splats inside this block's halo bounds!
+        if hal_min is not None and hal_max is not None:
+            in_hal = ((pw >= hal_min) & (pw <= hal_max)).all(dim=-1)
+            if int(in_hal.sum().item()) < 16:
+                continue
+            pw = pw[in_hal]
+            z = z[in_hal]
+            sel_hole = sel_hole[in_hal]
+            top_idx = top_idx[in_hal]
+            k_take = int(pw.size(0))
+
+        # Orient using rendered world-space surface normals (camera-facing fallback inside alpha=0 holes or 3DGS)
         v_dir = F.normalize(c_w.unsqueeze(0) - pw, dim=-1)
         nrm_src = out.normals_from_depth if out.normals_from_depth is not None else out.normals
         if nrm_src is not None:
@@ -597,13 +734,15 @@ def residual_guided_surfel_reseed(
         else:
             n_w = v_dir
 
-        # Hole-sealing surfels use wider 2.2x footprint & solid initial opacity so smooth flat roofs seal cleanly!
-        px_mult = torch.where(sel_hole, torch.full_like(z, 2.2), torch.full_like(z, 0.75))
-        s_xy = (px_mult * z / max(20.0, fx)).clamp(min=0.0004 * ext, max=0.04 * ext)
+        # Hole-sealing splats use wider 3.5x overlapping footprint (solid watertight patch, never sparse confetti dots!);
+        # detail-refining splats use crisp 0.70x native pixel footprint.
+        px_mult = torch.where(sel_hole, torch.full_like(z, 3.5), torch.full_like(z, 0.70))
+        s_xy = (px_mult * z / max(20.0, fx)).clamp(min=0.0002 * ext, max=0.04 * ext)
         ls_xy = torch.log(s_xy)
-        ls = torch.stack((ls_xy, ls_xy, ls_xy - 4.0), dim=-1)
+        z_off = 4.0 if is_2dgs else 1.2
+        ls = torch.stack((ls_xy, ls_xy, ls_xy - z_off), dim=-1)
         gt_col = gt.reshape(-1, 3)[top_idx].clamp(0.0, 1.0)
-        op_init = torch.where(sel_hole, torch.full_like(z, 0.45), torch.full_like(z, -0.35)).unsqueeze(-1)
+        op_init = torch.where(sel_hole, torch.full_like(z, 0.55), torch.full_like(z, -0.35)).unsqueeze(-1)
 
         add_m.append(pw)
         add_q.append(_normal_to_quat(n_w))

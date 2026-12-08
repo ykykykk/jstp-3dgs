@@ -73,7 +73,7 @@ def align_heldout_chunk(
             return apply_fixed_exposure(rgb_bhwc)
         if not use_opt_exp:
             return rgb_bhwc
-        return (rgb_bhwc * gain_h.clamp(0.5, 1.8) + bias_h.clamp(-0.35, 0.35)).clamp(0.0, 1.0)
+        return (rgb_bhwc * gain_h.clamp(0.72, 1.38) + bias_h.clamp(-0.18, 0.18)).clamp(0.0, 1.0)
 
     def _eval_full_exact(T_batch: Tensor) -> tuple[list[float], list[float]]:
         psnrs_out, alphas_out = [], []
@@ -90,8 +90,8 @@ def align_heldout_chunk(
                 if apply_fixed_exposure is not None:
                     pred_c = apply_fixed_exposure(pred_c.unsqueeze(0).to(dev))[0].cpu()
                 elif use_opt_exp:
-                    g_c = gain_h[ci].detach().cpu().clamp(0.5, 1.8)
-                    b_c = bias_h[ci].detach().cpu().clamp(-0.35, 0.35)
+                    g_c = gain_h[ci].detach().cpu().clamp(0.72, 1.38)
+                    b_c = bias_h[ci].detach().cpu().clamp(-0.18, 0.18)
                     pred_c = (pred_c * g_c + b_c).clamp(0.0, 1.0)
                 psnrs_out.append(psnr_from_rgb(pred_c, gt_c))
                 alphas_out.append(float(alp_c.mean().item()))
@@ -176,7 +176,7 @@ def align_heldout_chunk(
             )
             ph = _apply_exp(oh.rgb)
             exp_reg_h = (
-                0.05 * ((gain_h - 1.0).square().mean() + bias_h.square().mean())
+                0.01 * ((gain_h - 1.0).square().mean() + bias_h.square().mean())
                 if use_opt_exp
                 else ph.new_zeros(())
             )

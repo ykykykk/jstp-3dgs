@@ -39,9 +39,13 @@ def _write_minimal_colmap_sparse(sparse_dir: Path, poses_w2c: list[torch.Tensor]
 
 
 def test_presets_and_doctor(dev: torch.device) -> None:
-    for name in ("smoke", "standard", "ultra", "mega", "cpu_smoke", "low_gpu", "full", "giga"):
+    for name in ("smoke", "standard", "ultra", "high_density", "mega", "cpu_smoke", "low_gpu", "full", "giga"):
         cfg = get_preset_config(name)
         assert cfg.max_gaussians > 0 and cfg.consolidation_steps > 0
+    # Hard architectural invariant: all production presets enforce zero image downscaling!
+    for name in ("standard", "ultra", "high_density", "mega", "giga"):
+        cfg = get_preset_config(name)
+        assert cfg.image_width == 0 and cfg.image_height == 0 and cfg.coarse_warmup_frac == 0.0, f"{name} broke zero-downscaling invariant!"
     diag = get_backend_diagnostics()
     assert "torch_version" in diag and "cuda_available" in diag
 

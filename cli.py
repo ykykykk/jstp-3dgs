@@ -103,7 +103,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
 
     base_cfg = get_preset_config(args.preset)
     adc_until_ov = (
-        max(1, int(round(float(args.consolidation_steps) * 0.65)))
+        max(1, int(round(float(args.consolidation_steps) * 0.55)))
         if args.consolidation_steps is not None
         else None
     )
@@ -126,7 +126,8 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         local_world_size=args.local_world_size,
         num_spatial_blocks=args.num_blocks,
         block_max_gaussians=args.block_max_gaussians,
-        use_exposure=True if getattr(args, "use_exposure", False) else None,
+        use_exposure=getattr(args, "use_exposure", None),
+        transient_robust_loss=getattr(args, "transient_robust_loss", None),
         refine_poses=True if getattr(args, "refine_poses", False) else None,
         optimize_distortion=getattr(args, "optimize_distortion", None),
         resume=True if args.resume else None,
@@ -196,7 +197,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
     k1_val = float(field.distortion[0].item()) if hasattr(field, "distortion") else float(getattr(align_rep, "calibrated_k1", 0.0))
     k2_val = float(field.distortion[1].item()) if hasattr(field, "distortion") else float(getattr(align_rep, "calibrated_k2", 0.0))
     undistorted_from: tuple[float, float] | None = None
-    if cfg.surface_mode == "2dgs" and (abs(k1_val) + abs(k2_val) > 1e-5) and hasattr(images, "set_radial_undistort"):
+    if (abs(k1_val) + abs(k2_val) > 1e-5) and hasattr(images, "set_radial_undistort"):
         K_s2 = field.view_K(images.width, images.height)
         fx_s2, fy_s2 = float(K_s2[0, 0].item()), float(K_s2[1, 1].item())
         cx_s2, cy_s2 = float(K_s2[0, 2].item()), float(K_s2[1, 2].item())
@@ -208,7 +209,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
                     field.distortion.zero_()
             print(
                 f"[Stage 2->3 Undistort] applied radial undistortion "
-                f"(k1={undistorted_from[0]:.5f}, k2={undistorted_from[1]:.5f}) for pinhole 2DGS & mesh extraction",
+                f"(k1={undistorted_from[0]:.5f}, k2={undistorted_from[1]:.5f}) for exact pinhole {cfg.surface_mode.upper()} & mesh extraction",
                 flush=True,
             )
 
@@ -429,7 +430,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
                     _render_preview_view(vid, means, quats, log_scales, op_logits, sh_coeffs)
         elif ply_path.is_file():
             load_full_preview = cons_rep.final_gaussians <= 300_000
-            if not load_full_preview and dev.type == "cuda" and cons_rep.final_gaussians <= 8_000_000:
+            if not load_full_preview and dev.type == "cuda" and cons_rep.final_gaussians <= 14_000_000:
                 try:
                     cuda_idx = dev.index if dev.index is not None else torch.cuda.current_device()
                     free_b, _ = torch.cuda.mem_get_info(cuda_idx)
@@ -488,6 +489,17 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         preview_1to1_path = save_comparison_grid(
             out_dir / "preview_native_1to1.png", gt_crops_1to1, pred_crops_1to1, max_col_width=0
         )
+    # In multi-block mode, update reported train_psnr from the full merged-PLY evaluation rather than pre-merge per-block scaffold PSNR
+    if cons_rep.num_blocks_merged > 1 and per_view_psnr:
+        h_ev = int(cfg.holdout_every or 0)
+        h_off = (int(cfg.holdout_offset) % h_ev) if h_ev > 0 else 0
+        tr_pv = [
+            float(r["psnr"])
+            for r in per_view_psnr
+            if h_ev <= 0 or (int(r["view_idx"]) % h_ev != h_off)
+        ]
+        if tr_pv:
+            cons_rep.train_psnr = round(sum(tr_pv) / float(len(tr_pv)), 2)
 
     # Clean sky-dome/underground/giant floaters, clamp WebGL-safe 2DGS scale_2, and align PLY + transforms upright (-Y up)
     export_clean_info: dict = {}
@@ -936,7 +948,18 @@ def main(argv=None) -> None:
     pr.add_argument("--aruco-size-m", type=float, default=None, help="Uniform ArUco marker side length in meters (overrides default ID range table)")
     pr.add_argument("--origin-id", type=int, default=None, help="Optional ArUco marker ID to define world origin (0,0,0) and +X yaw")
     pr.add_argument("--collision-approx", default="none", choices=("none", "sdf", "convexDecomposition"), help="UsdPhysics MeshCollisionAPI approximation for Isaac Sim")
-    pr.add_argument("--use-exposure", action="store_true", help="Enable regularized per-view affine exposure adaptation for multi-flight outdoor lighting shifts")
+    pr.add_argument(
+        "--use-exposure",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable zero-mean anchored per-view affine exposure adaptation for outdoor lighting shifts",
+    )
+    pr.add_argument(
+        "--transient-robust-loss",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable unsupervised transient/occluder robust weighting (e.g. drone landing gear, moving objects)",
+    )
     pr.add_argument("--refine-poses", action="store_true", help="Allow Stage 3 camera pose refinement (first 25%% steps with 2D-3D track anchors; default: geometry-locked)")
     pr.add_argument(
         "--optimize-distortion",

@@ -654,6 +654,69 @@ def test_v31_frustum_cull_ssim_and_area_split(dev: torch.device) -> None:
     assert flat_gap >= 3.99, f"2DGS split lost flat normal scale_2: min_gap={flat_gap:.3f}"
 
 
+def test_v32_circular_inpaint_transient_and_multiblock_exposure(dev: torch.device) -> None:
+    from ..train.direct_surfel import _inpaint_depth_circular_safe
+    from ..train.losses import _transient_occluder_weights
+
+    # 1. Circular edge-stopping depth inpainting: fills smooth bounded void isotropically, blocks 50% cliff jump!
+    H, W = 64, 64
+    dep = torch.full((H, W), 3.0, device=dev)
+    valid = torch.ones((H, W), dtype=torch.bool, device=dev)
+    # Punch a small circular hole in smooth plane
+    yy, xx = torch.meshgrid(torch.arange(H, device=dev), torch.arange(W, device=dev), indexing="ij")
+    hole = ((yy - 32) ** 2 + (xx - 32) ** 2) <= 49
+    valid[hole] = False
+    dep[hole] = 0.0
+    dep_out, ok_out = _inpaint_depth_circular_safe(dep, valid, radius=7, passes=3, max_rel_spread=0.08)
+    assert bool(ok_out[hole].all().item())
+    assert float((dep_out[hole] - 3.0).abs().max().item()) < 0.02
+
+    # Punch a hole straddling a 50% depth cliff (3.0 vs 6.0): edge-stopping guard must refuse to smear cliff!
+    dep2 = torch.where(xx < 32, torch.full((H, W), 3.0, device=dev), torch.full((H, W), 6.0, device=dev))
+    valid2 = torch.ones((H, W), dtype=torch.bool, device=dev)
+    valid2[28:36, 28:36] = False
+    dep2[28:36, 28:36] = 0.0
+    _, ok_cliff = _inpaint_depth_circular_safe(dep2, valid2, radius=7, passes=1, max_rel_spread=0.08)
+    assert not bool(ok_cliff[32, 32].item()), "edge-stopping inpaint smeared across a 50% depth cliff!"
+
+    # 2. Transient occluder weighting: downweights black landing-gear blob on alpha=1, preserves 1.0 on alpha=0 holes!
+    pred = torch.full((64, 64, 3), 0.65, device=dev)
+    tgt = pred.clone()
+    tgt[44:64, 0:20, :] = 0.02  # black occluder in bottom-left corner
+    tgt[0:12, 48:64, :] = 0.05  # genuine hole region
+    alpha = torch.ones((64, 64), device=dev)
+    alpha[0:12, 48:64] = 0.10
+    w = _transient_occluder_weights(pred, tgt, alpha)
+    assert float(w[50:60, 4:14].mean().item()) < 0.30, f"occluder blob not downweighted: {w[50:60, 4:14].mean().item()}"
+    assert float(w[2:10, 50:60].min().item()) == 1.0, "alpha<=0.75 coverage hole must retain exact 1.0 weight!"
+    assert float(w[10:30, 10:30].min().item()) > 0.98, "clean static pixels were falsely downweighted!"
+
+    # 3. 3DGS multi-block CoarseScaffold -> Phase-2 frozen exposure consistency
+    imgs, m_gt, q_gt, ls_gt, op_gt, sh_gt, poses, _ = _make_render_scene(dev, n_views=6)
+    cal = SceneScaleCalibration().to(dev)
+    cal.fit_from_seed(torch.zeros((2, 3), device=dev), m_gt)
+    ef = ExplicitGaussianField(
+        m_gt + 0.03 * torch.randn_like(m_gt), q_gt.clone(), ls_gt.clone(), torch.zeros_like(op_gt), sh_gt * 0.5,
+        num_views=6, init_focal=64.0, sh_degree=1, use_exposure=True,
+    ).to(dev)
+    for i, T in enumerate(poses):
+        ef.set_view_pose_w2c(i, T)
+    with tempfile.TemporaryDirectory() as td:
+        cfg_mb = get_preset_config("smoke").with_overrides(
+            surface_mode="3dgs", use_exposure=True, num_spatial_blocks=2,
+            block_coarse_steps=8, block_coarse_max_gaussians=96,
+            block_max_gaussians=120, consolidation_steps=12, adc_interval=6, adc_until_step=8,
+            holdout_every=0, resume=False,
+        )
+        rep_mb, ply_mb = SpatialBlockEngine(cfg_mb).consolidate_blocks(
+            ef, imgs, cal, admitted_views=list(range(6)), out_dir=Path(td), anchor_view=0, eval_heldout_align=False,
+        )
+        assert rep_mb.num_blocks_merged == 2 and ply_mb.is_file() and rep_mb.final_gaussians > 0
+        # Masked per-view exposure must keep bounds [0.72, 1.38] / [-0.18, 0.18] (no dense-Adam momentum explosion!)
+        assert float(ef.exp_gain.min().item()) >= 0.719 and float(ef.exp_gain.max().item()) <= 1.381
+        assert float(ef.exp_bias.min().item()) >= -0.181 and float(ef.exp_bias.max().item()) <= 0.181
+
+
 TESTS: list[tuple[str, object, bool]] = [
     ("train_renderer_autograd_chunk_parity", test_renderer_autograd_chunk_and_gsplat_parity, True),
     ("train_unified_growth_surfel_safe_adam", test_unified_growth_binomial_surfel_safe_and_adam, True),
@@ -664,4 +727,5 @@ TESTS: list[tuple[str, object, bool]] = [
     ("train_direct_surfel_zncc_plane_sweep", test_direct_surfel_zncc_plane_sweep_and_orientation, True),
     ("train_native_res_tiled_parity_and_camera_lock", test_native_res_tiled_parity_and_camera_lock, True),
     ("train_v31_frustum_cull_ssim_and_area_split", test_v31_frustum_cull_ssim_and_area_split, True),
+    ("train_v32_circular_inpaint_transient_multiblock", test_v32_circular_inpaint_transient_and_multiblock_exposure, True),
 ]

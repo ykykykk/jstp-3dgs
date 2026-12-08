@@ -566,6 +566,7 @@ class _LocalWorldMixin:
         optimize_distortion: bool = False,
         init_k1: float = 0.0,
         init_k2: float = 0.0,
+        focal_log_bounds: tuple[float, float] = (-0.65, 0.55),
         focal_scale_out: list[float] | None = None,
         distortion_out: list[float] | None = None,
     ) -> float:
@@ -616,6 +617,7 @@ class _LocalWorldMixin:
             optimize_distortion=optimize_distortion,
             init_k1=init_k1,
             init_k2=init_k2,
+            focal_log_bounds=focal_log_bounds,
             focal_scale_out=f_scale_local,
             distortion_out=dist_local,
         )

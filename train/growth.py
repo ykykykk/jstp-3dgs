@@ -124,6 +124,7 @@ def _split_explicit_along_major(
     scale_mult: float,
     uniform_shrink: bool,
     is_2dgs: bool = False,
+    large_mask: Tensor | None = None,
     add_lists: tuple[list[Tensor], list[Tensor], list[Tensor], list[Tensor], list[Tensor], list[Tensor]],
 ) -> int:
     n_sp = int(sp_idx.numel())
@@ -143,13 +144,20 @@ def _split_explicit_along_major(
     log_m = math.log(float(scale_mult))
     if uniform_shrink:
         if is_2dgs:
-            # Exact 2DGS surface-area-conserving split: shrink major axis by ~0.62 and minor axis by ~0.88
-            # so 2 * 0.62 * 0.88 = 1.09x area (eliminates -22%/split area collapse & smooth-roof black holes!).
+            # Adaptive 2DGS surface split: preserve area (~1.10x) on fine surfels so smooth roofs never open holes,
+            # while tightening oversized blurry discs (large_mask) slightly (~0.93x) so high-freq details sharpen rapidly!
             minor_ax = 1 - major_ax
-            log_maj = math.log(max(0.50, min(0.75, float(scale_mult))))
-            log_min = math.log(max(0.84, min(0.94, math.sqrt(max(0.5, 0.54 / max(0.50, float(scale_mult)))))))
-            field.log_scales.data[sp_idx, major_ax] = (field.log_scales.data[sp_idx, major_ax] + log_maj).clamp_min(-9.0)
-            field.log_scales.data[sp_idx, minor_ax] = (field.log_scales.data[sp_idx, minor_ax] + log_min).clamp_min(-9.0)
+            base_maj = math.log(max(0.50, min(0.75, float(scale_mult))))
+            base_min = math.log(max(0.84, min(0.94, math.sqrt(max(0.5, 0.54 / max(0.50, float(scale_mult)))))))
+            if large_mask is not None and large_mask.numel() == n_sp and large_mask.any():
+                lm_f = large_mask.to(device=dev)
+                log_maj_t = torch.where(lm_f, torch.full((n_sp,), math.log(0.58), device=dev), torch.full((n_sp,), base_maj, device=dev))
+                log_min_t = torch.where(lm_f, torch.full((n_sp,), math.log(0.80), device=dev), torch.full((n_sp,), base_min, device=dev))
+            else:
+                log_maj_t = torch.full((n_sp,), base_maj, device=dev)
+                log_min_t = torch.full((n_sp,), base_min, device=dev)
+            field.log_scales.data[sp_idx, major_ax] = (field.log_scales.data[sp_idx, major_ax] + log_maj_t).clamp_min(-9.0)
+            field.log_scales.data[sp_idx, minor_ax] = (field.log_scales.data[sp_idx, minor_ax] + log_min_t).clamp_min(-9.0)
             field.log_scales.data[sp_idx, 2] = torch.minimum(field.log_scales.data[sp_idx, 0], field.log_scales.data[sp_idx, 1]) - 4.0
         else:
             field.log_scales.data[sp_idx] = (field.log_scales.data[sp_idx] + log_m).clamp_min(-9.0)
@@ -234,7 +242,7 @@ def apply_unified_growth_step(
     # and late-stage redundant low-contribution clutter straight onto highest-gradient detail regions!
     dead_mask = (op < float(dead_opacity)) | (scales_max >= max_scale_allowed)
     if use_rad_info and n_orig >= 1024:
-        micro_dust = vis_ok & (max_radii_px < 0.75) & (scales_max < 2.0e-4 * float(ext)) & (op < 0.35)
+        micro_dust = vis_ok & (max_radii_px < 0.70) & (scales_max < 7.0e-5 * float(ext)) & (op < 0.35)
         dead_mask = dead_mask | micro_dust
         if int(step) >= int(0.50 * float(max(1, adc_until_step))):
             low_contrib = (
@@ -355,7 +363,7 @@ def apply_unified_growth_step(
     else:
         paced_total_cap = max(96, int(math.ceil(float(n_orig) * max(0.24, float(growth_ratio)))))
     split_size_thresh = (0.008 if adaptive_growth else 0.05) * float(ext)
-    min_split_scale = 1.5e-4 * float(ext)
+    min_split_scale = 5.0e-5 * float(ext)
     use_rad_split = max_radii_px is not None and max_radii_px.numel() == n_orig
     if room_blob > 0 and n_orig > 0:
         if use_rad_split:
@@ -374,8 +382,9 @@ def apply_unified_growth_step(
             bl_room = max(1, (room_blob * 2) // 3) if adaptive_growth else (room_blob // 2)
             bl_idx = blob_idx[: min(int(blob_idx.numel()), bl_room, bl_cap)]
             if bl_idx.numel() > 0:
+                lm_bl = (max_radii_px[bl_idx] >= 2.0 * float(split_rad_px)) if use_rad_split else None
                 n_split += _split_explicit_along_major(
-                    field, opt, old_per_g, bl_idx, sc_cur, offset_frac=0.40, scale_mult=0.625, uniform_shrink=True, is_2dgs=is_2dgs, add_lists=add_lists
+                    field, opt, old_per_g, bl_idx, sc_cur, offset_frac=0.40, scale_mult=0.625, uniform_shrink=True, is_2dgs=is_2dgs, large_mask=lm_bl, add_lists=add_lists
                 )
                 already_split[bl_idx] = True
 
@@ -411,7 +420,8 @@ def apply_unified_growth_step(
 
         if n_grow > 0:
             g_mean = geom_score[elig_idx].mean().clamp_min(1e-6)
-            w_elig = (0.25 * op_work[elig_idx].pow(2) + 0.75 * (geom_score[elig_idx] / g_mean).clamp(max=8.0)).clamp_min(1e-4)
+            # Concentrate 92% of cloning probability onto genuine high-gradient fine details instead of flat smooth roofs
+            w_elig = (0.08 * op_work[elig_idx].pow(2) + 0.92 * (geom_score[elig_idx] / g_mean).clamp(max=16.0)).clamp_min(1e-4)
             if sp_w is not None:
                 w_elig = (w_elig * sp_w[elig_idx]).clamp_min(1e-6)
             grow_idx = elig_idx[torch.multinomial(w_elig, n_grow, replacement=False)]
