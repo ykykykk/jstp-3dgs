@@ -109,15 +109,69 @@ def _downsample_hwc(rgb: Tensor, target_h: int, target_w: int) -> Tensor:
     return out.squeeze(0).permute(1, 2, 0).contiguous()
 
 
+def compute_radial_valid_mask(
+    width: int,
+    height: int,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    k1: float,
+    k2: float,
+    *,
+    out_w: int = 0,
+    out_h: int = 0,
+    crop_box: tuple[int, int, int, int] | None = None,
+    margin_px: float = 1.5,
+    device: torch.device | str = "cpu",
+) -> Tensor:
+    """Boolean [H_out, W_out] mask where radially undistorted pixels sample strictly inside raw image bounds."""
+    if crop_box is not None:
+        x0, y0, cw, ch = int(crop_box[0]), int(crop_box[1]), int(crop_box[2]), int(crop_box[3])
+        xs = torch.arange(x0, x0 + cw, device=device, dtype=torch.float32) + 0.5
+        ys = torch.arange(y0, y0 + ch, device=device, dtype=torch.float32) + 0.5
+    else:
+        tw = int(out_w) if int(out_w) > 0 else int(width)
+        th = int(out_h) if int(out_h) > 0 else int(height)
+        xs = (torch.arange(tw, device=device, dtype=torch.float32) + 0.5) * (float(width) / float(max(1, tw)))
+        ys = (torch.arange(th, device=device, dtype=torch.float32) + 0.5) * (float(height) / float(max(1, th)))
+    xu = (xs - float(cx)) / max(1e-6, float(fx))
+    yu = (ys - float(cy)) / max(1e-6, float(fy))
+    r2 = (xu * xu).unsqueeze(0) + (yu * yu).unsqueeze(1)
+    radial = 1.0 + float(k1) * r2 + float(k2) * (r2 * r2)
+    ud = xu.unsqueeze(0) * radial * float(fx) + float(cx)
+    vd = yu.unsqueeze(1) * radial * float(fy) + float(cy)
+    m = float(margin_px)
+    return (ud >= m) & (ud <= float(width) - m) & (vd >= m) & (vd <= float(height) - m)
+
+
 @dataclass
 class ImageSet:
     items: list[ImageItem]
     width: int
     height: int
     device: torch.device
+    _undistort_params: tuple[float, float, float, float, float, float] | None = None
+    _valid_mask_cache: dict[tuple[int, int], Tensor | None] | None = None
 
     def __len__(self) -> int:
         return len(self.items)
+
+    @property
+    def half_w(self) -> int:
+        return int(self.items[0].rgb_half.size(1)) if self.items else max(16, self.width // 2)
+
+    @property
+    def half_h(self) -> int:
+        return int(self.items[0].rgb_half.size(0)) if self.items else max(16, self.height // 2)
+
+    @property
+    def q_w(self) -> int:
+        return int(self.items[0].rgb_quarter.size(1)) if self.items else max(16, self.width // 4)
+
+    @property
+    def q_h(self) -> int:
+        return int(self.items[0].rgb_quarter.size(0)) if self.items else max(16, self.height // 4)
 
     def get_meta(self, idx: int) -> ImageMeta:
         it = self.items[idx]
@@ -177,10 +231,46 @@ class ImageSet:
         return torch.stack([it.rgb_quarter for it in self.items], dim=0)
 
     @torch.no_grad()
+    def get_valid_mask(
+        self,
+        out_w: int = 0,
+        out_h: int = 0,
+        *,
+        crop_box: tuple[int, int, int, int] | None = None,
+        device: torch.device | None = None,
+    ) -> Tensor | None:
+        """Return boolean [H, W] valid-pixel mask excluding extrapolated undistortion borders (None if 100% valid)."""
+        if self._undistort_params is None:
+            return None
+        dev = self.device if device is None else device
+        fx, fy, cx, cy, k1, k2 = self._undistort_params
+        if crop_box is not None:
+            m = compute_radial_valid_mask(
+                self.width, self.height, fx, fy, cx, cy, k1, k2, crop_box=crop_box, device=dev
+            )
+            return None if bool(m.all().item()) else m
+        tw = int(out_w) if int(out_w) > 0 else int(self.width)
+        th = int(out_h) if int(out_h) > 0 else int(self.height)
+        if self._valid_mask_cache is None:
+            self._valid_mask_cache = {}
+        key = (tw, th)
+        if key not in self._valid_mask_cache:
+            m_cpu = compute_radial_valid_mask(
+                self.width, self.height, fx, fy, cx, cy, k1, k2, out_w=tw, out_h=th, device="cpu"
+            )
+            self._valid_mask_cache[key] = None if bool(m_cpu.all().item()) else m_cpu
+        cached = self._valid_mask_cache[key]
+        return None if cached is None else cached.to(dev)
+
+    @torch.no_grad()
     def set_radial_undistort(self, fx: float, fy: float, cx: float, cy: float, k1: float, k2: float) -> bool:
         """Undistort all in-memory images & pyramids to pinhole K when |k1|+|k2| > 1e-6."""
         if abs(float(k1)) + abs(float(k2)) <= 1e-6 or not self.items:
+            self._undistort_params = None
+            self._valid_mask_cache = {}
             return False
+        self._undistort_params = (float(fx), float(fy), float(cx), float(cy), float(k1), float(k2))
+        self._valid_mask_cache = {}
         grid = build_radial_undistort_grid(self.width, self.height, fx, fy, cx, cy, k1, k2, device=self.device)
         hw, hh = max(16, self.width // 2), max(16, self.height // 2)
         qw, qh = max(16, self.width // 4), max(16, self.height // 4)
@@ -365,6 +455,7 @@ class StreamingImageStore:
         self._gpu_quarter_f16: Tensor | None = None
         self._undistort_grid_cpu: Tensor | None = None
         self._undistort_params: tuple[float, float, float, float, float, float] | None = None
+        self._valid_mask_cache: dict[tuple[int, int], Tensor | None] = {}
         self._gpu_undist_lock = threading.Lock()
         self.items = [_LazyImageProxy(self, m) for m in metas]
 
@@ -640,8 +731,39 @@ class StreamingImageStore:
         return t_u8
 
     @torch.no_grad()
+    def get_valid_mask(
+        self,
+        out_w: int = 0,
+        out_h: int = 0,
+        *,
+        crop_box: tuple[int, int, int, int] | None = None,
+        device: torch.device | None = None,
+    ) -> Tensor | None:
+        """Return boolean [H, W] valid-pixel mask excluding extrapolated undistortion borders (None if 100% valid)."""
+        if self._undistort_params is None:
+            return None
+        dev = self.device if device is None else device
+        fx, fy, cx, cy, k1, k2 = self._undistort_params
+        if crop_box is not None:
+            m = compute_radial_valid_mask(
+                self.width, self.height, fx, fy, cx, cy, k1, k2, crop_box=crop_box, device=dev
+            )
+            return None if bool(m.all().item()) else m
+        tw = int(out_w) if int(out_w) > 0 else int(self.width)
+        th = int(out_h) if int(out_h) > 0 else int(self.height)
+        key = (tw, th)
+        if key not in self._valid_mask_cache:
+            m_cpu = compute_radial_valid_mask(
+                self.width, self.height, fx, fy, cx, cy, k1, k2, out_w=tw, out_h=th, device="cpu"
+            )
+            self._valid_mask_cache[key] = None if bool(m_cpu.all().item()) else m_cpu
+        cached = self._valid_mask_cache[key]
+        return None if cached is None else cached.to(dev)
+
+    @torch.no_grad()
     def set_radial_undistort(self, fx: float, fy: float, cx: float, cy: float, k1: float, k2: float) -> bool:
         """Enable radial undistortion for all streamed/cached frames (warps resident GPU cache in-place)."""
+        self._valid_mask_cache = {}
         if abs(float(k1)) + abs(float(k2)) <= 1e-6 or not self.metas:
             self._undistort_grid_cpu = None
             self._undistort_params = None

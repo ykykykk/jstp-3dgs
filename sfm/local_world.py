@@ -41,6 +41,7 @@ from .tracks import (
     _rgb_to_sh_dc,
     _sample_rgb_at_px,
     _trim_linux_heap,
+    clean_sparse_point_cloud,
     export_track_anchors,
     fuse_cross_world_edges,
     retriangulate_tracks,
@@ -1409,6 +1410,16 @@ class _LocalWorldMixin:
                 col_parts.append(seed_cols)
         real_means = torch.cat(xyz_parts, dim=0)
         real_cols = torch.cat(col_parts, dim=0)
+        if real_means.size(0) >= 256:
+            clean_m = clean_sparse_point_cloud(real_means, poses_w2c, ext=ext, min_keep_frac=0.88)
+            n_drop_s2 = int((~clean_m).sum().item())
+            if n_drop_s2 > 0 and int(clean_m.sum().item()) >= 64:
+                real_means = real_means[clean_m]
+                real_cols = real_cols[clean_m]
+                print(
+                    f"[Stage 2/3 OutlierClean] pruned {n_drop_s2:,} flying/isolated SfM outliers ({real_means.size(0):,} clean landmarks kept)",
+                    flush=True,
+                )
         n_real = real_means.size(0)
         real_scales = estimate_scales_spatial_hash(real_means, ext)
 
@@ -1434,34 +1445,45 @@ class _LocalWorldMixin:
             cam_center = real_means.mean(dim=0) if n_real > 0 else torch.zeros(3, device=dev, dtype=torch.float32)
             cam_rad_max = ext
 
-        # Deterministic far-field Fibonacci sky dome strictly outside all cameras (zero near-lens floaters!)
-        n_shell = min(256, max(32, self.cfg.max_gaussians // 32))
-        idx_s = torch.arange(n_shell, device=dev, dtype=torch.float32) + 0.5
-        phi_s = torch.acos((1.0 - 2.0 * idx_s / float(n_shell)).clamp(-1.0, 1.0))
-        theta_s = idx_s * (math.pi * (1.0 + math.sqrt(5.0)))
-        unit_sphere = torch.stack((torch.sin(phi_s) * torch.cos(theta_s), torch.cos(phi_s), torch.sin(phi_s) * torch.sin(theta_s)), dim=-1)
-        r_dome = max(2.5 * ext, 1.5 * cam_rad_max) if n_real < 512 else max(5.5 * ext, 2.2 * cam_rad_max)
-        shell_means = cam_center.unsqueeze(0) + unit_sphere * float(r_dome)
-        s_dome = min(0.80 * max(ext, 1e-3), max(0.08 * max(ext, 1e-3), float(r_dome) * 1.4 / math.sqrt(float(n_shell))))
-        shell_scales = torch.full((n_shell, 3), math.log(s_dome), device=dev, dtype=torch.float32)
-        sky_col = seed_cols.mean(dim=0)
-        if admitted_sorted and n_real >= 512:
-            top_cols = []
-            for sv in admitted_sorted[:: max(1, len(admitted_sorted) // 12)][:12]:
-                im_q = images.get_rgb(sv, "quarter", dev)
-                top_cols.append(im_q[: max(1, im_q.size(0) // 5)].mean(dim=(0, 1)))
-            if top_cols:
-                sky_col = torch.stack(top_cols, dim=0).mean(dim=0)
-        shell_cols = sky_col.view(1, 3).expand(n_shell, 3)
+        # Deterministic far-field Fibonacci sky dome ONLY for small non-MVS scenes;
+        # photogrammetry PatchMatch MVS scenes keep 100% pure surface geometry (zero 2000m artificial dome blobs!)
+        use_sky_dome = (not bool(getattr(self.cfg, "patchmatch_mvs", True))) or (n_real < 512)
+        if use_sky_dome:
+            n_shell = min(256, max(32, self.cfg.max_gaussians // 32))
+            idx_s = torch.arange(n_shell, device=dev, dtype=torch.float32) + 0.5
+            phi_s = torch.acos((1.0 - 2.0 * idx_s / float(n_shell)).clamp(-1.0, 1.0))
+            theta_s = idx_s * (math.pi * (1.0 + math.sqrt(5.0)))
+            unit_sphere = torch.stack((torch.sin(phi_s) * torch.cos(theta_s), torch.cos(phi_s), torch.sin(phi_s) * torch.sin(theta_s)), dim=-1)
+            r_dome = max(2.5 * ext, 1.5 * cam_rad_max) if n_real < 512 else max(5.5 * ext, 2.2 * cam_rad_max)
+            shell_means = cam_center.unsqueeze(0) + unit_sphere * float(r_dome)
+            s_dome = min(0.80 * max(ext, 1e-3), max(0.08 * max(ext, 1e-3), float(r_dome) * 1.4 / math.sqrt(float(n_shell))))
+            shell_scales = torch.full((n_shell, 3), math.log(s_dome), device=dev, dtype=torch.float32)
+            sky_col = seed_cols.mean(dim=0)
+            if admitted_sorted and n_real >= 512:
+                top_cols = []
+                for sv in admitted_sorted[:: max(1, len(admitted_sorted) // 12)][:12]:
+                    im_q = images.get_rgb(sv, "quarter", dev)
+                    top_cols.append(im_q[: max(1, im_q.size(0) // 5)].mean(dim=(0, 1)))
+                if top_cols:
+                    sky_col = torch.stack(top_cols, dim=0).mean(dim=0)
+            shell_cols = sky_col.view(1, 3).expand(n_shell, 3)
 
-        all_means = torch.cat((real_means, shell_means), dim=0)
-        all_cols = torch.cat((real_cols, shell_cols), dim=0)
-        init_scales = torch.cat((real_scales, shell_scales), dim=0)
-        n_all = all_means.size(0)
-        init_quats = torch.zeros((n_all, 4), device=dev, dtype=torch.float32)
-        init_quats[:, 0] = 1.0
-        real_op_val = 0.3 if n_real < 512 else -0.8
-        init_op = torch.cat((torch.full((n_real, 1), real_op_val, device=dev), torch.full((n_shell, 1), -1.6, device=dev)), dim=0)
+            all_means = torch.cat((real_means, shell_means), dim=0)
+            all_cols = torch.cat((real_cols, shell_cols), dim=0)
+            init_scales = torch.cat((real_scales, shell_scales), dim=0)
+            n_all = all_means.size(0)
+            init_quats = torch.zeros((n_all, 4), device=dev, dtype=torch.float32)
+            init_quats[:, 0] = 1.0
+            real_op_val = 0.3 if n_real < 512 else -0.8
+            init_op = torch.cat((torch.full((n_real, 1), real_op_val, device=dev), torch.full((n_shell, 1), -1.6, device=dev)), dim=0)
+        else:
+            all_means = real_means
+            all_cols = real_cols
+            init_scales = real_scales
+            n_all = all_means.size(0)
+            init_quats = torch.zeros((n_all, 4), device=dev, dtype=torch.float32)
+            init_quats[:, 0] = 1.0
+            init_op = torch.full((n_all, 1), -0.4, device=dev, dtype=torch.float32)
 
         builder = field_builder or _default_build_field
         return builder(

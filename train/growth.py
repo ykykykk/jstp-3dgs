@@ -97,20 +97,68 @@ def compute_binomial_relocation_state(opacities: Tensor, scales: Tensor, ratios:
 
 
 @torch.no_grad()
-def inject_mcmc_position_noise(field, lr_means: float, noise_scale: float, *, is_2dgs: bool = False) -> None:
+def inject_mcmc_position_noise(
+    field,
+    lr_means: float,
+    noise_scale: float,
+    *,
+    is_2dgs: bool = False,
+    tangent_only: bool = False,
+) -> None:
     """SGLD exploratory jitter modulated by sigmoid(-50*(opacity - 0.05)): only uncertain primitives explore."""
     if lr_means <= 0.0 or noise_scale <= 0.0:
         return
     if field.num_gaussians == 0:
         return
     sc = torch.exp(field.log_scales.data.clamp(-10.0, 4.5))
-    if is_2dgs:
-        # Keep 2DGS exploratory jitter tangent-dominant so surfels stay tightly seated on the surface
-        sc = torch.stack((sc[:, 0], sc[:, 1], 0.10 * torch.minimum(sc[:, 0], sc[:, 1])), dim=-1)
+    if is_2dgs or tangent_only:
+        # Keep exploratory jitter strictly tangent-dominant so surfels/MVS disks stay tightly seated on the surface
+        sc = torch.stack((sc[:, 0], sc[:, 1], 0.05 * torch.minimum(sc[:, 0], sc[:, 1])), dim=-1)
     op = torch.sigmoid(field.opacity_logits.data.reshape(-1))
     gate = torch.sigmoid(-50.0 * (op - 0.05)).unsqueeze(-1)
     delta = float(lr_means) * float(noise_scale) * gate * _quat_rotate_vec(field.quats.data, sc * torch.randn_like(field.means.data))
     field.means.data.add_(delta)
+
+
+@torch.no_grad()
+def prune_gaussians_by_mask(
+    field,
+    opt: torch.optim.Optimizer,
+    keep_mask: Tensor,
+    *,
+    anchor_state: dict[str, Tensor] | None = None,
+    acc_tensors: list[Tensor] | None = None,
+) -> int:
+    """Deterministically prune Gaussians where keep_mask is False, cleanly migrating Adam moments & anchor buffers."""
+    n_orig = int(field.num_gaussians)
+    if n_orig == 0 or keep_mask.numel() != n_orig:
+        return 0
+    km = keep_mask.to(device=field.means.device, dtype=torch.bool)
+    n_keep = int(km.sum().item())
+    if n_keep >= n_orig or n_keep < min(64, max(8, n_orig // 4)):
+        return 0
+    surv_idx = km.nonzero(as_tuple=False).squeeze(-1)
+    old_per_g = field.per_gaussian_parameters()
+    field.replace_gaussian_tensors(
+        field.means.data[surv_idx],
+        field.quats.data[surv_idx],
+        field.log_scales.data[surv_idx],
+        field.opacity_logits.data[surv_idx],
+        field.sh_dc.data[surv_idx],
+        field.sh_rest.data[surv_idx],
+    )
+    preserve_adam_after_adc(opt, old_per_g, field.per_gaussian_parameters(), surv_idx, 0, contiguous_prefix=False)
+    if anchor_state is not None:
+        for k in list(anchor_state.keys()):
+            t = anchor_state[k]
+            if torch.is_tensor(t) and t.size(0) == n_orig:
+                anchor_state[k] = t[surv_idx.to(t.device)].contiguous()
+    if acc_tensors is not None:
+        for i in range(len(acc_tensors)):
+            t = acc_tensors[i]
+            if torch.is_tensor(t) and t.size(0) == n_orig:
+                acc_tensors[i] = t[surv_idx.to(t.device)].contiguous()
+    return n_orig - n_keep
 
 
 def _split_explicit_along_major(
@@ -125,7 +173,9 @@ def _split_explicit_along_major(
     uniform_shrink: bool,
     is_2dgs: bool = False,
     large_mask: Tensor | None = None,
+    anchor_normals: Tensor | None = None,
     add_lists: tuple[list[Tensor], list[Tensor], list[Tensor], list[Tensor], list[Tensor], list[Tensor]],
+    add_src_indices: list[Tensor] | None = None,
 ) -> int:
     n_sp = int(sp_idx.numel())
     if n_sp == 0:
@@ -133,11 +183,16 @@ def _split_explicit_along_major(
     dev = field.means.device
     Rm = quat_to_rotmat(field.quats.data[sp_idx])
     sc_sp = sc_cur[sp_idx]
-    major_ax = sc_sp[:, :2].argmax(dim=-1) if is_2dgs else sc_sp.argmax(dim=-1)
+    tang_only = bool(is_2dgs or anchor_normals is not None)
+    major_ax = sc_sp[:, :2].argmax(dim=-1) if tang_only else sc_sp.argmax(dim=-1)
     ar_sp = torch.arange(n_sp, device=dev)
     local_off = torch.zeros_like(sc_sp)
     local_off[ar_sp, major_ax] = float(offset_frac) * sc_sp[ar_sp, major_ax]
     world_off = torch.bmm(Rm, local_off.unsqueeze(-1)).squeeze(-1)
+    if anchor_normals is not None:
+        # Project split offset strictly onto the MVS tangent plane so children never detach into mid-air!
+        n_a = anchor_normals[sp_idx]
+        world_off = world_off - (world_off * n_a).sum(dim=-1, keepdim=True) * n_a
 
     orig_m = field.means.data[sp_idx].clone()
     field.means.data[sp_idx] = orig_m - world_off
@@ -159,6 +214,15 @@ def _split_explicit_along_major(
             field.log_scales.data[sp_idx, major_ax] = (field.log_scales.data[sp_idx, major_ax] + log_maj_t).clamp_min(-9.0)
             field.log_scales.data[sp_idx, minor_ax] = (field.log_scales.data[sp_idx, minor_ax] + log_min_t).clamp_min(-9.0)
             field.log_scales.data[sp_idx, 2] = torch.minimum(field.log_scales.data[sp_idx, 0], field.log_scales.data[sp_idx, 1]) - 4.0
+        elif anchor_normals is not None:
+            # MVS-anchored anisotropic split: shrink major axis (0.60x) while preserving perpendicular axis (0.90x)
+            # so splits spawn crisp edge-aligned ellipses instead of rounding back into uniform circles!
+            minor_ax = 1 - major_ax
+            field.log_scales.data[sp_idx, major_ax] = (field.log_scales.data[sp_idx, major_ax] + math.log(max(0.55, min(0.65, float(scale_mult))))).clamp_min(-9.0)
+            field.log_scales.data[sp_idx, minor_ax] = (field.log_scales.data[sp_idx, minor_ax] + math.log(0.90)).clamp_min(-9.0)
+            # Keep large planar discs thin while letting fine 3D structures (cables/railings/eaves) stay naturally 3D
+            s_min_xy_sp = torch.minimum(field.log_scales.data[sp_idx, 0], field.log_scales.data[sp_idx, 1])
+            field.log_scales.data[sp_idx, 2] = torch.minimum(field.log_scales.data[sp_idx, 2], s_min_xy_sp - 0.5).clamp_min(-10.0)
         else:
             field.log_scales.data[sp_idx] = (field.log_scales.data[sp_idx] + log_m).clamp_min(-9.0)
     else:
@@ -174,6 +238,8 @@ def _split_explicit_along_major(
     add_o.append(field.opacity_logits.data[sp_idx])
     add_dc.append(field.sh_dc.data[sp_idx])
     add_rest.append(field.sh_rest.data[sp_idx])
+    if add_src_indices is not None:
+        add_src_indices.append(sp_idx)
     return n_sp
 
 
@@ -204,6 +270,8 @@ def apply_unified_growth_step(
     adaptive_growth: bool = True,
     max_radii_px: Tensor | None = None,
     split_rad_px: float = 5.0,
+    anchor_state: dict[str, Tensor] | None = None,
+    max_specular_frac: float = 0.0,
 ) -> dict[str, int]:
     """Unified gradient conflict-attribution + error-driven adaptive 2DGS/3DGS growth, surfel-safe needle split & Adam preservation."""
     signals = classify_conflict_signals(
@@ -244,17 +312,17 @@ def apply_unified_growth_step(
     if use_rad_info and n_orig >= 1024:
         micro_dust = vis_ok & (max_radii_px < 0.70) & (scales_max < 7.0e-5 * float(ext)) & (op < 0.35)
         dead_mask = dead_mask | micro_dust
-        if int(step) >= int(0.50 * float(max(1, adc_until_step))):
+        if int(step) >= int(0.40 * float(max(1, adc_until_step))):
             low_contrib = (
                 vis_ok
-                & (op < max(0.08, 1.5 * float(dead_opacity)))
-                & (max_radii_px < 1.2)
-                & (avg_pos_abs < 0.20 * float(pos_grad_thresh))
+                & (op < max(0.14, 2.2 * float(dead_opacity)))
+                & (max_radii_px < 1.6)
+                & (avg_pos_abs < 0.18 * float(pos_grad_thresh))
             )
-            # Cap extra clutter recycling at 2% per ADC step so smooth low-texture roofs never lose coverage
+            # Gently recycle redundant low-gradient micro-specks onto sharp edges (capped at 2.5% per ADC step)
             n_lc = int(low_contrib.sum().item())
             if n_lc > 0:
-                max_lc = max(64, int(0.02 * float(n_orig)))
+                max_lc = max(64, int(0.025 * float(n_orig)))
                 if n_lc > max_lc:
                     lc_idx = low_contrib.nonzero(as_tuple=False).squeeze(-1)
                     pick_lc = lc_idx[torch.topk(op[lc_idx], k=max_lc, largest=False).indices]
@@ -308,6 +376,10 @@ def apply_unified_growth_step(
         field.opacity_logits.data[dead_idx] = field.opacity_logits.data[child_src]
         field.sh_dc.data[dead_idx] = field.sh_dc.data[child_src]
         field.sh_rest.data[dead_idx] = field.sh_rest.data[child_src]
+        if anchor_state is not None:
+            for k_a, t_a in anchor_state.items():
+                if torch.is_tensor(t_a) and t_a.size(0) == n_orig:
+                    t_a[dead_idx.to(t_a.device)] = t_a[child_src.to(t_a.device)]
         op_work[dead_idx] = op_work[child_src]
         reset_adam_rows(opt, old_per_g, dead_idx)
 
@@ -327,6 +399,12 @@ def apply_unified_growth_step(
 
     add_m, add_q, add_s, add_o, add_dc, add_rest = [], [], [], [], [], []
     add_lists = (add_m, add_q, add_s, add_o, add_dc, add_rest)
+    add_src_indices: list[Tensor] = []
+    anc_normals = (
+        anchor_state["normals"]
+        if (anchor_state is not None and "normals" in anchor_state and anchor_state["normals"].size(0) == n_orig)
+        else None
+    )
 
     n_split = 0
     already_split = torch.zeros(n_orig, dtype=torch.bool, device=dev)
@@ -341,12 +419,13 @@ def apply_unified_growth_step(
             if room_total > 0:
                 sp_idx = needle_idx[: min(int(needle_idx.numel()), room_total, max(64, n_orig // 12))]
                 n_split += _split_explicit_along_major(
-                    field, opt, old_per_g, sp_idx, sc_cur, offset_frac=0.45, scale_mult=0.55, uniform_shrink=False, is_2dgs=is_2dgs, add_lists=add_lists
+                    field, opt, old_per_g, sp_idx, sc_cur, offset_frac=0.45, scale_mult=0.55, uniform_shrink=False,
+                    is_2dgs=is_2dgs, anchor_normals=anc_normals, add_lists=add_lists, add_src_indices=add_src_indices,
                 )
                 already_split[sp_idx] = True
             rem_needles = needle_idx[n_split:]
             if rem_needles.numel() > 0:
-                extreme = rem_needles[(aspect_needle[rem_needles] > max(9.0, float(needle_split_ratio) * 1.05)) | ((not is_2dgs) and (aspect_flat[rem_needles] > billboard_ratio * 1.1))]
+                extreme = rem_needles[(aspect_needle[rem_needles] > max(22.0, float(needle_split_ratio) * 1.10)) | ((not is_2dgs) and (aspect_flat[rem_needles] > billboard_ratio * 1.1))]
                 if extreme.numel() > 0:
                     ex_ax = sc_cur[extreme, :2].argmax(dim=-1) if is_2dgs else sc_cur[extreme].argmax(dim=-1)
                     field.log_scales.data[extreme, ex_ax] = (field.log_scales.data[extreme, ex_ax] + math.log(0.70)).clamp_min(-9.0)
@@ -362,7 +441,8 @@ def apply_unified_growth_step(
         )
     else:
         paced_total_cap = max(96, int(math.ceil(float(n_orig) * max(0.24, float(growth_ratio)))))
-    split_size_thresh = (0.008 if adaptive_growth else 0.05) * float(ext)
+    # Preserve large flat-surface Gaussians: only split when genuinely large (>3.5% ext or >=split_rad_px) AND high-gradient!
+    split_size_thresh = (0.035 if adaptive_growth else 0.06) * float(ext)
     min_split_scale = 5.0e-5 * float(ext)
     use_rad_split = max_radii_px is not None and max_radii_px.numel() == n_orig
     if room_blob > 0 and n_orig > 0:
@@ -370,8 +450,13 @@ def apply_unified_growth_step(
             large_for_split = (s_max_cur > split_size_thresh) | ((max_radii_px >= float(split_rad_px)) & (s_max_cur > min_split_scale))
         else:
             large_for_split = s_max_cur > split_size_thresh
+        is_spec_existing = (
+            anchor_state["is_specular"].to(dev)
+            if (anchor_state is not None and "is_specular" in anchor_state and int(anchor_state["is_specular"].numel()) == n_orig)
+            else torch.zeros(n_orig, device=dev, dtype=torch.bool)
+        )
         blob_idx = (
-            (~already_split) & (~app_only) & vis_ok & large_for_split & geom_active & (op_work >= float(dead_opacity))
+            (~already_split) & (~app_only) & (~is_spec_existing) & vis_ok & large_for_split & geom_active & (op_work >= float(dead_opacity))
         ).nonzero(as_tuple=False).squeeze(-1)
         if blob_idx.numel() > 0:
             if blob_idx.numel() > 1:
@@ -384,16 +469,31 @@ def apply_unified_growth_step(
             if bl_idx.numel() > 0:
                 lm_bl = (max_radii_px[bl_idx] >= 2.0 * float(split_rad_px)) if use_rad_split else None
                 n_split += _split_explicit_along_major(
-                    field, opt, old_per_g, bl_idx, sc_cur, offset_frac=0.40, scale_mult=0.625, uniform_shrink=True, is_2dgs=is_2dgs, large_mask=lm_bl, add_lists=add_lists
+                    field, opt, old_per_g, bl_idx, sc_cur, offset_frac=0.40, scale_mult=0.625, uniform_shrink=True,
+                    is_2dgs=is_2dgs, large_mask=lm_bl, anchor_normals=anc_normals, add_lists=add_lists, add_src_indices=add_src_indices,
                 )
                 already_split[bl_idx] = True
 
-    # 3. Error/gradient-driven adaptive cloning (fine-detail growth paced across full ADC schedule!)
-    room_grow = max(0, int(max_gaussians) - n_orig - n_split)
+    # 3. Error/gradient-driven adaptive cloning (reserve a small specular reflection quota when enabled)
+    spec_reserve = 0
+    if (
+        float(max_specular_frac) > 0.0
+        and anchor_state is not None
+        and "is_specular" in anchor_state
+        and int(anchor_state["is_specular"].numel()) == n_orig
+    ):
+        max_spec_tot_res = max(16, int(float(max_specular_frac) * float(max_gaussians)))
+        spec_reserve = max(0, max_spec_tot_res - int(anchor_state["is_specular"].sum().item()))
+    room_grow = max(0, int(max_gaussians) - spec_reserve - n_orig - n_split)
     n_grow = 0
     if room_grow > 0 and n_orig > 0:
+        is_spec_grow = (
+            anchor_state["is_specular"].to(dev)
+            if (anchor_state is not None and "is_specular" in anchor_state and int(anchor_state["is_specular"].numel()) == n_orig)
+            else torch.zeros(n_orig, device=dev, dtype=torch.bool)
+        )
         if adaptive_growth:
-            hi_grad_mask = (~already_split) & (~app_only) & vis_ok & (op_work >= float(dead_opacity)) & geom_active
+            hi_grad_mask = (~already_split) & (~app_only) & (~is_spec_grow) & vis_ok & (op_work >= float(dead_opacity)) & geom_active
             elig_idx = hi_grad_mask.nonzero(as_tuple=False).squeeze(-1)
             raw_step_cap = max(96, int(math.ceil(float(n_orig) * max(0.24, float(growth_ratio)))))
             total_step_cap = min(raw_step_cap, paced_total_cap)
@@ -428,13 +528,11 @@ def apply_unified_growth_step(
 
             if adaptive_growth:
                 o_old_g = op_work[grow_idx]
-                o_new_g = torch.where(o_old_g > 0.55, (0.90 * o_old_g).clamp(0.55 if is_2dgs else 0.50, 0.995), o_old_g.clamp(0.004, 0.995))
+                o_new_g = torch.where(o_old_g > 0.55, (0.92 * o_old_g).clamp(0.55 if is_2dgs else 0.50, 0.995), o_old_g.clamp(0.004, 0.995))
                 field.opacity_logits.data[grow_idx] = torch.logit(o_new_g).unsqueeze(-1)
+                # Standard Kerbl 3DGS clone preserves scale so optimizer freely grows planar patches or elongates along edges!
                 if is_2dgs:
-                    field.log_scales.data[grow_idx, :2] = (field.log_scales.data[grow_idx, :2] + math.log(0.86)).clamp(-10.0, 4.5)
                     field.log_scales.data[grow_idx, 2] = torch.minimum(field.log_scales.data[grow_idx, 0], field.log_scales.data[grow_idx, 1]) - 4.0
-                else:
-                    field.log_scales.data[grow_idx] = (field.log_scales.data[grow_idx] + math.log(0.82)).clamp(-10.0, 4.5)
             else:
                 extra_g = torch.bincount(grow_idx, minlength=n_orig)
                 touched_g = (extra_g > 0).nonzero(as_tuple=False).squeeze(-1)
@@ -450,17 +548,74 @@ def apply_unified_growth_step(
                 field.log_scales.data[touched_g] = torch.log(s_new_g.clamp_min(1e-7)).clamp(-10.0, 4.5)
 
             sc_grow = torch.exp(field.log_scales.data[grow_idx].clamp(-10.0, 4.5))
-            if is_2dgs:
-                sc_grow = torch.stack((sc_grow[:, 0], sc_grow[:, 1], 0.05 * torch.minimum(sc_grow[:, 0], sc_grow[:, 1])), dim=-1)
+            if is_2dgs or anc_normals is not None:
+                sc_grow = torch.stack((sc_grow[:, 0], sc_grow[:, 1], 0.04 * torch.minimum(sc_grow[:, 0], sc_grow[:, 1])), dim=-1)
             jitter = _quat_rotate_vec(field.quats.data[grow_idx], 0.18 * sc_grow * torch.randn_like(sc_grow))
+            if anc_normals is not None:
+                n_g = anc_normals[grow_idx]
+                jitter = jitter - (jitter * n_g).sum(dim=-1, keepdim=True) * n_g
             add_m.append(field.means.data[grow_idx] + jitter)
             add_q.append(field.quats.data[grow_idx])
             add_s.append(field.log_scales.data[grow_idx])
             add_o.append(field.opacity_logits.data[grow_idx])
             add_dc.append(field.sh_dc.data[grow_idx])
             add_rest.append(field.sh_rest.data[grow_idx])
+            add_src_indices.append(grow_idx)
 
-    n_added = n_split + n_grow
+    # 4. Strictly-gated Specular / Reflection Layer Spawning (only on high app_conflict over solid opaque surfaces!)
+    n_spec_added = 0
+    room_spec = max(0, int(max_gaussians) - n_orig - n_split - n_grow)
+    if (
+        room_spec > 0
+        and float(max_specular_frac) > 0.0
+        and anchor_state is not None
+        and "is_specular" in anchor_state
+        and int(anchor_state["is_specular"].numel()) == n_orig
+        and int(step) >= int(0.18 * float(max(1, adc_until_step)))
+    ):
+        is_spec_cur = anchor_state["is_specular"].to(dev)
+        max_spec_tot = max(16, int(float(max_specular_frac) * float(max_gaussians)))
+        spec_room_glob = max(0, max_spec_tot - int(is_spec_cur.sum().item()))
+        if spec_room_glob > 0:
+            # High multi-view SH conflict over solid opaque surfaces = genuine metal/glass/water reflection!
+            sh_conf = signals["sh_conflict"]
+            avg_sh = signals["avg_sh_abs"]
+            sh_med_vis = avg_sh[vis_ok].median() if vis_ok.any() else avg_sh.new_zeros(())
+            min_vis_sp = 4.0 if n_orig >= 1024 else 1.0
+            conf_thr_sp = max(0.42, float(app_conflict_thresh)) if n_orig >= 1024 else min(0.25, float(app_conflict_thresh))
+            mag_mult_sp = 2.4 if n_orig >= 1024 else 1.0
+            spec_cand = (
+                (vis_counts >= min_vis_sp)
+                & (op_work >= 0.55)
+                & (~is_spec_cur)
+                & (~dead_mask)
+                & (sh_conf >= conf_thr_sp)
+                & (avg_sh >= (sh_med_vis * mag_mult_sp).clamp_min(1e-7))
+            )
+            spec_idx_all = spec_cand.nonzero(as_tuple=False).squeeze(-1)
+            if spec_idx_all.numel() > 0:
+                per_step_spec_cap = max(16, int(0.005 * float(n_orig)))
+                k_sp = min(room_spec, spec_room_glob, per_step_spec_cap, int(spec_idx_all.numel()))
+                if k_sp > 0:
+                    if spec_idx_all.numel() > k_sp:
+                        # Prioritize strongest view-dependent SH conflict * magnitude
+                        sp_scores = sh_conf[spec_idx_all] * avg_sh[spec_idx_all]
+                        spec_idx = spec_idx_all[torch.topk(sp_scores, k=k_sp).indices]
+                    else:
+                        spec_idx = spec_idx_all
+                    sc_sp = torch.exp(field.log_scales.data[spec_idx].clamp(-10.0, 4.5)).max(dim=-1).values
+                    n_sp_a = anchor_state["normals"][spec_idx].to(dev)
+                    # Seat specular reflection child slightly behind/on the reflective surface (never in empty sky!)
+                    add_m.append(field.means.data[spec_idx] - (0.20 * sc_sp).unsqueeze(-1) * n_sp_a)
+                    add_q.append(field.quats.data[spec_idx])
+                    add_s.append(field.log_scales.data[spec_idx])
+                    add_o.append(torch.full((k_sp, 1), math.log(0.24 / 0.76), device=dev, dtype=field.opacity_logits.dtype))
+                    add_dc.append(field.sh_dc.data[spec_idx])
+                    add_rest.append(torch.zeros_like(field.sh_rest.data[spec_idx]))
+                    add_src_indices.append(spec_idx)
+                    n_spec_added = int(k_sp)
+
+    n_added = n_split + n_grow + n_spec_added
     if n_added > 0:
         if hal_min is not None and hal_max is not None and add_m:
             add_m = [torch.max(torch.min(m_new, hal_max), hal_min) for m_new in add_m]
@@ -475,11 +630,23 @@ def apply_unified_growth_step(
         preserve_adam_after_adc(
             opt, old_per_g, field.per_gaussian_parameters(), torch.arange(n_orig, device=dev, dtype=torch.long), n_added, contiguous_prefix=True
         )
+        if anchor_state is not None and add_src_indices:
+            src_cat = torch.cat(add_src_indices, dim=0)
+            for k_a in list(anchor_state.keys()):
+                t_a = anchor_state[k_a]
+                if torch.is_tensor(t_a) and t_a.size(0) == n_orig:
+                    anchor_state[k_a] = torch.cat((t_a, t_a[src_cat.to(t_a.device)]), dim=0).contiguous()
+            if n_spec_added > 0:
+                if "is_specular" in anchor_state:
+                    anchor_state["is_specular"][-n_spec_added:] = True
+                if "max_tilt_rad" in anchor_state:
+                    anchor_state["max_tilt_rad"][-n_spec_added:] = math.pi
 
     return {
         "relocated": n_reloc,
         "split": n_split,
         "cloned": n_grow,
+        "specular_added": n_spec_added,
         "pruned": 0,
         "app_conflict_boosts": app_boosts,
         "total": field.num_gaussians,

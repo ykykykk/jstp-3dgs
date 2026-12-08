@@ -11,6 +11,7 @@ from torch import Tensor
 
 from ..core.data import load_image_set
 from ..field.ply_io import PlyMemmapReader, _read_ply_header, load_standard_ply
+from ..train.visibility_carving import MvsDepthBank, carve_freespace_floaters
 from .heldout_align import align_heldout_chunk
 
 
@@ -101,7 +102,7 @@ def run_diagnostics(
     *,
     device: str = "auto",
     holdout_every: int | None = None,
-    max_heldout_eval: int = 16,
+    max_heldout_eval: int = 32,
     backend: str = "auto",
 ) -> dict:
     """Compute a unified diagnostics summary and write <run_dir>/diagnostics.json."""
@@ -234,7 +235,7 @@ def run_diagnostics(
             try:
                 cuda_idx = dev.index if dev.index is not None else torch.cuda.current_device()
                 free_b, _ = torch.cuda.mem_get_info(cuda_idx)
-                fits_vram = (n_hdr <= 12_000_000) and (free_b >= max(3_500_000_000, 3 * ply_bytes))
+                fits_vram = (n_hdr <= 18_000_000) and (free_b >= max(3_500_000_000, 3 * ply_bytes))
             except Exception:
                 fits_vram = n_hdr <= 3_000_000
             stream_large_ply = not fits_vram
@@ -247,6 +248,9 @@ def run_diagnostics(
             dead_cnt = 0
             cull_cnt = 0
             needle_cnt = 0
+            round_cnt = 0
+            elong3_cnt = 0
+            elong5_cnt = 0
             smax_parts: list[np.ndarray] = []
             op_subs: list[np.ndarray] = []
             ar_subs: list[np.ndarray] = []
@@ -273,6 +277,9 @@ def run_diagnostics(
                     dead_cnt += int((op_c < 0.02).sum())
                     cull_cnt += int((op_c < (1.0 / 255.0)).sum())
                     needle_cnt += int((ar_c > 12.0).sum())
+                    round_cnt += int((ar_c < 1.5).sum())
+                    elong3_cnt += int((ar_c > 3.0).sum())
+                    elong5_cnt += int((ar_c > 5.0).sum())
                     smax_parts.append(smax_c)
                     op_subs.append(op_c[::stride_q])
                     ar_subs.append(ar_c[::stride_q])
@@ -286,7 +293,8 @@ def run_diagnostics(
                 ar_s_np = np.concatenate(ar_subs, axis=0)
                 op_q = np.quantile(op_s_np, [0.10, 0.50, 0.90])
                 sc_q = np.quantile(smax_s_np, [0.10, 0.50, 0.90, 0.99])
-                ar_p90 = float(np.quantile(ar_s_np, 0.90))
+                ar_q = np.quantile(ar_s_np, [0.50, 0.90])
+                ar_p50, ar_p90 = float(ar_q[0]), float(ar_q[1])
                 sc_med = float(sc_q[1])
                 gauss_health.update(
                     {
@@ -300,7 +308,12 @@ def run_diagnostics(
                         "scale_max_p50": round(sc_med, 5),
                         "scale_max_p90": round(float(sc_q[2]), 5),
                         "scale_max_p99": round(float(sc_q[3]), 5),
+                        "scale_p90_over_p10": round(float(sc_q[2]) / max(1e-8, float(sc_q[0])), 2),
+                        "aspect_ratio_p50": round(ar_p50, 2),
                         "aspect_ratio_p90": round(ar_p90, 2),
+                        "round_circle_lt_1_5_pct": round(100.0 * round_cnt / float(n_g), 2),
+                        "elongated_gt_3_pct": round(100.0 * elong3_cnt / float(n_g), 2),
+                        "elongated_gt_5_pct": round(100.0 * elong5_cnt / float(n_g), 2),
                         "needle_frac_gt_12": round(needle_cnt / float(n_g), 4),
                         "giant_frac_gt_20x_med": round(float((smax_all > max(1e-6, 20.0 * sc_med)).mean()), 4),
                     }
@@ -337,7 +350,8 @@ def run_diagnostics(
                 q_probs = torch.tensor([0.10, 0.50, 0.90, 0.99], device=dev, dtype=torch.float32)
                 op_q = torch.quantile(op_s, q_probs[:3])
                 sc_q = torch.quantile(smax_s, q_probs)
-                ar_p90 = float(torch.quantile(ar_s, q_probs[2:3]).item())
+                ar_q = torch.quantile(ar_s, q_probs[1:3])
+                ar_p50, ar_p90 = float(ar_q[0].item()), float(ar_q[1].item())
                 sc_med = float(sc_q[1].item())
                 gauss_health.update(
                     {
@@ -351,7 +365,12 @@ def run_diagnostics(
                         "scale_max_p50": round(sc_med, 5),
                         "scale_max_p90": round(float(sc_q[2].item()), 5),
                         "scale_max_p99": round(float(sc_q[3].item()), 5),
+                        "scale_p90_over_p10": round(float(sc_q[2].item()) / max(1e-8, float(sc_q[0].item())), 2),
+                        "aspect_ratio_p50": round(ar_p50, 2),
                         "aspect_ratio_p90": round(ar_p90, 2),
+                        "round_circle_lt_1_5_pct": round(float((ar < 1.5).float().mean().item()) * 100.0, 2),
+                        "elongated_gt_3_pct": round(float((ar > 3.0).float().mean().item()) * 100.0, 2),
+                        "elongated_gt_5_pct": round(float((ar > 5.0).float().mean().item()) * 100.0, 2),
                         "needle_frac_gt_12": round(float((ar > 12.0).float().mean().item()), 4),
                         "giant_frac_gt_20x_med": round(
                             float((s_max > max(1e-6, 20.0 * sc_med)).float().mean().item()), 4
@@ -447,7 +466,7 @@ def run_diagnostics(
                     if stream_large_ply:
                         assert ply_mm is not None
                         sub_ply = ply_mm.frustum_subset(
-                            T_sub[0], K_f, width, height, device=dev, margin=0.35, max_gaussians=4_000_000
+                            T_sub[0], K_f, width, height, device=dev, margin=0.35, max_gaussians=6_000_000
                         )
                         if int(sub_ply["means"].size(0)) == 0:
                             del sub_ply
@@ -532,6 +551,239 @@ def run_diagnostics(
                     "per_view": per_view,
                 }
 
+    # 3b. Photogrammetry geometry health (surface thickness, semi-transparent fog, MVS free-space floater rate + visual slices)
+    geom_health: dict = {}
+    if ply_path.is_file() and tf.get("frames") and n_hdr >= 256:
+        try:
+            cam_c_list = [
+                np.asarray(fr["transform_matrix"], dtype=np.float64)[:3, 3]
+                for fr in tf["frames"]
+                if fr.get("admitted", True) and "transform_matrix" in fr
+            ]
+            if len(cam_c_list) >= 3:
+                cam_arr = np.stack(cam_c_list, axis=0)
+                with PlyMemmapReader(ply_path) as pm_g:
+                    mm_g = pm_g._mm
+                    assert mm_g is not None
+                    n_g_tot = int(pm_g.n)
+                    stride_g = max(1, n_g_tot // 600_000)
+                    sub_g = mm_g[::stride_g]
+                    xyz_g = np.stack((sub_g["x"], sub_g["y"], sub_g["z"]), axis=1).astype(np.float32)
+                    op_g = (1.0 / (1.0 + np.exp(-np.clip(sub_g["opacity"].astype(np.float64), -30.0, 30.0)))).astype(np.float32)
+                    sh0_g = np.stack((sub_g["f_dc_0"], sub_g["f_dc_1"], sub_g["f_dc_2"]), axis=1).astype(np.float32)
+                    rgb_g = np.clip(0.5 + 0.28209479 * sh0_g, 0.0, 1.0)
+                    fog_pct = round(float(((op_g > 0.02) & (op_g < 0.40)).mean()) * 100.0, 2)
+
+                    vis_m = op_g > 0.12
+                    xyz_v = xyz_g[vis_m]
+                    rgb_v = rgb_g[vis_m]
+                    if xyz_v.shape[0] >= 128:
+                        med_p = np.median(xyz_v, axis=0)
+                        cam_c = cam_arr - cam_arr.mean(axis=0)
+                        _, _, vt_c = np.linalg.svd(cam_c)
+                        n_up = vt_c[-1].astype(np.float64)
+                        if float(np.dot(n_up, cam_arr.mean(axis=0) - med_p)) < 0.0:
+                            n_up = -n_up
+                        n_up = n_up / max(1e-8, float(np.linalg.norm(n_up)))
+                        alt_u = max(1e-3, float(np.median((cam_arr - med_p[None, :]) @ n_up)))
+                        tmp_a = np.array([1.0, 0.0, 0.0]) if abs(n_up[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+                        ax_x = np.cross(n_up, tmp_a); ax_x /= max(1e-8, float(np.linalg.norm(ax_x)))
+                        ax_z = np.cross(n_up, ax_x); ax_z /= max(1e-8, float(np.linalg.norm(ax_z)))
+                        x_v = ((xyz_v - med_p[None, :]) @ ax_x).astype(np.float32)
+                        z_v = ((xyz_v - med_p[None, :]) @ ax_z).astype(np.float32)
+                        h_v = ((xyz_v - med_p[None, :]) @ n_up).astype(np.float32)
+
+                        # Scale-invariant 2D column cell (~1.5% of median camera-to-surface distance)
+                        cell_u = max(1e-4, 0.015 * alt_u)
+                        gx_c = np.floor(x_v / cell_u).astype(np.int32)
+                        gz_c = np.floor(z_v / cell_u).astype(np.int32)
+                        ckeys = gx_c.astype(np.int64) * 100000 + gz_c.astype(np.int64)
+                        ord_c = np.argsort(ckeys)
+                        ks_c = ckeys[ord_c]
+                        hs_c = h_v[ord_c]
+                        _, ist_c, cnt_c = np.unique(ks_c, return_index=True, return_counts=True)
+                        dense_c = np.where(cnt_c >= 20)[0]
+                        if dense_c.size >= 8:
+                            sp80 = []
+                            above_3pct = 0
+                            tot_c = 0
+                            thr_3pct = 0.03 * alt_u
+                            for ci in dense_c:
+                                hc = hs_c[ist_c[ci] : ist_c[ci] + cnt_c[ci]]
+                                p10, p50, p90 = np.percentile(hc, [10, 50, 90])
+                                sp80.append((p90 - p10) / alt_u)
+                                tot_c += len(hc)
+                                above_3pct += int(((hc - p50) > thr_3pct).sum())
+                            sp80_arr = np.asarray(sp80, dtype=np.float64)
+                            geom_health = {
+                                "semi_transparent_fog_pct": fog_pct,
+                                "surface_thickness_p25_rel": round(float(np.percentile(sp80_arr, 25)), 5),
+                                "surface_thickness_p50_rel": round(float(np.percentile(sp80_arr, 50)), 5),
+                                "surface_thickness_p90_rel": round(float(np.percentile(sp80_arr, 90)), 5),
+                                "above_3pct_alt_pct": round(100.0 * float(above_3pct) / float(max(1, tot_c)), 3),
+                                "dense_cells_measured": int(dense_c.size),
+                            }
+                            # Measure planar-surface normal alignment (verifies Gaussians truly lie flush on their neighborhood planes!)
+                            try:
+                                from ..field.surface_manifold import measure_surface_planarity_alignment
+
+                                q_g = np.stack((sub_g["rot_0"], sub_g["rot_1"], sub_g["rot_2"], sub_g["rot_3"]), axis=1).astype(np.float32)
+                                ls_g = np.stack((sub_g["scale_0"], sub_g["scale_1"], sub_g["scale_2"]), axis=1).astype(np.float32)
+                                ext_diag = max(0.5, float(np.median(np.linalg.norm(xyz_v - med_p[None, :], axis=1))))
+                                al_m = measure_surface_planarity_alignment(
+                                    torch.from_numpy(xyz_g[vis_m]).to(dev),
+                                    torch.from_numpy(q_g[vis_m]).to(dev),
+                                    torch.from_numpy(ls_g[vis_m]).to(dev),
+                                    cam_centers=torch.from_numpy(cam_arr.astype(np.float32)).to(dev),
+                                    ext=ext_diag,
+                                    max_sample=300_000,
+                                )
+                                geom_health.update(al_m)
+                            except Exception:
+                                pass
+                            # Save true vertical cross-section proof image (preview_cross_section.png)
+                            try:
+                                from PIL import Image, ImageDraw
+
+                                W_cs, H_cs = 1400, 600
+                                canvas = np.full((H_cs, W_cs, 3), 18, dtype=np.uint8)
+                                span_x = max(float(np.percentile(x_v, 95) - np.percentile(x_v, 5)), 0.5 * alt_u)
+                                x_lo, x_hi = float(np.median(x_v)) - 0.5 * span_x, float(np.median(x_v)) + 0.5 * span_x
+                                h_lo, h_hi = float(np.percentile(h_v, 2)) - 0.08 * alt_u, float(np.percentile(h_v, 98)) + 0.25 * alt_u
+                                sl_m = (np.abs(z_v - float(np.median(z_v))) < 0.04 * span_x) & (x_v >= x_lo) & (x_v <= x_hi)
+                                if int(sl_m.sum()) >= 32:
+                                    px_i = ((x_v[sl_m] - x_lo) / max(1e-6, x_hi - x_lo) * (W_cs - 1)).astype(np.int32)
+                                    py_i = ((1.0 - (h_v[sl_m] - h_lo) / max(1e-6, h_hi - h_lo)) * (H_cs - 1)).astype(np.int32)
+                                    ok_p = (px_i >= 0) & (px_i < W_cs) & (py_i >= 0) & (py_i < H_cs)
+                                    canvas[py_i[ok_p], px_i[ok_p]] = (np.clip(rgb_v[sl_m][ok_p], 0.0, 1.0) * 255.0).astype(np.uint8)
+                                    im_cs = Image.fromarray(canvas)
+                                    dr_cs = ImageDraw.Draw(im_cs)
+                                    dr_cs.text(
+                                        (12, 10),
+                                        f"Vertical Cross-Section | N={n_g_tot:,} | thickness_p50={geom_health['surface_thickness_p50_rel']*100:.2f}% alt | fog={fog_pct:.1f}%",
+                                        fill=(255, 255, 255),
+                                    )
+                                    im_cs.save(run_p / "preview_cross_section.png")
+                                    geom_health["preview_cross_section_png"] = str(run_p / "preview_cross_section.png")
+                            except Exception:
+                                pass
+
+                            # Render low-altitude rooftop/oblique novel view on CUDA to visually verify zero mid-air floaters!
+                            if dev.type == "cuda" and n_g_tot >= 5000:
+                                try:
+                                    from PIL import Image
+                                    from ..train.renderer import _gsplat_available, render_gaussians
+
+                                    if _gsplat_available(dev):
+                                        # Place low-oblique inspection camera along a verified admitted camera's clear line-of-sight
+                                        # (guaranteed free air on both 360-deg ground scenes and aerial drone scenes, never inside a bush!)
+                                        cam_h = (cam_arr - med_p[None, :]) @ n_up
+                                        ord_h = np.argsort(cam_h)
+                                        c_pick = cam_arr[ord_h[max(0, int(0.30 * len(ord_h)))]]
+                                        to_core = med_p - c_pick
+                                        eye_w = c_pick + 0.18 * to_core - 0.15 * float(np.dot(c_pick - med_p, n_up)) * n_up
+                                        tgt_w = med_p + 0.04 * alt_u * n_up
+                                        fwd_v = tgt_w - eye_w
+                                        fwd_v = fwd_v / max(1e-8, float(np.linalg.norm(fwd_v)))
+                                        rgt_v = np.cross(fwd_v, n_up)
+                                        rgt_v = rgt_v / max(1e-8, float(np.linalg.norm(rgt_v)))
+                                        dwn_v = np.cross(fwd_v, rgt_v)
+                                        c2w_ob = np.eye(4, dtype=np.float64)
+                                        c2w_ob[:3, :3] = np.stack((rgt_v, dwn_v, fwd_v), axis=1)
+                                        c2w_ob[:3, 3] = eye_w
+                                        T_ob = torch.from_numpy(np.linalg.inv(c2w_ob)).to(device=dev, dtype=torch.float32)
+                                        W_ob, H_ob = 1280, 720
+                                        f_ob = 0.85 * float(W_ob)
+                                        K_ob = torch.tensor(
+                                            [[f_ob, 0.0, 0.5 * W_ob], [0.0, f_ob, 0.5 * H_ob], [0.0, 0.0, 1.0]],
+                                            device=dev, dtype=torch.float32,
+                                        )
+                                        sub_ob = pm_g.frustum_subset(T_ob, K_ob, W_ob, H_ob, device=dev, margin=0.30, max_gaussians=4_500_000)
+                                        if int(sub_ob["means"].size(0)) >= 64:
+                                            sh_dc_o = sub_ob["sh_dc"]
+                                            if sh_dc_o.ndim == 2:
+                                                sh_dc_o = sh_dc_o.unsqueeze(1)
+                                            sh_r_o = sub_ob["sh_rest"]
+                                            sh_o = torch.cat((sh_dc_o, sh_r_o), dim=1) if sh_r_o.numel() > 0 else sh_dc_o
+                                            deg_o = int(round(math.sqrt(max(1, sh_o.size(1)))) - 1)
+                                            out_ob = render_gaussians(
+                                                sub_ob["means"], sub_ob["quats"], sub_ob["log_scales"],
+                                                sub_ob["opacity_logits"], sh_o, T_ob, K_ob, W_ob, H_ob,
+                                                sh_degree=deg_o,
+                                                bg_color=torch.tensor([0.82, 0.86, 0.90], device=dev),
+                                                need_depth=False,
+                                                backend="gsplat",
+                                                surface_mode=str((rep.get("config") or {}).get("surface_mode", "3dgs")),
+                                                packed=True,
+                                                antialiased=True,
+                                            )
+                                            im_ob = (out_ob.rgb.detach().clamp(0.0, 1.0).cpu().numpy() * 255.0).round().astype(np.uint8)
+                                            Image.fromarray(im_ob).save(run_p / "preview_low_oblique.png")
+                                            geom_health["preview_low_oblique_png"] = str(run_p / "preview_low_oblique.png")
+                                            del out_ob, sh_o
+                                        del sub_ob
+                                        torch.cuda.empty_cache()
+                                except Exception:
+                                    pass
+
+                    # Multi-view free-space floater audit against Stage 2.5 verified MVS depth bank if present
+                    mvs_d_path = run_p / "stage25_mvs" / "mvs_depths.pt"
+                    if mvs_d_path.is_file() and width > 0 and height > 0:
+                        try:
+                            dc_mvs = torch.load(mvs_d_path, map_location="cpu", weights_only=False)
+                            if dc_mvs.get("verified_depths"):
+                                bank_d = MvsDepthBank(
+                                    depths_cpu=dc_mvs["verified_depths"],
+                                    mvs_width=int(dc_mvs["mvs_width"]),
+                                    mvs_height=int(dc_mvs["mvs_height"]),
+                                    orig_width=width,
+                                    orig_height=height,
+                                )
+                                undo_g: list[np.ndarray] = []
+                                if tf.get("sim3_applied") is not None:
+                                    undo_g.append(np.asarray(tf["sim3_applied"], dtype=np.float64))
+                                if tf.get("upright_se3_applied") is not None:
+                                    undo_g.append(np.asarray(tf["upright_se3_applied"], dtype=np.float64))
+                                # Transform sampled PLY points back to Stage 2/3 frame if upright SE(3) was applied at export
+                                xyz_s3 = xyz_g.astype(np.float64)
+                                for S_u in undo_g:
+                                    A_u = S_u[:3, :3]
+                                    t_u = S_u[:3, 3]
+                                    sc_u = float(np.cbrt(max(1e-18, abs(float(np.linalg.det(A_u))))))
+                                    R_u = A_u / max(1e-12, sc_u)
+                                    xyz_s3 = ((xyz_s3 - t_u[None, :]) @ R_u) / max(1e-12, sc_u)
+                                poses_s3 = {
+                                    int(fr.get("view_index", i)): _c2w_transforms_to_w2c(fr["transform_matrix"], torch.device("cpu"), undo_transforms=undo_g or None)
+                                    for i, fr in enumerate(tf["frames"])
+                                    if fr.get("admitted", True) and "transform_matrix" in fr
+                                }
+                                K_mvs = torch.tensor(
+                                    [[float(tf.get("fl_x", width)), 0.0, float(tf.get("cx", 0.5 * width))],
+                                     [0.0, float(tf.get("fl_y", width)), float(tf.get("cy", 0.5 * height))],
+                                     [0.0, 0.0, 1.0]],
+                                    dtype=torch.float32,
+                                )
+                                _, fs_aud = carve_freespace_floaters(
+                                    torch.from_numpy(xyz_s3.astype(np.float32)),
+                                    bank_d,
+                                    poses_s3,
+                                    K_mvs,
+                                    max_views=48,
+                                    rel_front_margin=0.015,
+                                    rel_surf_tol=0.025,
+                                    min_front_views=2,
+                                    prune_buried=True,
+                                    device=dev,
+                                )
+                                geom_health["freespace_floater_pct"] = fs_aud["floater_pct"]
+                                geom_health["buried_underground_pct"] = fs_aud["buried_pct"]
+                                geom_health["freespace_views_checked"] = fs_aud["views_checked"]
+                            del dc_mvs
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
     # 4. Hardware efficiency
     cons = rep.get("consolidation") or {}
     hw_eff: dict = {
@@ -549,6 +801,7 @@ def run_diagnostics(
         "diagnostics_seconds": round(perf_counter() - t0, 2),
         "pose_and_focal_health": pose_and_focal,
         "gaussian_distribution_health": gauss_health,
+        "geometry_health": geom_health,
         "heldout_attribution": heldout_attr,
         "hardware_efficiency": hw_eff,
     }

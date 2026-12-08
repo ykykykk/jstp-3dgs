@@ -590,6 +590,7 @@ def residual_guided_surfel_reseed(
     view_priority: dict[int, float] | None = None,
     halo_bounds: tuple[Tensor, Tensor] | None = None,
     context_gaussians: dict[str, Tensor] | None = None,
+    anchor_state: dict[str, Tensor] | None = None,
 ) -> int:
     """Spawn oriented 2D surfels or surface-seated 3D ellipsoids on high-error / coverage-hole pixels.
 
@@ -631,6 +632,7 @@ def residual_guided_surfel_reseed(
     hal_max = halo_bounds[1].to(device=dev, dtype=torch.float32).view(1, 3) if halo_bounds is not None else None
 
     add_m, add_q, add_s, add_o, add_dc, add_rest = [], [], [], [], [], []
+    add_nrm, add_drift, add_hole = [], [], []
     n_rest = int(field.sh_rest.size(1))
 
     for idx_v, vid in enumerate(pick_ids):
@@ -740,7 +742,8 @@ def residual_guided_surfel_reseed(
         s_xy = (px_mult * z / max(20.0, fx)).clamp(min=0.0002 * ext, max=0.04 * ext)
         ls_xy = torch.log(s_xy)
         z_off = 4.0 if is_2dgs else 1.2
-        ls = torch.stack((ls_xy, ls_xy, ls_xy - z_off), dim=-1)
+        # Break s_x == s_y rotational saddle point on newly seeded detail splats (~1.32:1)
+        ls = torch.stack((ls_xy + 0.14, ls_xy - 0.14, ls_xy - z_off), dim=-1)
         gt_col = gt.reshape(-1, 3)[top_idx].clamp(0.0, 1.0)
         op_init = torch.where(sel_hole, torch.full_like(z, 0.55), torch.full_like(z, -0.35)).unsqueeze(-1)
 
@@ -750,6 +753,9 @@ def residual_guided_surfel_reseed(
         add_o.append(op_init)
         add_dc.append(_rgb_to_sh_dc(gt_col).unsqueeze(1))
         add_rest.append(torch.zeros((k_take, n_rest, 3), device=dev, dtype=torch.float32))
+        add_nrm.append(F.normalize(n_w, dim=-1))
+        add_drift.append((2.4 * s_xy).clamp(min=0.002 * ext, max=0.04 * ext))
+        add_hole.append(sel_hole)
 
     if not add_m:
         return 0
@@ -769,4 +775,20 @@ def residual_guided_surfel_reseed(
         opt, old_per_g, field.per_gaussian_parameters(),
         torch.arange(n_orig, device=dev, dtype=torch.long), n_added, contiguous_prefix=True,
     )
+    if anchor_state is not None and "means" in anchor_state and int(anchor_state["means"].size(0)) == n_orig:
+        a_dev = anchor_state["means"].device
+        new_n = torch.cat(add_nrm, dim=0).to(device=a_dev, dtype=anchor_state["normals"].dtype)
+        new_dr = torch.cat(add_drift, dim=0).to(device=a_dev, dtype=anchor_state["max_n_drift"].dtype)
+        new_hl = torch.cat(add_hole, dim=0).to(device=a_dev)
+        anchor_state["means"] = torch.cat((anchor_state["means"], new_m.to(device=a_dev, dtype=anchor_state["means"].dtype)), dim=0).contiguous()
+        anchor_state["normals"] = torch.cat((anchor_state["normals"], new_n), dim=0).contiguous()
+        anchor_state["max_n_drift"] = torch.cat((anchor_state["max_n_drift"], new_dr), dim=0).contiguous()
+        if "shape_class" in anchor_state and int(anchor_state["shape_class"].size(0)) == n_orig:
+            sc_new = torch.where(new_hl, torch.zeros(n_added, device=a_dev, dtype=torch.uint8), torch.ones(n_added, device=a_dev, dtype=torch.uint8))
+            anchor_state["shape_class"] = torch.cat((anchor_state["shape_class"], sc_new), dim=0).contiguous()
+        if "max_tilt_rad" in anchor_state and int(anchor_state["max_tilt_rad"].size(0)) == n_orig:
+            tl_new = torch.where(new_hl, torch.zeros(n_added, device=a_dev, dtype=torch.float32), torch.full((n_added,), math.radians(12.0), device=a_dev, dtype=torch.float32))
+            anchor_state["max_tilt_rad"] = torch.cat((anchor_state["max_tilt_rad"], tl_new), dim=0).contiguous()
+        if "is_specular" in anchor_state and int(anchor_state["is_specular"].size(0)) == n_orig:
+            anchor_state["is_specular"] = torch.cat((anchor_state["is_specular"], torch.zeros(n_added, device=a_dev, dtype=torch.bool)), dim=0).contiguous()
     return n_added

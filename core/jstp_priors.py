@@ -167,12 +167,14 @@ def classify_conflict_signals(
     avg_sh_vec = sh_vec_acc.norm(dim=-1) / cnt
     avg_sh_abs = sh_abs_acc / cnt
     sh_conflict = (avg_sh_abs - avg_sh_vec) / avg_sh_abs.clamp_min(1e-6)
-    sh_med = avg_sh_abs.median() if avg_sh_abs.numel() > 0 else avg_sh_abs.new_zeros(())
+    vis_m = vis_counts >= 1.0
+    sh_med = avg_sh_abs[vis_m].median() if vis_m.any() else avg_sh_abs.new_zeros(())
+    sh_floor = (sh_med * 0.25).clamp_min(1e-7)
     app_only = (
         (avg_pos_abs < float(pos_grad_thresh))
         & ((sh_conflict > min(0.25, float(conflict_thresh))) | (avg_sh_abs > sh_med * 1.8))
-        & (avg_sh_abs > 1e-4)
-        & (vis_counts >= 1.0)
+        & (avg_sh_abs > sh_floor)
+        & vis_m
     )
     geom_conflict = (avg_pos_abs >= float(pos_grad_thresh)) | (
         (pos_conflict > float(conflict_thresh)) & (avg_pos_abs >= 0.5 * float(pos_grad_thresh))

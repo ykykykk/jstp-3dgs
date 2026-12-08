@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jstp_3dgs"
-version = "3.2.0"
-description = "Zero-COLMAP, zero-pretrained-weights pure-geometry CCR-SfM + DirectSurfel-2DGS + GPU-Direct-TSDF + Isaac Sim Real-to-Sim Pipeline"
+version = "4.0.0"
+description = "Zero-COLMAP, zero-pretrained-weights pure-geometry Photogrammetry-First CCR-SfM + PatchMatch-MVS + Surface-Manifold Latent-SDF 3DGS/2DGS + GPU-Direct-TSDF Pipeline"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

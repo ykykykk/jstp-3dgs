@@ -509,10 +509,10 @@ def extract_isaac_meshes(
     K_np[1, 2] *= sy
     K_t = torch.tensor(K_np, device=dev, dtype=torch.float32)
 
-    # Load PLY directly into GPU memory when VRAM comfortably fits it (12M splats ≈ 2.8 GB on 24GB RTX 3090!)
+    # Load PLY directly into GPU memory when VRAM comfortably fits it (18M splats ≈ 4.2 GB on 24GB RTX 3090!)
     n_hdr, _, _ = _read_ply_header(ply_p)
     vram_gb = (float(torch.cuda.get_device_properties(dev).total_memory) / (1024.0 ** 3)) if dev.type == "cuda" else 0.0
-    max_in_mem = 12_000_000 if vram_gb >= 20.0 else (6_000_000 if vram_gb >= 12.0 else 3_500_000)
+    max_in_mem = 18_000_000 if vram_gb >= 20.0 else (9_000_000 if vram_gb >= 12.0 else 4_500_000)
     stream_ply = n_hdr > max_in_mem
     full_tensors: dict[str, Tensor] | None = None
     if not stream_ply:
@@ -549,7 +549,7 @@ def extract_isaac_meshes(
                     )
                 else:
                     assert ply_mm is not None
-                    sub = ply_mm.frustum_subset(w2c_t, K_t, rw, rh, device=dev, margin=0.25, max_gaussians=2_000_000)
+                    sub = ply_mm.frustum_subset(w2c_t, K_t, rw, rh, device=dev, margin=0.25, max_gaussians=4_000_000)
                     if int(sub["means"].size(0)) == 0:
                         rgbs_u8.append(np.zeros((rh, rw, 3), dtype=np.uint8))
                         depths_raw.append(np.zeros((rh, rw), dtype=np.float32))

@@ -121,6 +121,14 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         backend=args.backend,
         surface_mode=getattr(args, "surface_mode", None),
         sfm_mode=getattr(args, "sfm_mode", None),
+        patchmatch_mvs=getattr(args, "patchmatch_mvs", None),
+        mvs_max_side=getattr(args, "mvs_max_side", None),
+        mvs_max_keyframes=getattr(args, "mvs_max_keyframes", None),
+        surface_anchor_lock=getattr(args, "surface_anchor_lock", None),
+        surface_manifold_lock=getattr(args, "surface_manifold_lock", None),
+        latent_sdf_refine=getattr(args, "latent_sdf_refine", None),
+        sdf_refine_interval=getattr(args, "sdf_refine_interval", None),
+        init_ply_path=getattr(args, "init_ply", None),
         direct_surfel_init=getattr(args, "direct_surfel_init", None),
         tsdf_backend=getattr(args, "tsdf_backend", None),
         local_world_size=args.local_world_size,
@@ -430,7 +438,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
                     _render_preview_view(vid, means, quats, log_scales, op_logits, sh_coeffs)
         elif ply_path.is_file():
             load_full_preview = cons_rep.final_gaussians <= 300_000
-            if not load_full_preview and dev.type == "cuda" and cons_rep.final_gaussians <= 14_000_000:
+            if not load_full_preview and dev.type == "cuda" and cons_rep.final_gaussians <= 18_000_000:
                 try:
                     cuda_idx = dev.index if dev.index is not None else torch.cuda.current_device()
                     free_b, _ = torch.cuda.mem_get_info(cuda_idx)
@@ -464,7 +472,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
                         images.height,
                         device=dev,
                         margin=0.35,
-                        max_gaussians=2_500_000,
+                        max_gaussians=6_000_000,
                     )
                     means = ply_data["means"]
                     if means.size(0) == 0:
@@ -565,6 +573,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         "outputs": {
             "ply": str(ply_path),
             "compressed_ply": str(compressed_ply_path) if compressed_ply_path else None,
+            "dense_mvs_ply": str(out_dir / "dense_mvs.ply") if (out_dir / "dense_mvs.ply").is_file() else None,
             "transforms_json": str(tf_path),
             "preview_png": str(preview_path) if preview_path else None,
             "preview_native_1to1_png": str(preview_1to1_path) if preview_1to1_path else None,
@@ -596,6 +605,13 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
             )
             diag_json_path = str(out_dir / "diagnostics.json")
             report["outputs"]["diagnostics_json"] = diag_json_path
+            gh = (diag_res or {}).get("geometry_health") or {}
+            if gh.get("preview_cross_section_png"):
+                report["outputs"]["preview_cross_section_png"] = gh["preview_cross_section_png"]
+            if gh.get("preview_low_oblique_png"):
+                report["outputs"]["preview_low_oblique_png"] = gh["preview_low_oblique_png"]
+            if gh:
+                report["geometry_health"] = gh
             ha = (diag_res or {}).get("heldout_attribution") or {}
             if ha.get("evaluated"):
                 if ha.get("mean_aligned_psnr") is not None:
@@ -930,6 +946,34 @@ def main(argv=None) -> None:
     pr.add_argument("--backend", default=None, choices=("auto", "torch_tile", "gsplat"))
     pr.add_argument("--surface-mode", default=None, choices=("2dgs", "3dgs"), help="Gaussian surface mode: 2dgs (fast surfels + exact depth/normals for meshes, default) or 3dgs (packed antialiased)")
     pr.add_argument("--sfm-mode", default=None, choices=("ccr", "incremental"), help="Stage 2 SfM solver: ccr (v3.0 Cheirality-Convex Global SfM, default) or incremental (legacy WorldGraph)")
+    pr.add_argument(
+        "--patchmatch-mvs",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable v4.0 Stage 2.5 GPU Tilted-Plane PatchMatch MVS dense cloud & free-space carving (default: ON)",
+    )
+    pr.add_argument("--mvs-max-side", type=int, default=None, help="Max image side for Stage 2.5 PatchMatch MVS pyramid (default: 1280-2048 by preset)")
+    pr.add_argument("--mvs-max-keyframes", type=int, default=None, help="Max keyframes for Stage 2.5 PatchMatch MVS (default: 96-200 by preset)")
+    pr.add_argument(
+        "--surface-anchor-lock",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable Stage 3 MVS normal-axis surface anchor trust region (default: ON)",
+    )
+    pr.add_argument(
+        "--surface-manifold-lock",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable one-sided inward-only normal constraint + shape-adaptive in-plane rotation lock (default: ON)",
+    )
+    pr.add_argument(
+        "--latent-sdf-refine",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable periodic multi-resolution hash latent SDF surface refinement during Stage 3 (default: ON)",
+    )
+    pr.add_argument("--sdf-refine-interval", type=int, default=None, help="Steps between periodic latent SDF surface refinements (default: 1000-2000)")
+    pr.add_argument("--init-ply", default=None, help="Optional external photogrammetry point-cloud PLY (Metashape/COLMAP/OpenMVS) to initialize Stage 3 directly")
     pr.add_argument(
         "--direct-surfel-init",
         action=argparse.BooleanOptionalAction,

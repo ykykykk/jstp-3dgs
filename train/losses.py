@@ -17,6 +17,12 @@ from .renderer import (
     render_gaussians,
     render_gaussians_batch,
 )
+from .visibility_carving import (
+    MvsDepthBank,
+    freespace_ray_penalty_loss,
+    mvs_depth_supervision_loss,
+    opacity_binary_sharpness_loss,
+)
 
 
 def concat_context_gaussians(
@@ -182,6 +188,7 @@ def _regularization_terms(
     opacity_reg_scale: float = 1.0,
     vis_mask: Tensor | None = None,
     sh_coeffs: Tensor | None = None,
+    specular_mask: Tensor | None = None,
 ) -> Tensor:
     # Sync-free visible-only regularization: invisible out-of-frustum Gaussians receive exact 0.0
     # gradient so Adam's g/|g| normalization never drains their opacity, scale, or SH3 specular colors.
@@ -192,10 +199,16 @@ def _regularization_terms(
 
     sh_rest = sh_coeffs[:, 1:, :] if (sh_coeffs is not None and sh_coeffs.ndim == 3 and sh_coeffs.size(1) > 1) else getattr(field, "sh_rest", None)
     if sh_rest is not None and sh_rest.numel() > 0:
-        if vis_f is not None and sh_rest.size(0) == log_scales.size(0):
-            rest_reg = 0.002 * (sh_rest.square().mean(dim=(1, 2)) * vis_f).sum() / vis_cnt
+        sh_sq = sh_rest.square().mean(dim=(1, 2))
+        # Decoupled specular/reflection layer receives 10x lighter SH3 damping so glass/water/metal reflections stay sharp!
+        if specular_mask is not None and specular_mask.numel() == sh_sq.size(0):
+            w_sh = torch.where(specular_mask.to(sh_sq.device), torch.full_like(sh_sq, 0.0002), torch.full_like(sh_sq, 0.002))
         else:
-            rest_reg = 0.002 * sh_rest.square().mean()
+            w_sh = 0.002
+        if vis_f is not None and sh_rest.size(0) == log_scales.size(0):
+            rest_reg = (w_sh * sh_sq * vis_f).sum() / vis_cnt
+        else:
+            rest_reg = (w_sh * sh_sq).mean()
     else:
         rest_reg = p_loss.new_zeros(())
 
@@ -226,10 +239,13 @@ def _regularization_terms(
         op_reg = p_loss.new_zeros(())
 
     if log_scales.numel() > 0 and cfg.scale_reg_weight > 0.0:
+        # Giant-only barrier (>0.06 * ext): preserves large flat-surface Gaussians while curbing giant sky/billboard slabs!
         ls_sc = log_scales[:, :2] if is_2dgs else log_scales
-        sc_m = torch.exp(ls_sc.clamp(-10.0, 4.5)).mean(dim=-1)
-        sc_mean = (sc_m * vis_f).sum() / vis_cnt if vis_f is not None else sc_m.mean()
-        scale_reg = float(cfg.scale_reg_weight) * (sc_mean / max(1.0, ext_norm))
+        sc_max = torch.exp(ls_sc.clamp(-10.0, 4.5)).max(dim=-1).values
+        sc_lim = 0.06 * max(1.0, ext_norm)
+        sc_excess = torch.relu(sc_max - sc_lim) / max(1.0, ext_norm)
+        sc_mean = (sc_excess * vis_f).sum() / vis_cnt if vis_f is not None else sc_excess.mean()
+        scale_reg = float(cfg.scale_reg_weight) * sc_mean
     else:
         scale_reg = p_loss.new_zeros(())
 
@@ -263,9 +279,11 @@ def _transient_occluder_weights(pred: Tensor, tgt: Tensor, alpha: Tensor) -> Ten
         sub = flat
     med = sub.median(dim=1).values  # [B]
     mad = (sub - med.unsqueeze(1)).abs().median(dim=1).values  # [B]
-    thr = (med + 4.5 * mad).clamp_min(0.22).view(b, 1, 1)
+    # Cap thr <= 0.28 so even when a macroscopic occluder (e.g. drone landing gear) fills >50% of a 1:1 crop tile,
+    # its 15x15 smoothed residual still gets cleanly downweighted instead of pulling up the tile median!
+    thr = (med + 4.5 * mad).clamp(min=0.18, max=0.28).view(b, 1, 1)
     excess = (blk - thr).clamp_min(0.0)
-    w_raw = (1.0 / (1.0 + (excess / 0.12).square())).clamp_min(0.08)
+    w_raw = (1.0 / (1.0 + (excess / 0.10).square())).clamp_min(0.02)
     w = torch.where(a_b.detach() > 0.75, w_raw, torch.ones_like(w_raw))
     return w[0] if single else w
 
@@ -290,6 +308,11 @@ def compute_view_loss(
     normal_weight: float = 0.0,
     crop_box: tuple[int, int, int, int] | None = None,
     transient_robust: bool = False,
+    mvs_depth_bank: MvsDepthBank | None = None,
+    mvs_depth_weight: float = 0.0,
+    freespace_weight: float = 0.0,
+    opacity_binary_weight: float = 0.0,
+    specular_mask: Tensor | None = None,
 ) -> tuple[Tensor, object, Tensor, Tensor, Tensor, Tensor | None]:
     dev = field.means.device
     K = field.view_K(images.width, images.height)
@@ -307,6 +330,15 @@ def compute_view_loss(
             K = torch.diag(torch.tensor([float(w) / float(images.width), float(h) / float(images.height), 1.0], device=dev)) @ K
     T_w2c = field.view_pose_w2c(view_idx)
 
+    # Fetch verified MVS depth for this view/crop if available (strictly nearest-neighbor at edges)
+    mvs_sample = (
+        mvs_depth_bank.sample_for_render(view_idx, out_w=w, out_h=h, crop_box=crop_box, device=dev)
+        if (mvs_depth_bank is not None and (float(mvs_depth_weight) > 0.0 or float(freespace_weight) > 0.0))
+        else None
+    )
+    d_mvs = mvs_sample[0] if mvs_sample is not None else None
+    v_mvs = mvs_sample[1] if mvs_sample is not None else None
+
     sh_deg_use = field.sh_degree if sh_degree_override is None else min(field.sh_degree, max(0, int(sh_degree_override)))
     active_idx, means, quats, log_scales, op_logits, sh_coeffs = field.render_attributes_for_views(
         T_w2c, K, w, h, sh_degree_override=sh_deg_use
@@ -316,18 +348,22 @@ def compute_view_loss(
         means, quats, log_scales, op_logits, sh_coeffs, context_gaussians, T_w2c=T_w2c, K=K, width=w, height=h
     )
     surf_mode = getattr(cfg, "surface_mode", "3dgs")
-    want_geom = bool(need_depth or dist_weight > 0.0 or normal_weight > 0.0)
+    want_depth_sup = d_mvs is not None and float(mvs_depth_weight) > 0.0
+    want_geom = bool(need_depth or want_depth_sup or dist_weight > 0.0 or normal_weight > 0.0)
     out = render_gaussians(
         r_means, r_quats, r_ls, r_op, r_sh, T_w2c, K, w, h,
         sh_degree=sh_deg_use, bg_color=bg, tile_size=cfg.tile_size, depth_chunk=cfg.depth_chunk,
         track_2d_grad=track_2d_grad, need_depth=want_geom, backend=cfg.backend,
         surface_mode=surf_mode, packed=bool(getattr(cfg, "packed_gsplat", True)),
         absgrad=True, antialiased=bool(getattr(cfg, "antialiased", True)),
-        distloss=(dist_weight > 0.0), depth_mode="median",
+        expected_depth=True, distloss=(dist_weight > 0.0), depth_mode="median",
         radial_coeffs=_field_radial_coeffs(field, 1, dev) if surf_mode != "2dgs" else None,
     )
     pred = field.apply_view_exposure(out.rgb, view_idx)
     w_rob = _transient_occluder_weights(pred, tgt, out.alpha) if transient_robust else None
+    valid_b = images.get_valid_mask(w, h, crop_box=crop_box, device=dev) if hasattr(images, "get_valid_mask") else None
+    if valid_b is not None:
+        w_rob = valid_b.float() if w_rob is None else (w_rob * valid_b.float())
     p_loss = photometric_loss(pred, tgt, weight_hw=w_rob)
     exp_reg = (
         0.005 * ((field.exp_gain[view_idx] - 1.0).square().mean() + field.exp_bias[view_idx].square().mean())
@@ -335,10 +371,27 @@ def compute_view_loss(
         else p_loss.new_zeros(())
     )
     ext_norm = max(1.0, float(cal.extent_unit.item() / cal.baseline_unit.item()) if ext_val is None else float(ext_val))
+    vis_act = out.visible_mask[:n_act]
+    spec_act = (
+        (specular_mask[active_idx] if active_idx is not None else specular_mask)
+        if (specular_mask is not None and int(specular_mask.numel()) == int(field.num_gaussians))
+        else None
+    )
     loss = _regularization_terms(
         cfg, field, log_scales, op_logits, p_loss, ext_norm,
-        exp_reg=exp_reg, opacity_reg_scale=opacity_reg_scale, vis_mask=out.visible_mask[:n_act], sh_coeffs=sh_coeffs,
+        exp_reg=exp_reg, opacity_reg_scale=opacity_reg_scale, vis_mask=vis_act, sh_coeffs=sh_coeffs,
+        specular_mask=spec_act,
     )
+    if float(opacity_binary_weight) > 0.0:
+        op_bin_vis = (vis_act & (~spec_act.to(vis_act.device))) if spec_act is not None else vis_act
+        loss = loss + opacity_binary_sharpness_loss(op_logits, vis_mask=op_bin_vis, weight=opacity_binary_weight)
+    if want_depth_sup:
+        pred_d = out.median_depth if (surf_mode == "2dgs" and out.median_depth is not None) else out.depth
+        loss = loss + mvs_depth_supervision_loss(pred_d, out.alpha, d_mvs, v_mvs, weight=mvs_depth_weight)
+    if d_mvs is not None and float(freespace_weight) > 0.0:
+        loss = loss + freespace_ray_penalty_loss(
+            means, op_logits, T_w2c, K, w, h, d_mvs, v_mvs, weight=freespace_weight
+        )
     if dist_weight > 0.0 or normal_weight > 0.0:
         loss = loss + _surface_geometry_loss(
             out.alpha, out.normals, out.normals_from_depth, out.distort,
@@ -347,7 +400,7 @@ def compute_view_loss(
     if include_floater_neg and cfg.floater_neg_weight > 0.0 and out.depths_cam.numel() > 0:
         near_thresh = max(0.08, min(0.6, cfg.near_plane_guard * ext_norm))
         loss = loss + float(cfg.floater_neg_weight) * near_camera_floater_penalty(
-            out.depths_cam[:n_act], out.visible_mask[:n_act], torch.sigmoid(op_logits.reshape(-1)), near_radius=near_thresh
+            out.depths_cam[:n_act], vis_act, torch.sigmoid(op_logits.reshape(-1)), near_radius=near_thresh
         )
     return loss, out, pred, tgt, p_loss.detach(), active_idx
 
@@ -371,6 +424,11 @@ def compute_batch_loss(
     dist_weight: float = 0.0,
     normal_weight: float = 0.0,
     transient_robust: bool = False,
+    mvs_depth_bank: MvsDepthBank | None = None,
+    mvs_depth_weight: float = 0.0,
+    freespace_weight: float = 0.0,
+    opacity_binary_weight: float = 0.0,
+    specular_mask: Tensor | None = None,
 ) -> tuple[Tensor, object, Tensor, Tensor, Tensor, Tensor | None]:
     dev = field.means.device
     tgt_b = images.sample_rgb_batch(view_indices, "full" if full_res else "half", dev)
@@ -379,6 +437,13 @@ def compute_batch_loss(
     if not full_res:
         K = torch.diag(torch.tensor([float(w) / float(images.width), float(h) / float(images.height), 1.0], device=dev)) @ K
     T_b = field.view_poses_w2c_batch(view_indices)
+
+    mvs_samples = (
+        [mvs_depth_bank.sample_for_render(v, out_w=w, out_h=h, device=dev) for v in view_indices]
+        if (mvs_depth_bank is not None and (float(mvs_depth_weight) > 0.0 or float(freespace_weight) > 0.0))
+        else None
+    )
+    any_mvs = mvs_samples is not None and any(s is not None for s in mvs_samples)
 
     sh_deg_use = field.sh_degree if sh_degree_override is None else min(field.sh_degree, max(0, int(sh_degree_override)))
     active_idx, means, quats, log_scales, op_logits, sh_coeffs = field.render_attributes_for_views(
@@ -389,18 +454,23 @@ def compute_batch_loss(
         means, quats, log_scales, op_logits, sh_coeffs, context_gaussians, T_w2c=T_b, K=K, width=w, height=h
     )
     surf_mode = getattr(cfg, "surface_mode", "3dgs")
-    want_geom = bool(need_depth or dist_weight > 0.0 or normal_weight > 0.0)
+    want_depth_sup = any_mvs and float(mvs_depth_weight) > 0.0
+    want_geom = bool(need_depth or want_depth_sup or dist_weight > 0.0 or normal_weight > 0.0)
     out_b = render_gaussians_batch(
         r_means, r_quats, r_ls, r_op, r_sh, T_b, K, w, h,
         sh_degree=sh_deg_use, bg_color=bg, tile_size=cfg.tile_size, depth_chunk=cfg.depth_chunk,
         track_2d_grad=track_2d_grad, need_depth=want_geom, backend=cfg.backend,
         surface_mode=surf_mode, packed=bool(getattr(cfg, "packed_gsplat", True)),
         absgrad=True, antialiased=bool(getattr(cfg, "antialiased", True)),
-        distloss=(dist_weight > 0.0), depth_mode="median",
+        expected_depth=True, distloss=(dist_weight > 0.0), depth_mode="median",
         radial_coeffs=_field_radial_coeffs(field, len(view_indices), dev) if surf_mode != "2dgs" else None,
     )
     pred_b = field.apply_views_exposure(out_b.rgb, view_indices)
     w_rob_b = _transient_occluder_weights(pred_b, tgt_b, out_b.alpha) if transient_robust else None
+    valid_b = images.get_valid_mask(w, h, device=dev) if hasattr(images, "get_valid_mask") else None
+    if valid_b is not None:
+        vb_f = valid_b.float().unsqueeze(0).expand(len(view_indices), h, w)
+        w_rob_b = vb_f if w_rob_b is None else (w_rob_b * vb_f)
     p_loss = photometric_loss_batch(pred_b, tgt_b, weight_bhw=w_rob_b, reduction="mean")
     if field.use_exposure:
         idx_t = torch.as_tensor(view_indices, device=dev, dtype=torch.long)
@@ -409,10 +479,34 @@ def compute_batch_loss(
         exp_reg = p_loss.new_zeros(())
     ext_norm = max(1.0, float(cal.extent_unit.item() / cal.baseline_unit.item()) if ext_val is None else float(ext_val))
     vis_act_b = out_b.visible_mask[:, :n_act].any(dim=0)
+    spec_act_b = (
+        (specular_mask[active_idx] if active_idx is not None else specular_mask)
+        if (specular_mask is not None and int(specular_mask.numel()) == int(field.num_gaussians))
+        else None
+    )
     loss = _regularization_terms(
         cfg, field, log_scales, op_logits, p_loss, ext_norm,
         exp_reg=exp_reg, opacity_reg_scale=opacity_reg_scale, vis_mask=vis_act_b, sh_coeffs=sh_coeffs,
+        specular_mask=spec_act_b,
     )
+    if float(opacity_binary_weight) > 0.0:
+        op_bin_vis_b = (vis_act_b & (~spec_act_b.to(vis_act_b.device))) if spec_act_b is not None else vis_act_b
+        loss = loss + opacity_binary_sharpness_loss(op_logits, vis_mask=op_bin_vis_b, weight=opacity_binary_weight)
+    if any_mvs and mvs_samples is not None:
+        d_losses, fs_losses = [], []
+        pred_d_b = out_b.median_depth if (surf_mode == "2dgs" and out_b.median_depth is not None) else out_b.depth
+        for bi, samp in enumerate(mvs_samples):
+            if samp is None:
+                continue
+            dm_i, vm_i = samp
+            if want_depth_sup and pred_d_b is not None:
+                d_losses.append(mvs_depth_supervision_loss(pred_d_b[bi], out_b.alpha[bi], dm_i, vm_i, weight=mvs_depth_weight))
+            if float(freespace_weight) > 0.0:
+                fs_losses.append(freespace_ray_penalty_loss(means, op_logits, T_b[bi], K, w, h, dm_i, vm_i, weight=freespace_weight))
+        if d_losses:
+            loss = loss + torch.stack(d_losses).mean()
+        if fs_losses:
+            loss = loss + torch.stack(fs_losses).mean()
     if dist_weight > 0.0 or normal_weight > 0.0:
         loss = loss + _surface_geometry_loss(
             out_b.alpha, out_b.normals, out_b.normals_from_depth, out_b.distort,

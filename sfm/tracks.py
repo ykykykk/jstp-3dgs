@@ -372,6 +372,104 @@ def _sample_rgb_at_px(img_hwc: Tensor, pts_px: Tensor) -> Tensor:
 
 
 @torch.no_grad()
+def clean_sparse_point_cloud(
+    pts_xyz: Tensor,
+    poses_w2c: dict[int, Tensor] | Tensor | None = None,
+    *,
+    ext: float = 0.0,
+    min_keep_frac: float = 0.88,
+) -> Tensor:
+    """Photogrammetry-grade statistical & spatial-isolation outlier filter for sparse SfM clouds.
+
+    Returns a boolean keep mask [N] eliminating wild high-altitude/far-field triangulation outliers
+    that otherwise inflate MVS depth bounds and seed mid-air floaters.
+    """
+    n = int(pts_xyz.size(0))
+    dev = pts_xyz.device
+    if n == 0:
+        return torch.zeros((0,), device=dev, dtype=torch.bool)
+    pts = pts_xyz.detach().float()
+    keep = torch.isfinite(pts).all(dim=-1)
+    if int(keep.sum().item()) < 64:
+        return keep
+
+    pts_fin = pts[keep]
+    med = pts_fin.median(dim=0).values
+    rad = (pts_fin - med.unsqueeze(0)).norm(dim=-1)
+    q25, q50, q75, q95 = (
+        float(torch.quantile(rad, 0.25).item()),
+        float(torch.quantile(rad, 0.50).item()),
+        float(torch.quantile(rad, 0.75).item()),
+        float(torch.quantile(rad, 0.95).item()),
+    )
+    iqr = max(1e-4, q75 - q25)
+    ext_eff = max(float(ext), q50, iqr)
+    # 1. Global radial envelope: discard extreme distant/high-altitude outliers (e.g. +2000m wild rays)
+    r_max = max(q95 * 1.85, q50 + 6.0 * iqr, 4.0 * ext_eff)
+    rad_all = (pts - med.unsqueeze(0)).norm(dim=-1)
+    cand = keep & (rad_all <= r_max)
+
+    # 2. Camera-distance sanity envelope (reject points impossibly far from all cameras)
+    cam_cs: Tensor | None = None
+    if isinstance(poses_w2c, dict) and poses_w2c:
+        cs_list = [-(T[:3, :3].detach().float().t() @ T[:3, 3].detach().float()) for T in poses_w2c.values()]
+        cam_cs = torch.stack(cs_list, dim=0).to(dev)
+    elif torch.is_tensor(poses_w2c) and poses_w2c.ndim == 3 and poses_w2c.size(0) > 0:
+        R_c = poses_w2c[:, :3, :3].detach().float().to(dev)
+        t_c = poses_w2c[:, :3, 3].detach().float().to(dev)
+        cam_cs = -torch.einsum("nji,nj->ni", R_c, t_c)
+
+    if cam_cs is not None and cam_cs.size(0) >= 2 and int(cand.sum().item()) >= 64:
+        cam_sub = cam_cs[:: max(1, cam_cs.size(0) // 128)][:128]
+        d_cam = torch.empty(n, device=dev, dtype=torch.float32)
+        for s0 in range(0, n, 16384):
+            s1 = min(n, s0 + 16384)
+            d_cam[s0:s1] = torch.cdist(pts[s0:s1], cam_sub).min(dim=-1).values
+        d_med = float(d_cam[cand].median().item())
+        d_q90 = float(torch.quantile(d_cam[cand], 0.90).item())
+        d_lo = max(1e-4, 0.04 * d_med)
+        d_hi = max(5.5 * d_med, 2.8 * d_q90)
+        cand = cand & (d_cam >= d_lo) & (d_cam <= d_hi)
+
+    # 3. Fast O(N) GPU 3x3x3 voxel-hash spatial isolation filter (prunes solitary mid-air stray dots)
+    if int(cand.sum().item()) >= 512:
+        c_idx = cand.nonzero(as_tuple=False).squeeze(-1)
+        p_c = pts[c_idx]
+        vox = max(1e-4, 0.06 * max(iqr, q50 * 0.5))
+        g = torch.floor(p_c / vox).long()
+        # Shift into positive 20-bit signed range (supports +/- 500k cells per axis)
+        gx = (g[:, 0] + 524_288).clamp(1, 1_048_574)
+        gy = (g[:, 1] + 524_288).clamp(1, 1_048_574)
+        gz = (g[:, 2] + 524_288).clamp(1, 1_048_574)
+        keys = gx + (gy << 20) + (gz << 40)
+        uniq_k, inv, cnts = torch.unique(keys, return_inverse=True, return_counts=True)
+        # Count neighbors in own voxel + 26 adjacent voxels via binary search on sorted unique keys
+        nbr_cnt = cnts[inv].clone()
+        sort_k, sort_ord = torch.sort(uniq_k)
+        sort_c = cnts[sort_ord]
+        n_uk = int(sort_k.numel())
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    if dx == 0 and dy == 0 and dz == 0:
+                        continue
+                    q_k = (gx + dx) + ((gy + dy) << 20) + ((gz + dz) << 40)
+                    pos = torch.searchsorted(sort_k, q_k).clamp(0, n_uk - 1)
+                    hit = sort_k[pos] == q_k
+                    nbr_cnt += torch.where(hit, sort_c[pos], torch.zeros_like(nbr_cnt))
+        # Prune points with < 3 total points in 3x3x3 neighborhood (isolated floating dots!)
+        iso_ok = nbr_cnt >= 3
+        if float(iso_ok.float().mean().item()) >= float(min_keep_frac):
+            cand_new = torch.zeros_like(cand)
+            cand_new[c_idx[iso_ok]] = True
+            cand = cand_new
+
+    if float(cand.float().mean().item()) < float(min_keep_frac):
+        return keep
+    return cand
+
+
+@torch.no_grad()
 def export_track_anchors(
     track_bank: TrackBank,
     admitted_views: list[int],
