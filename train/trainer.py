@@ -303,8 +303,8 @@ class SceneTrainer:
             use_f = profile.use_fused_adam if use_fused_override is None else use_fused_override
             g_groups = [
                 {"name": "means", "params": [field.means], "lr": lr_means_init},
-                {"name": "scales", "params": [field.log_scales], "lr": (0.010 if bool(mvs_initialized) else 0.008) * lr_g_scale},
-                {"name": "quats", "params": [field.quats], "lr": (0.005 if bool(mvs_initialized) else 0.0035) * lr_g_scale},
+                {"name": "scales", "params": [field.log_scales], "lr": ((0.016 if is_ultrares else 0.010) if bool(mvs_initialized) else 0.008) * lr_g_scale},
+                {"name": "quats", "params": [field.quats], "lr": ((0.0085 if is_ultrares else 0.005) if bool(mvs_initialized) else 0.0035) * lr_g_scale},
                 {"name": "opacity", "params": [field.opacity_logits], "lr": 0.05 * min(1.5, lr_g_scale)},
                 {"name": "sh_dc", "params": [field.sh_dc], "lr": 0.0025 * lr_g_scale},
                 {"name": "sh_rest", "params": [field.sh_rest], "lr": 0.000125 * lr_g_scale},
@@ -517,6 +517,7 @@ class SceneTrainer:
         latent_sdf: LatentSurfaceSDF | None = None
         sdf_base_pts: Tensor | None = None
         sdf_base_nrms: Tensor | None = None
+        sdf_px_world = 0.002 * ext_val
         if use_latent_sdf and anchor_state is not None and anchor_state["means"].size(0) >= 256:
             with torch.no_grad():
                 m_src_s = anchor_state["means"]
@@ -527,30 +528,41 @@ class SceneTrainer:
                 sdf_base_nrms = n_src_s[::st_s].detach().cpu().contiguous()
                 q_lo = torch.quantile(sdf_base_pts, 0.01, dim=0)
                 q_hi = torch.quantile(sdf_base_pts, 0.99, dim=0)
-            latent_sdf = LatentSurfaceSDF(q_lo, q_hi, resolutions=(16, 32, 64, 128, 256), log2_hashmap_size=16).to(dev)
+                m_med_sdf = m_src_s[:: max(1, n_s_tot // 16384)].median(dim=0).values
+                d_cam_sdf = float((cam_cs_tr - m_med_sdf.unsqueeze(0)).norm(dim=-1).median().item()) if cam_cs_tr.size(0) >= 1 else ext_val
+                f_px_sdf = max(100.0, float(field.view_K(images.width, images.height)[0, 0].item()))
+                sdf_px_world = max(1e-5, d_cam_sdf / f_px_sdf)
+                s_xy_med0 = float(torch.exp(field.log_scales.data[:: max(1, n_s_tot // 32768), :2].clamp(-10.0, 4.5)).mean(dim=-1).median().item())
+            latent_sdf = LatentSurfaceSDF(q_lo, q_hi, resolutions=(16, 32, 64, 128, 256, 512), log2_hashmap_size=17).to(dev)
             sdf_st0 = latent_sdf.fit_surface(
                 sdf_base_pts, sdf_base_nrms, cam_centers=cam_cs_tr, ext=ext_val,
                 steps=(180 if dev.type == "cuda" else 60), batch_size=(16_384 if dev.type == "cuda" else 2048),
                 lr=8e-3, curv_weight=1.5e-4, seed=int(self.cfg.seed),
             )
-            # Snap initial Step-0 planar/ridge anchors onto continuous zero-level-set S_phi(x) = 0 (only when starting fresh!)
+            # Snap ONLY strictly Planar Class 0 Step-0 anchors onto continuous zero-level-set S_phi(x)=0,
+            # capped by pixel-grounded tolerance so high-res walls/windows/skylights are NEVER rounded off!
             if not loaded_ckpt:
                 with torch.no_grad():
+                    sdf_shift_cap = min(0.020 * ext_val, max(1.8 * s_xy_med0, 4.5 * sdf_px_world))
+                    sdf_band_cap = min(0.035 * ext_val, 2.2 * sdf_shift_cap)
                     p_pr, n_pr, s_res = latent_sdf.project_to_surface(
-                        anchor_state["means"], steps=2, max_total_shift=0.025 * ext_val
+                        anchor_state["means"], steps=2, max_total_shift=sdf_shift_cap
                     )
-                    in_band = s_res.abs() <= (0.04 * ext_val)
-                    # Blend SDF smooth plane projection strictly on Planar/Ridge regions (preserve fine foliage tips!)
-                    pl_mask = in_band & (anchor_state["shape_class"] <= 1)
+                    in_band = s_res.abs() <= sdf_band_cap
+                    pl_mask = in_band & (anchor_state["shape_class"] == 0)
+                    ri_mask = in_band & (anchor_state["shape_class"] == 1)
                     if pl_mask.any():
                         anchor_state["means"][pl_mask] = p_pr[pl_mask]
                         anchor_state["normals"][pl_mask] = F.normalize(0.65 * n_pr[pl_mask] + 0.35 * anchor_state["normals"][pl_mask], dim=-1)
                         field.means.data[pl_mask] = p_pr[pl_mask]
-                        if use_manifold_lock:
-                            project_quats_to_tangent_cone(
-                                field.quats, anchor_state["normals"], anchor_state["max_tilt_rad"],
-                                is_specular=anchor_state.get("is_specular"),
-                            )
+                    if ri_mask.any():
+                        # Preserve sub-pixel photogrammetry positions on sharp edges/walls/corners; only smooth normal gently
+                        anchor_state["normals"][ri_mask] = F.normalize(0.30 * n_pr[ri_mask] + 0.70 * anchor_state["normals"][ri_mask], dim=-1)
+                    if (pl_mask.any() or ri_mask.any()) and use_manifold_lock:
+                        project_quats_to_tangent_cone(
+                            field.quats, anchor_state["normals"], anchor_state["max_tilt_rad"],
+                            is_specular=anchor_state.get("is_specular"),
+                        )
             prefix_s0 = f"[Stage 3/3 {block_label}] " if block_label else "[Stage 3/3 LatentSDF] "
             print(
                 f"{prefix_s0}Step-0 LatentSurfaceSDF fitted ({sdf_base_pts.size(0):,} seeds, "
@@ -813,7 +825,7 @@ class SceneTrainer:
                     norm_w = 0.0
                 # Photogrammetry v4.0 physics weights: annealed MVS depth lock + constant free-space carving + fog-collapsing opacity prior
                 mvs_d_w_step = (
-                    float(getattr(self.cfg, "mvs_depth_weight", 0.0)) * (0.20 + 0.80 * cos_w)
+                    float(getattr(self.cfg, "mvs_depth_weight", 0.0)) * (0.12 + 0.88 * cos_w)
                     if (mvs_depth_bank is not None and len(mvs_depth_bank) > 0)
                     else 0.0
                 )
@@ -1100,6 +1112,12 @@ class SceneTrainer:
                     if anchor_state is not None:
                         if use_manifold_lock:
                             # One-sided h <= 0 normal constraint (zero air floaters!) + 18x tangent freedom + shape-adaptive 1-DoF in-plane rotation!
+                            # Under SelectiveAdam, only visible Gaussians moved on this step (6-10x faster on 4.5M+ multi-block clouds; full sweep every 50 steps!)
+                            eff_act_m = (
+                                vis_step_full
+                                if (use_selective_adam and vis_step_full is not None and step % 50 != 0 and step < self.cfg.consolidation_steps)
+                                else None
+                            )
                             enforce_surface_manifold_constraints(
                                 field.means,
                                 field.quats,
@@ -1107,6 +1125,7 @@ class SceneTrainer:
                                 anchor_state,
                                 is_2dgs=is_2dgs,
                                 tangent_mult=18.0,
+                                active_mask=eff_act_m,
                             )
                         else:
                             enforce_surface_anchor_trust_region(
@@ -1153,6 +1172,10 @@ class SceneTrainer:
                             if is_2dgs
                             else float(self.cfg.pos_grad_thresh)
                         )
+                        # Scale-invariant gradient threshold: mean-pixel loss scales means2d.grad*diag as ~1/sqrt(tile_px)
+                        if is_ultrares and native_tiles:
+                            tile_px_avg = float(native_tiles[0][2] * native_tiles[0][3])
+                            eff_pos_thresh = eff_pos_thresh * min(1.0, math.sqrt(1_000_000.0 / max(1.0, tile_px_avg)))
                         # Exact native-pixel screen radius threshold (no artificial inflation on 45MP tiles!)
                         eff_split_rad = max(2.0, float(getattr(self.cfg, "split_rad_px", 3.5)))
                         g_res = apply_unified_growth_step(
@@ -1254,7 +1277,7 @@ class SceneTrainer:
                             torch.cuda.empty_cache()
 
                 # Periodic Alternating EM Surface Refinement: update LatentSurfaceSDF from high-confidence GS surface
-                # renders (excluding specular layer!) & re-snap primary surface Gaussians onto the sharpened manifold!
+                # renders (excluding specular layer!) & sharpen strictly Planar sheets without rounding fine 1:1 edges!
                 if (
                     sdf_refine_interval > 0
                     and latent_sdf is not None
@@ -1262,6 +1285,7 @@ class SceneTrainer:
                     and sdf_base_nrms is not None
                     and anchor_state is not None
                     and step % sdf_refine_interval == 0
+                    and step <= int(0.75 * float(self.cfg.consolidation_steps))
                     and step < self.cfg.consolidation_steps
                     and field.num_gaussians >= 256
                 ):
@@ -1291,31 +1315,38 @@ class SceneTrainer:
                         seed=int(self.cfg.seed) + step,
                     )
                     with torch.no_grad():
+                        s_xy_now = torch.exp(field.log_scales.data[:, :2].clamp(-10.0, 4.5)).mean(dim=-1)
+                        s_med_cur = float(s_xy_now[:: max(1, field.num_gaussians // 32768)].median().item())
+                        sdf_shift_cap = min(0.025 * ext_val, max(1.8 * s_med_cur, 4.5 * sdf_px_world))
+                        sdf_band_cap = min(0.040 * ext_val, 2.2 * sdf_shift_cap)
                         p_proj, n_proj, s_res = latent_sdf.project_to_surface(
-                            field.means.data, steps=2, max_total_shift=0.03 * ext_val
+                            field.means.data, steps=2, max_total_shift=sdf_shift_cap
                         )
                         is_prim = (~is_spec_cur) if (is_spec_cur is not None and is_spec_cur.numel() == field.num_gaussians) else torch.ones(field.num_gaussians, device=dev, dtype=torch.bool)
-                        in_band = is_prim & (s_res.abs() <= (0.045 * ext_val))
+                        in_band = is_prim & (s_res.abs() <= sdf_band_cap)
                         med_shift = 0.0
                         if in_band.any():
-                            pl_ri_in = in_band & (anchor_state["shape_class"] <= 1)
+                            pl_in = in_band & (anchor_state["shape_class"] == 0)
+                            ri_in = in_band & (anchor_state["shape_class"] == 1)
                             vol_in = in_band & (anchor_state["shape_class"] == 2)
-                            if pl_ri_in.any():
-                                med_shift = float((p_proj[pl_ri_in] - field.means.data[pl_ri_in]).norm(dim=-1).median().item())
-                                # Snap Planar & Ridge anchors onto the newly refined zero-level-set S_phi(x)=0
-                                anchor_state["means"][pl_ri_in] = p_proj[pl_ri_in]
-                                anchor_state["normals"][pl_ri_in] = F.normalize(
-                                    0.65 * n_proj[pl_ri_in] + 0.35 * anchor_state["normals"][pl_ri_in], dim=-1
+                            if pl_in.any():
+                                med_shift = float((p_proj[pl_in] - field.means.data[pl_in]).norm(dim=-1).median().item())
+                                # Snap strictly Planar Class 0 anchors onto the sharpened zero-level-set S_phi(x)=0
+                                anchor_state["means"][pl_in] = p_proj[pl_in]
+                                anchor_state["normals"][pl_in] = F.normalize(
+                                    0.65 * n_proj[pl_in] + 0.35 * anchor_state["normals"][pl_in], dim=-1
+                                )
+                            if ri_in.any():
+                                # Keep sharp 1:1 edge/corner/window/stair positions intact; only smooth normals gently!
+                                anchor_state["normals"][ri_in] = F.normalize(
+                                    0.30 * n_proj[ri_in] + 0.70 * anchor_state["normals"][ri_in], dim=-1
                                 )
                             if vol_in.any():
                                 # Keep 3D volumetric foliage/bushes crisp instead of flattening leaves onto a shell
-                                anchor_state["means"][vol_in] = 0.25 * p_proj[vol_in] + 0.75 * field.means.data[vol_in]
                                 anchor_state["normals"][vol_in] = F.normalize(
-                                    0.35 * n_proj[vol_in] + 0.65 * anchor_state["normals"][vol_in], dim=-1
+                                    0.25 * n_proj[vol_in] + 0.75 * anchor_state["normals"][vol_in], dim=-1
                                 )
                             # Re-classify neighborhood shape regimes strictly on PRIMARY (~is_specular) surface anchors
-                            # so behind-surface reflection Gaussians NEVER pollute primary surface PCA planarity!
-                            s_xy_now = torch.exp(field.log_scales.data[:, :2].clamp(-10.0, 4.5)).mean(dim=-1)
                             prim_idx = is_prim.nonzero(as_tuple=False).squeeze(-1)
                             if prim_idx.numel() >= 32:
                                 sh_cls_p, tilt_p, smooth_n_p = classify_local_shape_regimes(
@@ -1327,13 +1358,12 @@ class SceneTrainer:
                                 anchor_state["normals"][prim_idx] = smooth_n_p
                                 if (~is_prim).any():
                                     anchor_state["max_tilt_rad"][~is_prim] = math.pi
-                            # Pull Planar Class 0 primary Gaussians smoothly onto the sharpened zero-level-set
-                            pl_snap = pl_ri_in & (anchor_state["shape_class"] == 0)
+                            # Pull strictly Planar Class 0 primary Gaussians smoothly onto the sharpened zero-level-set
+                            pl_snap = pl_in & (anchor_state["shape_class"] == 0)
                             if pl_snap.any():
                                 d_pl = field.means.data[pl_snap] - anchor_state["means"][pl_snap]
                                 n_pl = anchor_state["normals"][pl_snap]
                                 dn_pl = (d_pl * n_pl).sum(dim=-1, keepdim=True)
-                                # Halve residual inward depth offset while keeping tangential position intact
                                 field.means.data[pl_snap] = anchor_state["means"][pl_snap] + (d_pl - dn_pl * n_pl) + (0.5 * dn_pl).clamp(max=0.0) * n_pl
                             # Enforce one-sided flush/inward constraint & 1-DoF tangent rotation on the updated manifold
                             if use_manifold_lock:

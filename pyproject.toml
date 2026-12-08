@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jstp_3dgs"
-version = "4.0.0"
+version = "4.0.1"
 description = "Zero-COLMAP, zero-pretrained-weights pure-geometry Photogrammetry-First CCR-SfM + PatchMatch-MVS + Surface-Manifold Latent-SDF 3DGS/2DGS + GPU-Direct-TSDF Pipeline"
 readme = "README.md"
 license = { file = "LICENSE" }

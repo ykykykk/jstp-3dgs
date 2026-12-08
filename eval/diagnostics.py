@@ -406,7 +406,8 @@ def run_diagnostics(
             if eff_holdout > 0 and len(admitted_vids) >= 4 and (v % eff_holdout == h_off)
         ]
         if heldout_vids:
-            eval_held = _sample_eval_vids(heldout_vids, max_n=max(1, max_heldout_eval))
+            eff_max_held = min(8, max(1, max_heldout_eval)) if (width * height > 4_000_000) else max(1, max_heldout_eval)
+            eval_held = _sample_eval_vids(heldout_vids, max_n=eff_max_held)
             images = load_image_set(
                 img_root,
                 width=width,
@@ -448,9 +449,6 @@ def run_diagnostics(
                 chunk_h = 1 if (width * height > 4_000_000) else (2 if int(means_f.size(0)) > 400_000 else len(eval_held))
             else:
                 chunk_h = 1
-            if width * height > 4_000_000:
-                eval_held = eval_held[:8]
-                T_init_b = T_init_b[: len(eval_held)]
             surf_mode = str((rep.get("config") or {}).get("surface_mode", "3dgs"))
             packed_d = bool((rep.get("config") or {}).get("packed_gsplat", True))
             aa_d = bool((rep.get("config") or {}).get("antialiased", True))
@@ -637,6 +635,7 @@ def run_diagnostics(
                                     cam_centers=torch.from_numpy(cam_arr.astype(np.float32)).to(dev),
                                     ext=ext_diag,
                                     max_sample=300_000,
+                                    density_stride=float(stride_g),
                                 )
                                 geom_health.update(al_m)
                             except Exception:

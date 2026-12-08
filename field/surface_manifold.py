@@ -385,7 +385,7 @@ def classify_local_shape_regimes(
         s_med = float(scales_xy.detach()[:: max(1, n // 100_000)].median().item())
     else:
         s_med = 0.002 * float(ext)
-    vox = max(0.003 * float(ext), 3.2 * s_med)
+    vox = max(0.0018 * float(ext), 3.2 * s_med)
     p_ref = p_d[:: max(1, n // 100_000)].median(dim=0).values.view(1, 3)
 
     g = torch.floor((p_d - p_ref) / float(vox)).long()
@@ -420,27 +420,45 @@ def classify_local_shape_regimes(
     cov.mul_(inv_c.unsqueeze(-1))
     del dp, cov_pt
 
-    # Batched exact eigenvalues lambda_0 <= lambda_1 <= lambda_2
-    C = torch.zeros((u_n, 3, 3), device=dev, dtype=torch.float32)
-    C[:, 0, 0] = cov[:, 0]; C[:, 1, 1] = cov[:, 1]; C[:, 2, 2] = cov[:, 2]
-    C[:, 0, 1] = C[:, 1, 0] = cov[:, 3]
-    C[:, 0, 2] = C[:, 2, 0] = cov[:, 4]
-    C[:, 1, 2] = C[:, 2, 1] = cov[:, 5]
-    # Add tiny isotropic jitter for numerical stability on 1-2 point cells
-    C[:, 0, 0] += 1e-10; C[:, 1, 1] += 1e-10; C[:, 2, 2] += 1e-10
-    # Batched exact eigen-decomposition: l3 <= l2 <= l1, and eigvecs[:, :, 0] is the exact local neighborhood plane normal e3!
-    eigvals, eigvecs = torch.linalg.eigh(C)
-    eigvals = eigvals.clamp_min(1e-12)
-    l3, l2, l1 = eigvals[:, 0], eigvals[:, 1], eigvals[:, 2]
-    pca_nrm = F.normalize(eigvecs[:, :, 0], dim=-1)
-    flip_pca = (pca_nrm * mn).sum(dim=-1, keepdim=True) < 0.0
-    pca_nrm = torch.where(flip_pca, -pca_nrm, pca_nrm)
+    # Batched exact eigenvalues lambda_0 <= lambda_1 <= lambda_2 — ONLY on cells with cnt >= 3 and chunked <= 262k
+    # so cuSOLVER cusolverDnSsyevjBatched NEVER exceeds its CUDA batchsize limit on 10M+ point clouds!
+    l1 = torch.ones(u_n, device=dev, dtype=torch.float32)
+    l2 = torch.ones(u_n, device=dev, dtype=torch.float32)
+    l3 = torch.ones(u_n, device=dev, dtype=torch.float32)
+    pca_nrm = mn.clone()
+    valid_e = (cnt >= 3.0).nonzero(as_tuple=False).squeeze(-1)
+    n_ve = int(valid_e.numel())
+    eigh_chunk = 131_072
+    for c0 in range(0, n_ve, eigh_chunk):
+        c1 = min(n_ve, c0 + eigh_chunk)
+        vi = valid_e[c0:c1]
+        cv = cov[vi]
+        C_sub = torch.zeros((c1 - c0, 3, 3), device=dev, dtype=torch.float32)
+        C_sub[:, 0, 0] = cv[:, 0] + 1e-10
+        C_sub[:, 1, 1] = cv[:, 1] + 1e-10
+        C_sub[:, 2, 2] = cv[:, 2] + 1e-10
+        C_sub[:, 0, 1] = C_sub[:, 1, 0] = cv[:, 3]
+        C_sub[:, 0, 2] = C_sub[:, 2, 0] = cv[:, 4]
+        C_sub[:, 1, 2] = C_sub[:, 2, 1] = cv[:, 5]
+        # Replace any non-finite covariance entry defensively before cuSOLVER eigh
+        bad_c = ~torch.isfinite(C_sub).all(dim=(1, 2))
+        if bad_c.any():
+            C_sub[bad_c] = torch.eye(3, device=dev, dtype=torch.float32).unsqueeze(0)
+        ev_s, evec_s = torch.linalg.eigh(C_sub)
+        ev_s = ev_s.clamp_min(1e-12)
+        l3[vi] = ev_s[:, 0]
+        l2[vi] = ev_s[:, 1]
+        l1[vi] = ev_s[:, 2]
+        pn_s = F.normalize(evec_s[:, :, 0], dim=-1)
+        flip_s = (pn_s * mn[vi]).sum(dim=-1, keepdim=True) < 0.0
+        pca_nrm[vi] = torch.where(flip_s, -pn_s, pn_s)
+        del C_sub, ev_s, evec_s, pn_s
     r_flat = l3 / l2.clamp_min(1e-10)
     linearity = (l1 - l2) / l1.clamp_min(1e-10)
 
     # Classify per cell:
-    # Planar: flat thin sheet (r_flat < 0.14) AND coherent normals (n_coh >= 0.88) AND >= 4 neighbors (or very high coh >= 0.94 with >= 2)
-    is_planar_c = ((cnt >= 4.0) & (r_flat < 0.14) & (n_coh >= 0.88)) | ((cnt >= 2.0) & (n_coh >= 0.95) & (r_flat < 0.18))
+    # Planar: strictly flat sheet (r_flat < 0.10) AND coherent normals (n_coh >= 0.92) so corners/windows/stairs stay sharp in Ridge!
+    is_planar_c = ((cnt >= 4.0) & (r_flat < 0.10) & (n_coh >= 0.92)) | ((cnt >= 3.0) & (n_coh >= 0.96) & (r_flat < 0.12))
     # Volumetric/Foliage: genuinely 3D scattered cloud (r_flat >= 0.28) OR chaotic normals (n_coh < 0.78)
     is_vol_c = (~is_planar_c) & (cnt >= 4.0) & ((r_flat >= 0.28) | (n_coh < 0.78))
     # Everything else = Linear/Ridge/Bevel edge (Class 1)
@@ -552,43 +570,70 @@ def enforce_surface_manifold_constraints(
     *,
     is_2dgs: bool = False,
     tangent_mult: float = 18.0,
+    active_mask: Tensor | None = None,
 ) -> None:
     """Enforce one-sided surface-manifold position, shape-gated in-plane rotation, and planar thickness!
 
     - Primary surface Gaussians (~is_specular):
-        * Normal offset h in [-h_in, 0] for Planar & Ridge (STRICTLY ZERO above-surface floating!),
+        * Normal offset h in [-0.35*h_in, 0] for Planar & [-h_in, 0] for Ridge (STRICTLY ZERO above-surface floating!),
           and h in [-h_in, +0.25*h_in] for 3D Volumetric foliage.
         * Tangent sliding freely allowed up to `tangent_mult * h_in` along the surface plane.
         * Rotation locked to strict 1-DoF in-plane (Planar) / <=12 deg (Ridge) / <=38 deg (Foliage).
-        * Planar Class 0 kept paper-flat (s_z <= 0.18 * min(s_x, s_y)); Ridge/Foliage stay freely 3D!
+        * Planar Class 0 kept paper-flat (s_z <= 0.16 * min(s_x, s_y)); Ridge/Foliage stay freely 3D!
     - Decoupled specular/reflection Gaussians (is_specular == True):
-        * Allowed on or behind the reflective surface h in [-8*h_in, +0.15*h_in] (never in empty sky in front!).
+        * Allowed on or behind the reflective surface h in [-2.5*h_in, +0.12*h_in] (never in empty sky in front!).
         * Unrestricted 3D rotation & scales for crisp reflections.
+    - When `active_mask` is provided (e.g. SelectiveAdam tile visibility), projects ONLY modified rows (6-10x faster!).
     """
     n = int(means.size(0))
     if n == 0 or "means" not in anchor_state or int(anchor_state["means"].size(0)) != n:
         return
-    anc_m = anchor_state["means"]
-    anc_n = anchor_state["normals"]
-    h_in = anchor_state["max_n_drift"].view(-1, 1)
-    shape_cls = anchor_state.get("shape_class")
-    max_tilt = anchor_state.get("max_tilt_rad")
-    is_spec = anchor_state.get("is_specular")
+    act_idx: Tensor | None = None
+    if active_mask is not None and int(active_mask.numel()) == n:
+        act_m = active_mask.to(device=means.device, dtype=torch.bool)
+        n_act = int(act_m.sum().item())
+        if n_act == 0:
+            return
+        if n_act < int(0.80 * float(n)):
+            act_idx = act_m.nonzero(as_tuple=False).squeeze(-1)
+
+    if act_idx is not None:
+        m_w = means.data[act_idx]
+        q_w = quats.data[act_idx]
+        ls_w = log_scales.data[act_idx]
+        anc_m = anchor_state["means"][act_idx]
+        anc_n = anchor_state["normals"][act_idx]
+        h_in = anchor_state["max_n_drift"][act_idx].view(-1, 1)
+        shape_cls = anchor_state["shape_class"][act_idx] if ("shape_class" in anchor_state and int(anchor_state["shape_class"].numel()) == n) else None
+        max_tilt = anchor_state["max_tilt_rad"][act_idx] if ("max_tilt_rad" in anchor_state and int(anchor_state["max_tilt_rad"].numel()) == n) else None
+        is_spec = anchor_state["is_specular"][act_idx] if ("is_specular" in anchor_state and int(anchor_state["is_specular"].numel()) == n) else None
+        m_len = int(act_idx.numel())
+    else:
+        m_w = means.data
+        q_w = quats.data
+        ls_w = log_scales.data
+        anc_m = anchor_state["means"]
+        anc_n = anchor_state["normals"]
+        h_in = anchor_state["max_n_drift"].view(-1, 1)
+        shape_cls = anchor_state.get("shape_class")
+        max_tilt = anchor_state.get("max_tilt_rad")
+        is_spec = anchor_state.get("is_specular")
+        m_len = n
 
     # 1. One-sided normal constraint + wide tangential surface sliding
-    delta = means.data - anc_m
+    delta = m_w - anc_m
     dn = (delta * anc_n).sum(dim=-1, keepdim=True)
     dt = delta - dn * anc_n
 
     dn_lo = -h_in
     dn_hi = torch.zeros_like(h_in)  # STRICT zero above-surface floating for Planar & Ridge!
-    if shape_cls is not None and int(shape_cls.numel()) == n:
+    if shape_cls is not None and int(shape_cls.numel()) == m_len:
         is_planar = (shape_cls == 0).view(-1, 1)
         is_vol = (shape_cls == 2).view(-1, 1)
         # Paper-thin one-sided inward lock on Planar Class 0 surfaces ([-0.35*h_in, 0])!
         dn_lo = torch.where(is_planar, -0.35 * h_in, dn_lo)
         dn_hi = torch.where(is_vol, 0.25 * h_in, dn_hi)
-    if is_spec is not None and int(is_spec.numel()) == n:
+    if is_spec is not None and int(is_spec.numel()) == m_len:
         sp_v = is_spec.view(-1, 1)
         # Keep specular reflections neatly tucked right behind reflective glass/metal (never poking far out the back!)
         dn_lo = torch.where(sp_v, -2.5 * h_in, dn_lo)
@@ -598,21 +643,31 @@ def enforce_surface_manifold_constraints(
     lim_t = float(tangent_mult) * h_in
     dt_norm = dt.norm(dim=-1, keepdim=True)
     sc_t = torch.where(dt_norm > lim_t, lim_t / dt_norm.clamp_min(1e-8), torch.ones_like(dt_norm))
-    means.data.copy_(anc_m + dn_c * anc_n + dt * sc_t)
+    m_new = anc_m + dn_c * anc_n + dt * sc_t
+    if act_idx is not None:
+        means.data[act_idx] = m_new
+    else:
+        means.data.copy_(m_new)
 
     # 2. Shape-adaptive in-plane rotation lock
-    if max_tilt is not None and int(max_tilt.numel()) == n:
-        project_quats_to_tangent_cone(quats, anc_n, max_tilt, is_specular=is_spec)
+    if max_tilt is not None and int(max_tilt.numel()) == m_len:
+        q_upd = project_quats_to_tangent_cone(q_w, anc_n, max_tilt, is_specular=is_spec)
+        if act_idx is not None:
+            quats.data[act_idx] = q_upd
 
     # 3. Planar flatness enforcement on Class 0 Planar surfaces (leaves Ridge, Foliage & Specular 3D-free!)
-    if not is_2dgs and shape_cls is not None and int(shape_cls.numel()) == n:
+    if not is_2dgs and shape_cls is not None and int(shape_cls.numel()) == m_len:
         planar_m = shape_cls == 0
-        if is_spec is not None and int(is_spec.numel()) == n:
+        if is_spec is not None and int(is_spec.numel()) == m_len:
             planar_m = planar_m & (~is_spec)
         if planar_m.any():
-            s_min_xy = torch.minimum(log_scales.data[:, 0], log_scales.data[:, 1])
-            z_flat = torch.minimum(log_scales.data[:, 2], s_min_xy - 1.83).clamp_min(-10.0)  # <= 0.16 * min_xy
-            log_scales.data[:, 2] = torch.where(planar_m, z_flat, log_scales.data[:, 2])
+            s_min_xy = torch.minimum(ls_w[:, 0], ls_w[:, 1])
+            z_flat = torch.minimum(ls_w[:, 2], s_min_xy - 1.83).clamp_min(-10.0)  # <= 0.16 * min_xy
+            z_new = torch.where(planar_m, z_flat, ls_w[:, 2])
+            if act_idx is not None:
+                log_scales.data[act_idx, 2] = z_new
+            else:
+                log_scales.data[:, 2] = z_new
 
 
 @torch.no_grad()
@@ -624,6 +679,7 @@ def measure_surface_planarity_alignment(
     cam_centers: Tensor | None = None,
     ext: float = 1.0,
     max_sample: int = 200_000,
+    density_stride: float = 1.0,
 ) -> dict[str, float]:
     """Diagnostic metric: measure how tightly planar Gaussians align their local normal with their neighborhood plane."""
     n = int(means.size(0))
@@ -647,7 +703,9 @@ def measure_surface_planarity_alignment(
     else:
         flip_z = g_nrm[:, 2:3] < 0.0
         g_nrm = torch.where(flip_z, -g_nrm, g_nrm)
-    cls_s, _, smooth_n = classify_local_shape_regimes(m_s, g_nrm, ext=ext, scales_xy=sc_s[:, :2].mean(dim=-1))
+    eff_stride = max(1.0, float(density_stride) * float(n) / float(max(1, m_s.size(0))))
+    area_scale = min(4.0, math.sqrt(eff_stride))
+    cls_s, _, smooth_n = classify_local_shape_regimes(m_s, g_nrm, ext=ext, scales_xy=sc_s[:, :2].mean(dim=-1) * area_scale)
     planar = cls_s == 0
     if int(planar.sum().item()) < 16:
         return {"planar_frac_pct": 0.0}

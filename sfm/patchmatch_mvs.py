@@ -1597,8 +1597,8 @@ def adapt_mvs_cloud_multiscale_anisotropic(
 
     def _hash_and_aggregate(
         p_cpu: Tensor, n_cpu: Tensor, c_cpu: Tensor, vox: float
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-        """Chunked O(N) GPU voxel aggregation returning CPU (inv, cnt, mean_p, mean_n, n_coh, mean_c, rgb_std)."""
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        """Chunked O(N) GPU voxel aggregation returning CPU (inv, cnt, mean_p, mean_n, n_coh, mean_c, rgb_std, luma_range)."""
         m_n = int(p_cpu.size(0))
         p_ref_d = p_ref_cpu.to(dev).view(1, 3)
         key_parts: list[Tensor] = []
@@ -1622,16 +1622,21 @@ def adapt_mvs_cloud_multiscale_anisotropic(
             sn = torch.zeros((n_u, 3), device=dev, dtype=torch.float32)
             sc = torch.zeros((n_u, 3), device=dev, dtype=torch.float32)
             sc2 = torch.zeros((n_u, 3), device=dev, dtype=torch.float32)
+            l_hi = torch.full((n_u,), -1e4, device=dev, dtype=torch.float32)
+            l_lo = torch.full((n_u,), 1e4, device=dev, dtype=torch.float32)
             for s0 in range(0, m_n, chunk_sz):
                 s1 = min(m_n, s0 + chunk_sz)
                 iv = inv_g[s0:s1]
                 cg = c_cpu[s0:s1].to(dev)
+                lum_g = 0.299 * cg[:, 0] + 0.587 * cg[:, 1] + 0.114 * cg[:, 2]
                 cnt.index_add_(0, iv, torch.ones(s1 - s0, device=dev, dtype=torch.float32))
                 sp.index_add_(0, iv, p_cpu[s0:s1].to(dev))
                 sn.index_add_(0, iv, n_cpu[s0:s1].to(dev))
                 sc.index_add_(0, iv, cg)
                 sc2.index_add_(0, iv, cg * cg)
-                del cg
+                l_hi.scatter_reduce_(0, iv, lum_g, reduce="amax", include_self=True)
+                l_lo.scatter_reduce_(0, iv, lum_g, reduce="amin", include_self=True)
+                del cg, lum_g
             inv_c = cnt.clamp_min(1.0).reciprocal()
             mp = sp * inv_c.unsqueeze(-1)
             mn_raw = sn * inv_c.unsqueeze(-1)
@@ -1640,8 +1645,9 @@ def adapt_mvs_cloud_multiscale_anisotropic(
             mc = (sc * inv_c.unsqueeze(-1)).clamp(0.0, 1.0)
             rgb_var = (sc2 * inv_c.unsqueeze(-1) - mc * mc).clamp_min(0.0).sum(dim=-1)
             rgb_std = torch.sqrt(rgb_var)
-            out = (inv_g.cpu(), cnt.cpu(), mp.cpu(), mn.cpu(), n_coh.cpu(), mc.cpu(), rgb_std.cpu())
-            del inv_g, cnt, sp, sn, sc, sc2, mp, mn_raw, n_coh, mn, mc, rgb_var, rgb_std
+            luma_rng = (l_hi - l_lo).clamp_min(0.0)
+            out = (inv_g.cpu(), cnt.cpu(), mp.cpu(), mn.cpu(), n_coh.cpu(), mc.cpu(), rgb_std.cpu(), luma_rng.cpu())
+            del inv_g, cnt, sp, sn, sc, sc2, l_hi, l_lo, mp, mn_raw, n_coh, mn, mc, rgb_var, rgb_std, luma_rng
             torch.cuda.empty_cache()
             return out
 
@@ -1656,7 +1662,11 @@ def adapt_mvs_cloud_multiscale_anisotropic(
         mc = (torch.zeros((n_u, 3), dtype=torch.float32).index_add_(0, inv_c_cpu, c_cpu) * inv_w.unsqueeze(-1)).clamp(0.0, 1.0)
         sc2 = torch.zeros((n_u, 3), dtype=torch.float32).index_add_(0, inv_c_cpu, c_cpu * c_cpu) * inv_w.unsqueeze(-1)
         rgb_std = torch.sqrt((sc2 - mc * mc).clamp_min(0.0).sum(dim=-1))
-        return inv_c_cpu, cnt, mp, mn, n_coh, mc, rgb_std
+        lum_c = 0.299 * c_cpu[:, 0] + 0.587 * c_cpu[:, 1] + 0.114 * c_cpu[:, 2]
+        l_hi_c = torch.full((n_u,), -1e4, dtype=torch.float32).scatter_reduce_(0, inv_c_cpu, lum_c, reduce="amax", include_self=True)
+        l_lo_c = torch.full((n_u,), 1e4, dtype=torch.float32).scatter_reduce_(0, inv_c_cpu, lum_c, reduce="amin", include_self=True)
+        luma_rng = (l_hi_c - l_lo_c).clamp_min(0.0)
+        return inv_c_cpu, cnt, mp, mn, n_coh, mc, rgb_std, luma_rng
 
     def _fit_planar_cell_ellipses(
         p_sub: Tensor, inv_local: Tensor, mp_sel: Tensor, mn_sel: Tensor, cnt_sel: Tensor, vox: float
@@ -1712,10 +1722,10 @@ def adapt_mvs_cloud_multiscale_anisotropic(
     n_t0 = 0
     n_t1 = 0
 
-    # Tier 0: Ultra-flat low-texture surfaces (7.0x voxel -> large roof/road/plaza ellipses)
-    v_t0 = 7.0 * v0
-    inv0, cnt0, mp0, mn0, coh0, mc0, std0 = _hash_and_aggregate(pts_all, nrm_all, col_all, v_t0)
-    flat0 = (cnt0 >= 14.0) & (coh0 >= 0.965) & (std0 < 0.065)
+    # Tier 0: Strictly blank untextured flat surfaces (5.5x voxel; luma_range < 0.09 protects road stripes/cracks!)
+    v_t0 = 5.5 * v0
+    inv0, cnt0, mp0, mn0, coh0, mc0, std0, rng0 = _hash_and_aggregate(pts_all, nrm_all, col_all, v_t0)
+    flat0 = (cnt0 >= 14.0) & (coh0 >= 0.97) & (std0 < 0.035) & (rng0 < 0.09)
     n_t0 = int(flat0.sum().item())
     if n_t0 > 0:
         f0_ids = flat0.nonzero(as_tuple=False).squeeze(-1)
@@ -1733,15 +1743,15 @@ def adapt_mvs_cloud_multiscale_anisotropic(
         out_dc.append(_rgb_to_sh_dc(mc0[f0_ids]).unsqueeze(1))
         out_flat.append(torch.ones(n_t0, dtype=torch.bool))
         consumed |= pt_t0_mask
-    del inv0, cnt0, mp0, mn0, coh0, mc0, std0, flat0
+    del inv0, cnt0, mp0, mn0, coh0, mc0, std0, rng0, flat0
 
-    # Tier 1: Moderate planar surfaces (3.5x voxel -> medium-large oriented planar ellipses)
+    # Tier 1: Smooth low-contrast planar surfaces (2.8x voxel; luma_range < 0.13 protects fine tiles, stairs & paint!)
     rem_idx1 = (~consumed).nonzero(as_tuple=False).squeeze(-1)
     if rem_idx1.numel() >= 64:
-        v_t1 = 3.5 * v0
+        v_t1 = 2.8 * v0
         p_r1, n_r1, c_r1 = pts_all[rem_idx1], nrm_all[rem_idx1], col_all[rem_idx1]
-        inv1, cnt1, mp1, mn1, coh1, mc1, std1 = _hash_and_aggregate(p_r1, n_r1, c_r1, v_t1)
-        flat1 = (cnt1 >= 5.0) & (coh1 >= 0.935) & (std1 < 0.095)
+        inv1, cnt1, mp1, mn1, coh1, mc1, std1, rng1 = _hash_and_aggregate(p_r1, n_r1, c_r1, v_t1)
+        flat1 = (cnt1 >= 5.0) & (coh1 >= 0.945) & (std1 < 0.048) & (rng1 < 0.13)
         n_t1 = int(flat1.sum().item())
         if n_t1 > 0:
             f1_ids = flat1.nonzero(as_tuple=False).squeeze(-1)
@@ -1759,7 +1769,7 @@ def adapt_mvs_cloud_multiscale_anisotropic(
             out_dc.append(_rgb_to_sh_dc(mc1[f1_ids]).unsqueeze(1))
             out_flat.append(torch.ones(n_t1, dtype=torch.bool))
             consumed[rem_idx1[pt_t1_mask]] = True
-        del p_r1, n_r1, c_r1, inv1, cnt1, mp1, mn1, coh1, mc1, std1, flat1
+        del p_r1, n_r1, c_r1, inv1, cnt1, mp1, mn1, coh1, mc1, std1, rng1, flat1
 
     # Tier 2: High-detail / sharp edges / corners / foliage -> full fine density + local structure-tensor anisotropy!
     rem_idx2 = (~consumed).nonzero(as_tuple=False).squeeze(-1)
@@ -1773,7 +1783,7 @@ def adapt_mvs_cloud_multiscale_anisotropic(
     if n_t2 > 0:
         p2, n2, c2, s2 = pts_all[rem_idx2], nrm_all[rem_idx2], col_all[rem_idx2], sc_all[rem_idx2]
         v_edge = 2.5 * v0
-        inv2, cnt2, mp2, mn2, _coh2, mc2, std2 = _hash_and_aggregate(p2, n2, c2, v_edge)
+        inv2, cnt2, mp2, mn2, _coh2, mc2, std2, _rng2 = _hash_and_aggregate(p2, n2, c2, v_edge)
         u2_cnt = int(cnt2.size(0))
 
         # Compute per-cell RGB-luma gradient tangent AND 2D spatial covariance principal axis on GPU!
@@ -1830,7 +1840,7 @@ def adapt_mvs_cloud_multiscale_anisotropic(
         cell_asp = torch.where(is_color_edge, asp_edge, torch.where(is_geom_ridge, asp_ridge, torch.full_like(std2_d, 1.32)))
 
         # Build per-point quaternions & anisotropic log_scales in chunks on GPU
-        scale_tight = 0.50 if float(res_ratio) > 1.5 else 0.78
+        scale_tight = 0.42 if float(res_ratio) > 1.5 else 0.78
         q2_parts: list[Tensor] = []
         ls2_parts: list[Tensor] = []
         for s0 in range(0, n_t2, chunk_sz):

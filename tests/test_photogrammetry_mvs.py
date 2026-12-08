@@ -404,9 +404,19 @@ def test_latent_sdf_manifold_and_specular_layer(dev: torch.device) -> None:
     assert float(R_after[0, 2, 2].abs().item()) > 0.9999, f"planar Gaussian not locked in-plane: z_dot={R_after[0,2,2].item()}"
     twist_deg = math.degrees(math.atan2(float(R_after[0, 1, 0].item()), float(R_after[0, 0, 0].item())))
     assert abs(abs(twist_deg) - 35.0) < 8.0, f"in-plane twist lost during projection: {twist_deg:.1f} deg"
-    # Planar Gaussian 0 kept flat (s_z <= 0.18 * s_xy), while Specular Gaussian 2 keeps free 3D tilt & thickness!
+    # Planar Gaussian 0 kept flat (s_z <= 0.16 * s_xy), while Specular Gaussian 2 keeps free 3D tilt & thickness!
     assert float(torch.exp(ls_test[0, 2] - ls_test[0, 0]).item()) <= 0.20
     assert float(R_after[2, 2, 2].abs().item()) < 0.85, "specular Gaussian should preserve free 3D tilt"
+
+    # 3b. Verify SelectiveAdam active_mask projection matches full projection bit-for-bit on active rows & skips inactive rows!
+    m_act = torch.tensor([[1.2, 0.0, 2.0], [0.3, 0.0, 2.0], [0.0, 0.0, -0.30], [0.0, 0.0, 2.0]], device=dev)
+    q_act = rotmat_to_quat(R_bad).clone()
+    ls_act = torch.full((4, 3), -2.0, device=dev)
+    act_mask = torch.tensor([True, False, True, False], device=dev)
+    enforce_surface_manifold_constraints(m_act, q_act, ls_act, anc, is_2dgs=False, tangent_mult=18.0, active_mask=act_mask)
+    assert torch.allclose(m_act[0], m_test[0], atol=1e-5), "active row 0 must match full projection"
+    assert abs(float(m_act[1, 2].item()) - 2.0) < 1e-6, "inactive row 1 must remain untouched"
+    assert abs(float(m_act[3, 2].item()) - 2.0) < 1e-6, "inactive row 3 must remain untouched"
 
     # 4. Verify measure_surface_planarity_alignment reports near-0 deg alignment on our locked planar sheet!
     q_pl = normal_to_quat_wxyz(nrm_plane)

@@ -402,7 +402,7 @@ class SpatialBlockEngine:
                                 cam_sub_s = cam_cs_s[:: max(1, cam_cs_s.size(0) // 128)][:128]
                                 nn_gap = torch.cdist(p_gap, cam_sub_s).argmin(dim=-1)
                                 n_gap = torch.nn.functional.normalize(cam_sub_s[nn_gap] - p_gap, dim=-1)
-                                sc_gap = torch.exp(estimate_scales_spatial_hash(p_gap, ext_val)[:, 0]).clamp(min=0.001 * ext_val, max=0.03 * ext_val)
+                                sc_gap = (1.8 * torch.exp(estimate_scales_spatial_hash(p_gap, ext_val)[:, 0])).clamp(min=0.002 * ext_val, max=0.045 * ext_val)
                                 mvs_res = PatchMatchMVSResult(
                                     means=torch.cat((mvs_res.means, p_gap.cpu()), dim=0),
                                     normals=torch.cat((mvs_res.normals, n_gap.cpu()), dim=0),

@@ -7,10 +7,10 @@
   - 批量 GPU Essential 分解 + 标定纯旋转 Kabsch 兜底 → 谱/MST + Cauchy-IRLS `SO(3)` 全局旋转平均 → GPU 向量化轨迹并查集 → **手性凸联合射线共识（CCR）**解析 3×3 Schur 消元 → 空间闭环 + 两阶段 float64 解析 Schur LM BA（默认 `(k1, k2)` 径向畸变联合标定 + EXIF `±8%` 软先验焦距精调 + **Stage 2 稀疏孤立/浮空外点清洗 `clean_sparse_point_cloud`** + **零降采样分块 GPU 预去畸变与有效边界像素掩码 `get_valid_mask`**；保留传统多世界增量求解作为 `--sfm-mode incremental` 回退）。
 - **Stage 2.5（纯 PyTorch GPU 倾斜平面 PatchMatch MVS + 多尺度各向异性自适应初始化，`sfm/patchmatch_mvs.py`）**：
   - **纯 GPU 倾斜平面 PatchMatch MVS**：两阶段（Pass 1 多尺度红黑棋盘格传播 + Pass 2 多视角几何深度一致性滤波）+ `3×3×3` 表面连通域除噪 + 跨视角光度核验的无纹理平滑屋顶封底 + 边缘外围 SfM 补盲，直接输出摄影测量级稠密点云（`dense_mvs.ply`）与百余张多视角验证深度图（也支持通过 `--init-ply` 直接导入 Metashape / COLMAP / OpenMVS 外部稠密点云）；
-  - **多尺度各向异性自适应初始化（`adapt_mvs_cloud_multiscale_anisotropic`）**：纯 GPU `O(N)` 三级曲率与梯度自适应抽稀（大平面 `7×/3.5×` 大椭圆 + 边缘细节 `1×` 沿局部 RGB 梯度与空间结构张量定向拉长的椭圆，打破 `s_x == s_y` 旋转鞍点），兼顾高密度细节与零冗余覆盖。
+  - **多尺度各向异性自适应初始化（`adapt_mvs_cloud_multiscale_anisotropic`）**：纯 GPU `O(N)` 三级曲率、RGB 标准差与每体素 **`luma_range = max - min`** 门控自适应抽稀（仅空白无纹理屋顶合并为大椭圆，道路标线/砖缝/台阶/天窗格栅 100% 保留精细各向异性点并打破 `s_x == s_y` 旋转鞍点），兼顾高密度 1:1 细节与零冗余覆盖。
 - **Stage 3（表面流形约束 + 潜空间隐式 SDF 交替精炼 + 自由空间可见性雕刻 + 独立高光层，`field/surface_manifold.py` / `train/visibility_carving.py` / `train/trainer.py` / `train/growth.py` / `train/block_engine.py`）**：
-  - **单侧法向贴合与形状自适应面内旋转（`--[no-]surface-manifold-lock`）**：GPU `O(N)` 3×3 局部邻域协方差特征值分类（Planar 平面 / Ridge 棱边 / Volumetric 植被）——主表面点仅允许切向沿面滑移及极薄内凹（Planar `h ∈ [-0.35·h_in, 0]`、Ridge `h ∈ [-h_in, 0]`，严格禁止向上漂入空气！），旋转按局部几何自动限幅（Planar 严格 `1-DoF` 邻域平面内旋转、Ridge `≤ 12°`、植被 `≤ 38°`）；
-  - **多分辨率哈希潜空间隐式 SDF 交替精炼（`--[no-]latent-sdf-refine`，`LatentSurfaceSDF`）**：纯 PyTorch 多分辨率 3D 哈希表（`16..256`，`<20 MB` 显存）+ Neuralangelo 有限差分法向与曲率平滑；Step 0 拟合连续零等值面 `S_φ(x)=0` 并吸附平面/棱边锚点，训练中每隔 `--sdf-refine-interval` 步（默认 `1000`）用主表面高置信度渲染采样（严格排除高光层）更新潜空间 SDF 并重新吸附与重分类邻域流形（单次仅 `~6.3 s`）；
+  - **单侧法向贴合与形状自适应面内旋转（`--[no-]surface-manifold-lock`）**：GPU `O(N)` 分块 cuSOLVER 安全 3×3 局部邻域协方差特征值分类（Planar 平面 / Ridge 棱边 / Volumetric 植被）——主表面点严格满足 `h ≤ 0`（Planar `[-0.35·h_in, 0]`、Ridge `[-h_in, 0]`，彻底禁止向上漂入空气！），旋转按局部几何限幅（Planar 严格 `1-DoF` 邻域平面内旋转、Ridge `≤ 12°`、植被 `≤ 38°`）；在 `SelectiveAdam` 下支持 `active_mask` 局部可见投影（450 万高斯单步从 `30.9 ms` 降至 **`2.5 ms` / `12.4×` 加速**）；
+  - **6 级多分辨率哈希潜空间隐式 SDF 交替精炼（`--[no-]latent-sdf-refine`，`LatentSurfaceSDF`）**：纯 PyTorch 6 级 3D 哈希表（`16..512`，`<32 MB` 显存）+ Neuralangelo 有限差分法向与曲率平滑；引入**像素世界尺度上限（`≤ 4.5 px`）**且严格仅吸附纯 Planar 平面锚点（绝不磨圆 45MP 建筑墙角/窗户/台阶/天窗格栅），训练中定期用排高光主表面渲染采样更新潜空间 SDF（单次 ~`6.5 s`）；
   - **严格门控的独立高光/反射层**：仅在实体表面（`opacity ≥ 0.55`）上检测到强多视角尺度无关 SH 冲突（金属反光、玻璃窗、镜面球、水面）时，在反射面后方（`h ∈ [-2.5·h_in, +0.12·h_in]`）生成独立高光高斯（上限 `≤ 4%`，保留自由 3D 旋转与 `10×` 更轻的高阶 SH 正则，豁免埋地裁剪与不透明度二值化，且绝不污染主表面 SDF 平面）；
   - **确定性自由空间可见性雕刻 & 多块全局 MVS 曝光标定**：训练中叠加 MVS 深度监督 + 自由空间射线惩罚 + 不透明度二值化锐化 + 周期性 `FreeSpaceCarve`；多块模式跳过模糊 `CoarseScaffold`，由 MVS 点云 `7.5 s` 一次全局标定全视角曝光并跨块冻结（彻底消除块间接缝色差），配合蛇形 `HaloSync` 实现千万级 45MP 零降采样原生 1:1 训练。
 - **Stage 4（`GPU-Direct-TSDF`：纯 PyTorch GPU 稀疏哈希 TSDF + 对偶 Surface Nets，`mesh/gpu_tsdf.py` / `mesh/tsdf_mesh.py`）**：
@@ -45,7 +45,7 @@
 | **Mip-NeRF 360 Bicycle** | 194 (`1200×800`) | 3DGS (`ultra`) | 中位旋转误差 `0.045°` · 焦距误差 `-0.02%` | `23.78 dB` | `7.1 GB` (T4) | — |
 | **Mill-19 Rubble 航拍** | 1,678 (`1200×900`) | `CCR-SfM` + 2DGS (`giga`) | `1,678/1,678` · ATE `0.003%` / `0.037°` · `0.386 px` | `20.53 dB`（7.15M 高斯） | `4.7 GB` (3090) | `1,200,000` 面 · `98.92%` / `0.358%` |
 | **实拍手持办公室 (`office.mp4`)** | 192 (`960×540`) | `v3.0` (`ultra`) | `192/192` 全闭环 · CCR `57.4s` · BA `0.379 px` | **`26.25 dB`**（训练 **`28.23`**） | `4.7 GB` (3090) | `599,999` 面 (`33.5s`) · `83.60%` / `0.363%` |
-| **DJI Zenmuse P1 45MP 航拍** | 503 (**原生 `8192×5460`**) | `v3.2`–`v4.0` (`high_density`, 多块原生 1:1 3DGS) | `492/503` · BA `0.750 px` (`0.091 px@1K`) · MVS 稠密 `16.7M -> 9.7M` 多尺度初始化 (`2.16s`) | `20.89 dB`（单块各向异性提升 `+2.25 dB`） | `6.6–13 GB` (3090) | `11M–16M` 零浪费正向 3DGS + `scene.compressed.ply` + GPU-TSDF 网格 |
+| **DJI Zenmuse P1 45MP 航拍** | 503 (**原生 `8192×5460`**) | **`v4.0.1` (`high_density`, 4 块原生 1:1 流形+潜空间 SDF)** | **`492/503`** · BA **`0.750 px`** (`0.091 px@1K`) · PatchMatch **`16.70M`** 点 · 全局 MVS 曝光零接缝 | **原始 `21.41 dB`**（训练 **`21.67 dB`**，单视图最高 **`23.65 dB`**，`+0.53 dB` vs `v3.2`，`0.00 dB` 漂移） | `11.7 GB` (3090) | **`14,193,135`** 零浮空 3DGS（**`0.014%` 浮空** · 剖面厚度 `1.43%` 航高 · `830 MB` `scene.compressed.ply`）· `599,999` 流形面 (`46.7 s`, `outward_nrm=0.928`, **`99.74%`** / `0.169%`) |
 
 ---
 
