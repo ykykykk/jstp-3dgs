@@ -1,0 +1,1883 @@
+{
+  "device": "cuda",
+  "preset": "ultra",
+  "backend_configured": "auto",
+  "backend_used": "gsplat",
+  "active_default_backend": "gsplat",
+  "image_store": "StreamingImageStore",
+  "elapsed_seconds": 1327.59,
+  "num_input_images": 185,
+  "resolution": [
+    1297,
+    840
+  ],
+  "focal_px_initial": 1556.4,
+  "focal_px_final": 962.02,
+  "focal_source": "default",
+  "config": {
+    "max_images": 0,
+    "image_width": 0,
+    "image_height": 0,
+    "image_indices": null,
+    "shuffle_input": false,
+    "seed": 42,
+    "streaming_data": null,
+    "cache_ram_mb": 2048,
+    "compact_encoded_views": false,
+    "backend": "auto",
+    "surface_mode": "3dgs",
+    "packed_gsplat": true,
+    "antialiased": true,
+    "tile_size": 16,
+    "depth_chunk": 64,
+    "sh_degree": 3,
+    "sfm_mode": "ccr",
+    "top_k_neighbors": 16,
+    "beam_width": 3,
+    "max_matches_per_pair": 1024,
+    "rootsift_max_kpts": 4096,
+    "optimize_distortion": true,
+    "min_inliers": 18,
+    "ransac_iters": 512,
+    "pnp_iters": 384,
+    "loop_closure_interval": 4,
+    "local_world_size": 256,
+    "local_world_overlap": 28,
+    "frontier_max_eval": 10,
+    "wave_admit_size": 6,
+    "ba_window_size": 16,
+    "ba_global_interval": 24,
+    "max_gaussians": 3500000,
+    "use_exposure": false,
+    "transient_robust_loss": true,
+    "patchmatch_mvs": true,
+    "mvs_max_side": 1600,
+    "mvs_max_keyframes": 144,
+    "mvs_num_src": 4,
+    "mvs_depth_weight": 0.08,
+    "freespace_loss_weight": 0.05,
+    "freespace_carve_interval": 1000,
+    "surface_anchor_lock": true,
+    "surface_manifold_lock": true,
+    "latent_sdf_refine": true,
+    "sdf_refine_interval": 1000,
+    "specular_layer_max_frac": 0.04,
+    "opacity_binary_weight": 0.0015,
+    "init_ply_path": "",
+    "direct_surfel_init": true,
+    "consolidation_steps": 3600,
+    "adc_interval": 100,
+    "adc_until_step": 2000,
+    "pos_grad_thresh": 0.0002,
+    "pos_grad_thresh_2dgs": 6e-05,
+    "split_rad_px": 10.0,
+    "app_conflict_thresh": 0.35,
+    "transition_max_weight": 4.0,
+    "floater_neg_weight": 0.04,
+    "near_plane_guard": 0.15,
+    "mcmc_dead_opacity": 0.05,
+    "mcmc_noise_scale": 0.02,
+    "mcmc_growth_ratio": 0.08,
+    "adaptive_growth": true,
+    "max_splat_scale_frac": 0.12,
+    "needle_split_ratio": 14.0,
+    "needle_reg_weight": 0.005,
+    "needle_aspect_thresh": 9.0,
+    "opacity_reg_weight": 0.0005,
+    "scale_reg_weight": 0.0005,
+    "dist_loss_weight": 0.005,
+    "normal_loss_weight": 0.025,
+    "dist_start_frac": 0.2,
+    "normal_start_frac": 0.25,
+    "progressive_sh": true,
+    "coarse_warmup_frac": 0.0,
+    "ckpt_interval": 800,
+    "freeze_cameras": null,
+    "refine_poses": false,
+    "pose_reg_weight": 0.5,
+    "track_anchor_weight": 0.05,
+    "holdout_every": 8,
+    "holdout_offset": 0,
+    "num_spatial_blocks": 1,
+    "block_max_gaussians": 800000,
+    "block_halo_ratio": 0.15,
+    "halo_max_splats_per_neighbor": 48000,
+    "block_coarse_steps": 0,
+    "block_coarse_max_gaussians": 250000,
+    "block_context_splats": true,
+    "resume": true,
+    "tsdf_backend": "gpu_surfacenets",
+    "auto_gpu_saturate": true,
+    "consolidate_batch_views": 0,
+    "gpu_image_cache_mb": 0
+  },
+  "auto_compute_profile": {
+    "device_type": "cuda",
+    "gpu_name": "NVIDIA GeForce RTX 3090",
+    "vram_gb": 24.0,
+    "sm_count": 82,
+    "cc_major": 8,
+    "cc_minor": 6,
+    "cpu_count": 16,
+    "use_tf32": true,
+    "use_amp": true,
+    "amp_dtype": "bfloat16",
+    "use_fused_adam": true,
+    "io_workers": 16,
+    "gpu_image_cache_mb": 4096,
+    "sensory_batch_size": 24,
+    "encode_batch_size": 32,
+    "pair_match_batch": 328,
+    "verify_cam_batch": 41,
+    "warmup_cam_batch": 6,
+    "consolidate_cam_batch": 4
+  },
+  "gpu_cache": {
+    "cached_on_gpu": true,
+    "num_images": 185,
+    "bytes_mb": 936.78
+  },
+  "gpu_utilization": {
+    "gpu_util_mean_pct": 93.6,
+    "gpu_util_max_pct": 100.0,
+    "util_samples": 2366,
+    "mem_util_mean_pct": 52.3,
+    "power_mean_w": 316.5
+  },
+  "peak_vram_mb_by_stage": {
+    "stage1_mb": 2084.1,
+    "stage2_mb": 1956.3,
+    "stage3_mb": 11809.6
+  },
+  "alignment": {
+    "admitted_views": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      98,
+      99,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      109,
+      110,
+      111,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      125,
+      126,
+      127,
+      128,
+      129,
+      130,
+      131,
+      132,
+      133,
+      134,
+      135,
+      136,
+      137,
+      138,
+      139,
+      140,
+      141,
+      142,
+      143,
+      144,
+      145,
+      146,
+      147,
+      148,
+      149,
+      150,
+      151,
+      152,
+      153,
+      154,
+      155,
+      156,
+      157,
+      158,
+      159,
+      160,
+      161,
+      162,
+      163,
+      164,
+      165,
+      166,
+      167,
+      168,
+      169,
+      170,
+      171,
+      172,
+      173,
+      174,
+      175,
+      176,
+      177,
+      178,
+      179,
+      180,
+      181,
+      182,
+      183,
+      184
+    ],
+    "rejected_views": [],
+    "reserve_events": 0,
+    "loop_closures": 263,
+    "num_tracks": 60011,
+    "seed_pair": [
+      69,
+      56
+    ],
+    "sensory_stats": {
+      "avg_kpts": 3020.0,
+      "num_edges": 4085.0
+    },
+    "per_view_status": [
+      {
+        "view_idx": 0,
+        "name": "DSC07956.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 1,
+        "name": "DSC07957.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 2,
+        "name": "DSC07958.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 3,
+        "name": "DSC07959.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 4,
+        "name": "DSC07960.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 5,
+        "name": "DSC07961.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 6,
+        "name": "DSC07962.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 7,
+        "name": "DSC07963.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 8,
+        "name": "DSC07964.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 9,
+        "name": "DSC07965.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 10,
+        "name": "DSC07966.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 11,
+        "name": "DSC07967.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 12,
+        "name": "DSC07968.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 13,
+        "name": "DSC07969.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 14,
+        "name": "DSC07970.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 15,
+        "name": "DSC07971.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 16,
+        "name": "DSC07972.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 17,
+        "name": "DSC07973.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 18,
+        "name": "DSC07974.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 19,
+        "name": "DSC07975.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 20,
+        "name": "DSC07976.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 21,
+        "name": "DSC07977.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 22,
+        "name": "DSC07978.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 23,
+        "name": "DSC07979.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 24,
+        "name": "DSC07980.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 25,
+        "name": "DSC07981.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 26,
+        "name": "DSC07982.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 27,
+        "name": "DSC07983.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 28,
+        "name": "DSC07984.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 29,
+        "name": "DSC07985.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 30,
+        "name": "DSC07986.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 31,
+        "name": "DSC07987.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 32,
+        "name": "DSC07988.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 33,
+        "name": "DSC07989.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 34,
+        "name": "DSC07990.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 35,
+        "name": "DSC07991.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 36,
+        "name": "DSC07992.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 37,
+        "name": "DSC07993.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 38,
+        "name": "DSC07994.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 39,
+        "name": "DSC07995.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 40,
+        "name": "DSC07996.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 41,
+        "name": "DSC07997.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 42,
+        "name": "DSC07998.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 43,
+        "name": "DSC07999.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 44,
+        "name": "DSC08000.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 45,
+        "name": "DSC08001.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 46,
+        "name": "DSC08002.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 47,
+        "name": "DSC08003.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 48,
+        "name": "DSC08004.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 49,
+        "name": "DSC08005.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 50,
+        "name": "DSC08006.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 51,
+        "name": "DSC08007.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 52,
+        "name": "DSC08008.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 53,
+        "name": "DSC08009.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 54,
+        "name": "DSC08010.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 55,
+        "name": "DSC08011.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 56,
+        "name": "DSC08012.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 57,
+        "name": "DSC08013.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 58,
+        "name": "DSC08014.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 59,
+        "name": "DSC08015.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 60,
+        "name": "DSC08016.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 61,
+        "name": "DSC08017.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 62,
+        "name": "DSC08018.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 63,
+        "name": "DSC08019.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 64,
+        "name": "DSC08020.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 65,
+        "name": "DSC08021.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 66,
+        "name": "DSC08022.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 67,
+        "name": "DSC08023.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 68,
+        "name": "DSC08024.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 69,
+        "name": "DSC08025.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 70,
+        "name": "DSC08026.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 71,
+        "name": "DSC08027.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 72,
+        "name": "DSC08028.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 73,
+        "name": "DSC08029.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 74,
+        "name": "DSC08030.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 75,
+        "name": "DSC08031.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 76,
+        "name": "DSC08032.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 77,
+        "name": "DSC08033.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 78,
+        "name": "DSC08034.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 79,
+        "name": "DSC08035.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 80,
+        "name": "DSC08036.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 81,
+        "name": "DSC08037.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 82,
+        "name": "DSC08038.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 83,
+        "name": "DSC08039.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 84,
+        "name": "DSC08040.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 85,
+        "name": "DSC08041.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 86,
+        "name": "DSC08042.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 87,
+        "name": "DSC08043.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 88,
+        "name": "DSC08044.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 89,
+        "name": "DSC08045.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 90,
+        "name": "DSC08046.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 91,
+        "name": "DSC08047.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 92,
+        "name": "DSC08048.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 93,
+        "name": "DSC08049.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 94,
+        "name": "DSC08050.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 95,
+        "name": "DSC08051.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 96,
+        "name": "DSC08052.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 97,
+        "name": "DSC08053.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 98,
+        "name": "DSC08054.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 99,
+        "name": "DSC08055.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 100,
+        "name": "DSC08056.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 101,
+        "name": "DSC08057.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 102,
+        "name": "DSC08058.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 103,
+        "name": "DSC08059.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 104,
+        "name": "DSC08060.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 105,
+        "name": "DSC08061.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 106,
+        "name": "DSC08062.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 107,
+        "name": "DSC08063.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 108,
+        "name": "DSC08064.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 109,
+        "name": "DSC08065.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 110,
+        "name": "DSC08066.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 111,
+        "name": "DSC08067.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 112,
+        "name": "DSC08068.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 113,
+        "name": "DSC08069.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 114,
+        "name": "DSC08070.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 115,
+        "name": "DSC08071.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 116,
+        "name": "DSC08072.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 117,
+        "name": "DSC08073.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 118,
+        "name": "DSC08074.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 119,
+        "name": "DSC08075.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 120,
+        "name": "DSC08076.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 121,
+        "name": "DSC08077.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 122,
+        "name": "DSC08078.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 123,
+        "name": "DSC08079.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 124,
+        "name": "DSC08080.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 125,
+        "name": "DSC08081.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 126,
+        "name": "DSC08082.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 127,
+        "name": "DSC08083.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 128,
+        "name": "DSC08084.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 129,
+        "name": "DSC08085.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 130,
+        "name": "DSC08086.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 131,
+        "name": "DSC08087.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 132,
+        "name": "DSC08088.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 133,
+        "name": "DSC08089.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 134,
+        "name": "DSC08090.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 135,
+        "name": "DSC08091.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 136,
+        "name": "DSC08092.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 137,
+        "name": "DSC08093.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 138,
+        "name": "DSC08094.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 139,
+        "name": "DSC08095.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 140,
+        "name": "DSC08096.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 141,
+        "name": "DSC08097.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 142,
+        "name": "DSC08098.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 143,
+        "name": "DSC08099.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 144,
+        "name": "DSC08100.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 145,
+        "name": "DSC08101.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 146,
+        "name": "DSC08102.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 147,
+        "name": "DSC08103.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 148,
+        "name": "DSC08104.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 149,
+        "name": "DSC08105.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 150,
+        "name": "DSC08106.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 151,
+        "name": "DSC08107.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 152,
+        "name": "DSC08108.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 153,
+        "name": "DSC08109.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 154,
+        "name": "DSC08110.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 155,
+        "name": "DSC08111.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 156,
+        "name": "DSC08112.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 157,
+        "name": "DSC08113.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 158,
+        "name": "DSC08114.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 159,
+        "name": "DSC08115.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 160,
+        "name": "DSC08116.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 161,
+        "name": "DSC08117.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 162,
+        "name": "DSC08118.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 163,
+        "name": "DSC08119.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 164,
+        "name": "DSC08120.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 165,
+        "name": "DSC08121.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 166,
+        "name": "DSC08122.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 167,
+        "name": "DSC08123.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 168,
+        "name": "DSC08124.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 169,
+        "name": "DSC08125.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 170,
+        "name": "DSC08126.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 171,
+        "name": "DSC08127.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 172,
+        "name": "DSC08128.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 173,
+        "name": "DSC08129.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 174,
+        "name": "DSC08130.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 175,
+        "name": "DSC08131.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 176,
+        "name": "DSC08132.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 177,
+        "name": "DSC08133.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 178,
+        "name": "DSC08134.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 179,
+        "name": "DSC08135.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 180,
+        "name": "DSC08136.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 181,
+        "name": "DSC08137.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 182,
+        "name": "DSC08138.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 183,
+        "name": "DSC08139.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      },
+      {
+        "view_idx": 184,
+        "name": "DSC08140.JPG",
+        "status": "admitted_ccr",
+        "loss": 0.421,
+        "alpha_cov": 1.0
+      }
+    ],
+    "ba_median_reproj_norm": 0.00044,
+    "num_local_worlds": 1,
+    "ba_median_reproj_px": 0.421,
+    "stage1_seconds": 96.98,
+    "stage2_seconds": 83.49,
+    "calibrated_focal_px": 962.02,
+    "focal_sweep_px": 963.87,
+    "calibrated_k1": -0.000233,
+    "calibrated_k2": 0.000407,
+    "stage1_peak_vram_mb": 2084.1,
+    "stage2_peak_vram_mb": 1956.3
+  },
+  "consolidation": {
+    "steps_run": 3600,
+    "adc_events": 20,
+    "geom_splits": 1397280,
+    "geom_clones": 130366,
+    "pruned": 308271,
+    "app_conflict_boosts": 4883943,
+    "final_gaussians": 3267154,
+    "effective_bundle_count": 1.0,
+    "train_psnr": 26.4,
+    "heldout_psnr": 24.97,
+    "heldout_psnr_pose_aligned": 24.57,
+    "peak_vram_mb": 11809.6,
+    "mean_alpha": 0.9969,
+    "num_blocks_merged": 1,
+    "backend_used": "gsplat",
+    "history": [
+      {
+        "step": 1,
+        "view": 29,
+        "batch_views": 4,
+        "loss": 0.1911,
+        "psnr": 14.11,
+        "gaussians": 1929915
+      },
+      {
+        "step": 600,
+        "view": 156,
+        "batch_views": 4,
+        "loss": 0.0526,
+        "psnr": 24.83,
+        "gaussians": 2725829
+      },
+      {
+        "step": 1200,
+        "view": 178,
+        "batch_views": 4,
+        "loss": 0.0443,
+        "psnr": 26.49,
+        "gaussians": 3264499
+      },
+      {
+        "step": 1800,
+        "view": 86,
+        "batch_views": 4,
+        "loss": 0.0379,
+        "psnr": 27.13,
+        "gaussians": 3500000
+      },
+      {
+        "step": 2400,
+        "view": 102,
+        "batch_views": 4,
+        "loss": 0.0403,
+        "psnr": 27.19,
+        "gaussians": 3436172
+      },
+      {
+        "step": 3000,
+        "view": 15,
+        "batch_views": 4,
+        "loss": 0.0357,
+        "psnr": 27.88,
+        "gaussians": 3403503
+      },
+      {
+        "step": 3600,
+        "view": 15,
+        "batch_views": 4,
+        "loss": 0.0461,
+        "psnr": 24.7,
+        "gaussians": 3403503
+      }
+    ],
+    "batch_views": 4,
+    "gpu_util_summary": {
+      "gpu_util_mean_pct": 93.6,
+      "gpu_util_max_pct": 100.0,
+      "util_samples": 2366,
+      "mem_util_mean_pct": 52.3,
+      "power_mean_w": 316.5
+    },
+    "mcmc_relocated": 136753,
+    "cameras_frozen": true
+  },
+  "export_clean": {
+    "num_before": 3287001,
+    "num_after": 3267154,
+    "pruned": 19847,
+    "is_aerial": false,
+    "upright_aligned": true,
+    "r_keep": 19.694,
+    "s_max_cap": 0.13428
+  },
+  "per_view_psnr": [
+    {
+      "view_idx": 0,
+      "name": "DSC07956.JPG",
+      "psnr": 22.19
+    },
+    {
+      "view_idx": 11,
+      "name": "DSC07967.JPG",
+      "psnr": 24.27
+    },
+    {
+      "view_idx": 23,
+      "name": "DSC07979.JPG",
+      "psnr": 24.62
+    },
+    {
+      "view_idx": 34,
+      "name": "DSC07990.JPG",
+      "psnr": 27.26
+    },
+    {
+      "view_idx": 46,
+      "name": "DSC08002.JPG",
+      "psnr": 25.36
+    },
+    {
+      "view_idx": 57,
+      "name": "DSC08013.JPG",
+      "psnr": 27.29
+    },
+    {
+      "view_idx": 69,
+      "name": "DSC08025.JPG",
+      "psnr": 25.76
+    },
+    {
+      "view_idx": 80,
+      "name": "DSC08036.JPG",
+      "psnr": 24.55
+    },
+    {
+      "view_idx": 92,
+      "name": "DSC08048.JPG",
+      "psnr": 27.32
+    },
+    {
+      "view_idx": 104,
+      "name": "DSC08060.JPG",
+      "psnr": 27.17
+    },
+    {
+      "view_idx": 115,
+      "name": "DSC08071.JPG",
+      "psnr": 28.1
+    },
+    {
+      "view_idx": 127,
+      "name": "DSC08083.JPG",
+      "psnr": 27.53
+    },
+    {
+      "view_idx": 138,
+      "name": "DSC08094.JPG",
+      "psnr": 26.54
+    },
+    {
+      "view_idx": 150,
+      "name": "DSC08106.JPG",
+      "psnr": 28.29
+    },
+    {
+      "view_idx": 161,
+      "name": "DSC08117.JPG",
+      "psnr": 27.74
+    },
+    {
+      "view_idx": 173,
+      "name": "DSC08129.JPG",
+      "psnr": 25.34
+    }
+  ],
+  "outputs": {
+    "ply": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\scene.ply",
+    "compressed_ply": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\scene.compressed.ply",
+    "dense_mvs_ply": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\dense_mvs.ply",
+    "transforms_json": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\transforms.json",
+    "preview_png": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\preview_comparison.png",
+    "preview_native_1to1_png": null,
+    "diagnostics_json": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\diagnostics.json",
+    "preview_cross_section_png": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\preview_cross_section.png",
+    "preview_low_oblique_png": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\preview_low_oblique.png",
+    "mesh": {
+      "mesh_lidar_ply": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\mesh\\mesh_lidar.ply",
+      "mesh_lidar_obj": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\mesh\\mesh_lidar.obj",
+      "mesh_collision_obj": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\mesh\\mesh_collision.obj",
+      "mesh_collision_glb": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\mesh\\mesh_collision.glb",
+      "scene_isaac_usda": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\mesh\\scene_isaac.usda",
+      "mesh_lidar_usda": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\mesh\\mesh_lidar.usda",
+      "mesh_collision_usda": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\mesh\\mesh_collision.usda",
+      "sfm_to_isaac_json": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\mesh\\sfm_to_isaac.json",
+      "mesh_preview_png": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\mesh\\mesh_preview.png"
+    }
+  },
+  "geometry_health": {
+    "semi_transparent_fog_pct": 21.34,
+    "surface_thickness_p25_rel": 0.1011,
+    "surface_thickness_p50_rel": 0.44451,
+    "surface_thickness_p90_rel": 0.63682,
+    "above_3pct_alt_pct": 15.967,
+    "dense_cells_measured": 2972,
+    "planar_frac_pct": 7.38,
+    "ridge_frac_pct": 91.52,
+    "volumetric_frac_pct": 1.1,
+    "planar_normal_align_deg_p50": 4.31,
+    "planar_normal_align_deg_p90": 25.46,
+    "preview_cross_section_png": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\preview_cross_section.png",
+    "preview_low_oblique_png": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\preview_low_oblique.png",
+    "freespace_floater_pct": 0.041,
+    "buried_underground_pct": 0.313,
+    "freespace_views_checked": 48
+  },
+  "mesh_summary": {
+    "lidar_triangles": 599998,
+    "collision_triangles": 119963,
+    "lidar_raycast_hit_rate": 0.9892,
+    "lidar_median_rel_depth_err": 0.00122
+  }
+}

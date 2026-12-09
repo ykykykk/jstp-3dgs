@@ -1,0 +1,365 @@
+{
+  "run_dir": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3",
+  "device": "cuda",
+  "diagnostics_seconds": 173.43,
+  "pose_and_focal_health": {
+    "focal_px_initial": 1556.4,
+    "focal_px_final": 962.02,
+    "focal_source": "default",
+    "focal_moved": true,
+    "focal_over_width": 0.7417,
+    "train_rot_deg_median": 0.0,
+    "train_rot_deg_max": 0.028,
+    "train_trans_median": 0.0,
+    "train_trans_max": 0.0,
+    "heldout_rot_deg_max": 0.0,
+    "heldout_trans_max": 0.0
+  },
+  "gaussian_distribution_health": {
+    "mean_alpha": 0.9969,
+    "num_gaussians": 3267154,
+    "all_finite": true,
+    "opacity_mean": 0.7208,
+    "opacity_p10": 0.1475,
+    "opacity_p50": 0.8862,
+    "opacity_p90": 0.973,
+    "dead_frac_lt_0_02": 0.0,
+    "culled_frac_lt_1_255": 0.0,
+    "scale_max_p10": 0.0021,
+    "scale_max_p50": 0.00556,
+    "scale_max_p90": 0.02348,
+    "scale_max_p99": 0.07926,
+    "scale_p90_over_p10": 11.16,
+    "aspect_ratio_p50": 2.37,
+    "aspect_ratio_p90": 6.37,
+    "round_circle_lt_1_5_pct": 22.1,
+    "elongated_gt_3_pct": 37.75,
+    "elongated_gt_5_pct": 17.2,
+    "needle_frac_gt_12": 0.0043,
+    "giant_frac_gt_20x_med": 0.0028
+  },
+  "geometry_health": {
+    "semi_transparent_fog_pct": 21.34,
+    "surface_thickness_p25_rel": 0.1011,
+    "surface_thickness_p50_rel": 0.44451,
+    "surface_thickness_p90_rel": 0.63682,
+    "above_3pct_alt_pct": 15.967,
+    "dense_cells_measured": 2972,
+    "planar_frac_pct": 7.38,
+    "ridge_frac_pct": 91.52,
+    "volumetric_frac_pct": 1.1,
+    "planar_normal_align_deg_p50": 4.31,
+    "planar_normal_align_deg_p90": 25.46,
+    "preview_cross_section_png": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\preview_cross_section.png",
+    "preview_low_oblique_png": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\preview_low_oblique.png",
+    "freespace_floater_pct": 0.041,
+    "buried_underground_pct": 0.313,
+    "freespace_views_checked": 48
+  },
+  "heldout_attribution": {
+    "evaluated": true,
+    "num_heldout_eval": 24,
+    "mean_raw_psnr": 24.56,
+    "mean_aligned_psnr": 24.57,
+    "mean_psnr_gain": 0.01,
+    "diagnosis_hint": "healthy",
+    "worst_top4_views": [
+      {
+        "view_idx": 32,
+        "name": "DSC07988.JPG",
+        "raw_psnr": 18.06,
+        "aligned_psnr": 18.06,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9271,
+        "d_rot_deg": 0.0,
+        "d_trans": 0.0016
+      },
+      {
+        "view_idx": 8,
+        "name": "DSC07964.JPG",
+        "raw_psnr": 20.37,
+        "aligned_psnr": 20.37,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9445,
+        "d_rot_deg": 0.0,
+        "d_trans": 0.0
+      },
+      {
+        "view_idx": 0,
+        "name": "DSC07956.JPG",
+        "raw_psnr": 21.37,
+        "aligned_psnr": 21.37,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9706,
+        "d_rot_deg": 0.0,
+        "d_trans": 0.0
+      },
+      {
+        "view_idx": 24,
+        "name": "DSC07980.JPG",
+        "raw_psnr": 23.2,
+        "aligned_psnr": 23.27,
+        "psnr_gain": 0.07,
+        "alpha_mean": 0.9863,
+        "d_rot_deg": 0.028,
+        "d_trans": 0.0007
+      }
+    ],
+    "per_view": [
+      {
+        "view_idx": 0,
+        "name": "DSC07956.JPG",
+        "raw_psnr": 21.37,
+        "aligned_psnr": 21.37,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9706,
+        "d_rot_deg": 0.0,
+        "d_trans": 0.0
+      },
+      {
+        "view_idx": 8,
+        "name": "DSC07964.JPG",
+        "raw_psnr": 20.37,
+        "aligned_psnr": 20.37,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9445,
+        "d_rot_deg": 0.0,
+        "d_trans": 0.0
+      },
+      {
+        "view_idx": 16,
+        "name": "DSC07972.JPG",
+        "raw_psnr": 25.41,
+        "aligned_psnr": 25.41,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9861,
+        "d_rot_deg": 0.0,
+        "d_trans": 0.0
+      },
+      {
+        "view_idx": 24,
+        "name": "DSC07980.JPG",
+        "raw_psnr": 23.2,
+        "aligned_psnr": 23.27,
+        "psnr_gain": 0.07,
+        "alpha_mean": 0.9863,
+        "d_rot_deg": 0.028,
+        "d_trans": 0.0007
+      },
+      {
+        "view_idx": 32,
+        "name": "DSC07988.JPG",
+        "raw_psnr": 18.06,
+        "aligned_psnr": 18.06,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9271,
+        "d_rot_deg": 0.0,
+        "d_trans": 0.0016
+      },
+      {
+        "view_idx": 40,
+        "name": "DSC07996.JPG",
+        "raw_psnr": 23.56,
+        "aligned_psnr": 23.56,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9708,
+        "d_rot_deg": 0.0,
+        "d_trans": 0.0
+      },
+      {
+        "view_idx": 48,
+        "name": "DSC08004.JPG",
+        "raw_psnr": 25.99,
+        "aligned_psnr": 25.99,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9796,
+        "d_rot_deg": 0.0,
+        "d_trans": 0.0
+      },
+      {
+        "view_idx": 56,
+        "name": "DSC08012.JPG",
+        "raw_psnr": 26.27,
+        "aligned_psnr": 26.27,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9835,
+        "d_rot_deg": 0.0,
+        "d_trans": 0.0
+      },
+      {
+        "view_idx": 64,
+        "name": "DSC08020.JPG",
+        "raw_psnr": 25.02,
+        "aligned_psnr": 25.02,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9841,
+        "d_rot_deg": 0.0,
+        "d_trans": 0.0
+      },
+      {
+        "view_idx": 72,
+        "name": "DSC08028.JPG",
+        "raw_psnr": 24.44,
+        "aligned_psnr": 24.44,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9737,
+        "d_rot_deg": 0.0,
+        "d_trans": 0.0
+      },
+      {
+        "view_idx": 80,
+        "name": "DSC08036.JPG",
+        "raw_psnr": 23.5,
+        "aligned_psnr": 23.5,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9649,
+        "d_rot_deg": 0.0,
+        "d_trans": 0.0
+      },
+      {
+        "view_idx": 88,
+        "name": "DSC08044.JPG",
+        "raw_psnr": 26.02,
+        "aligned_psnr": 26.02,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9821,
+        "d_rot_deg": 0.028,
+        "d_trans": 0.0
+      },
+      {
+        "view_idx": 96,
+        "name": "DSC08052.JPG",
+        "raw_psnr": 25.33,
+        "aligned_psnr": 25.39,
+        "psnr_gain": 0.06,
+        "alpha_mean": 0.9783,
+        "d_rot_deg": 0.0,
+        "d_trans": 0.0008
+      },
+      {
+        "view_idx": 104,
+        "name": "DSC08060.JPG",
+        "raw_psnr": 25.84,
+        "aligned_psnr": 25.84,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9642,
+        "d_rot_deg": 0.0,
+        "d_trans": 0.0006
+      },
+      {
+        "view_idx": 112,
+        "name": "DSC08068.JPG",
+        "raw_psnr": 27.06,
+        "aligned_psnr": 27.06,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9757,
+        "d_rot_deg": 0.0,
+        "d_trans": 0.0
+      },
+      {
+        "view_idx": 120,
+        "name": "DSC08076.JPG",
+        "raw_psnr": 24.71,
+        "aligned_psnr": 24.84,
+        "psnr_gain": 0.13,
+        "alpha_mean": 0.9779,
+        "d_rot_deg": 0.028,
+        "d_trans": 0.001
+      },
+      {
+        "view_idx": 128,
+        "name": "DSC08084.JPG",
+        "raw_psnr": 25.13,
+        "aligned_psnr": 25.13,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9681,
+        "d_rot_deg": 0.0,
+        "d_trans": 0.0
+      },
+      {
+        "view_idx": 136,
+        "name": "DSC08092.JPG",
+        "raw_psnr": 26.26,
+        "aligned_psnr": 26.26,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9648,
+        "d_rot_deg": 0.0,
+        "d_trans": 0.0
+      },
+      {
+        "view_idx": 144,
+        "name": "DSC08100.JPG",
+        "raw_psnr": 25.52,
+        "aligned_psnr": 25.52,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9758,
+        "d_rot_deg": 0.0,
+        "d_trans": 0.0
+      },
+      {
+        "view_idx": 152,
+        "name": "DSC08108.JPG",
+        "raw_psnr": 26.31,
+        "aligned_psnr": 26.31,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9742,
+        "d_rot_deg": 0.028,
+        "d_trans": 0.0
+      },
+      {
+        "view_idx": 160,
+        "name": "DSC08116.JPG",
+        "raw_psnr": 25.4,
+        "aligned_psnr": 25.4,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9613,
+        "d_rot_deg": 0.0,
+        "d_trans": 0.0
+      },
+      {
+        "view_idx": 168,
+        "name": "DSC08124.JPG",
+        "raw_psnr": 23.98,
+        "aligned_psnr": 23.98,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9575,
+        "d_rot_deg": 0.028,
+        "d_trans": 0.0
+      },
+      {
+        "view_idx": 176,
+        "name": "DSC08132.JPG",
+        "raw_psnr": 25.27,
+        "aligned_psnr": 25.27,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9661,
+        "d_rot_deg": 0.0,
+        "d_trans": 0.0
+      },
+      {
+        "view_idx": 184,
+        "name": "DSC08140.JPG",
+        "raw_psnr": 25.47,
+        "aligned_psnr": 25.47,
+        "psnr_gain": 0.0,
+        "alpha_mean": 0.9578,
+        "d_rot_deg": 0.028,
+        "d_trans": 0.0
+      }
+    ]
+  },
+  "hardware_efficiency": {
+    "elapsed_seconds": 1327.59,
+    "peak_vram_mb": 11809.6,
+    "backend_used": "gsplat",
+    "batch_views": 4,
+    "report_gpu_util": {
+      "gpu_util_mean_pct": 93.6,
+      "gpu_util_max_pct": 100.0,
+      "util_samples": 2366,
+      "mem_util_mean_pct": 52.3,
+      "power_mean_w": 316.5
+    },
+    "nvidia_smi": null
+  }
+}

@@ -1,0 +1,65 @@
+{
+  "status": "ok",
+  "elapsed_s": 35.73,
+  "surface_mode": "3dgs",
+  "tsdf_backend": "gpu_surfacenets",
+  "views_fused": 185,
+  "render_resolution": [
+    800,
+    518
+  ],
+  "voxel_size": 0.015246,
+  "sdf_trunc": 0.053521,
+  "depth_trunc": 9.366,
+  "multiview_depth_keep_ratio": 0.9847,
+  "cleanup": {
+    "raw_triangles": 7627752,
+    "clean_triangles": 738641,
+    "clean_vertices": 443896,
+    "removed_floater_islands": 64624,
+    "outward_normal_agreement": 0.8539,
+    "flipped_winding": false,
+    "is_edge_manifold": true
+  },
+  "mesh_lidar": {
+    "vertices": 369227,
+    "triangles": 599998,
+    "is_edge_manifold": true,
+    "bbox_min": [
+      -8.1439,
+      -9.4371,
+      -0.2386
+    ],
+    "bbox_max": [
+      9.3148,
+      7.6498,
+      3.8375
+    ],
+    "lidar_raycast_hit_rate": 0.9892,
+    "lidar_median_rel_depth_err": 0.00122
+  },
+  "mesh_collision": {
+    "vertices": 72158,
+    "triangles": 119963,
+    "is_edge_manifold": true,
+    "lidar_raycast_hit_rate": 0.9866,
+    "lidar_median_rel_depth_err": 0.00171
+  },
+  "isaac_alignment": {
+    "up_axis": "z",
+    "metric_scale": 1.0,
+    "scale_source": "explicit",
+    "collision_approximation": "none"
+  },
+  "outputs": {
+    "mesh_lidar_ply": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\mesh\\mesh_lidar.ply",
+    "mesh_lidar_obj": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\mesh\\mesh_lidar.obj",
+    "mesh_collision_obj": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\mesh\\mesh_collision.obj",
+    "mesh_collision_glb": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\mesh\\mesh_collision.glb",
+    "scene_isaac_usda": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\mesh\\scene_isaac.usda",
+    "mesh_lidar_usda": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\mesh\\mesh_lidar.usda",
+    "mesh_collision_usda": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\mesh\\mesh_collision.usda",
+    "sfm_to_isaac_json": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\mesh\\sfm_to_isaac.json",
+    "mesh_preview_png": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\mesh\\mesh_preview.png"
+  }
+}

@@ -1,0 +1,32 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    doc = "JSTP-3DGS v2.3 Isaac Sim Scene (RTX LiDAR visual/raycast mesh + PhysX static triangle collider)"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "World"
+{
+    def Xform "Scene"
+    {
+        def Mesh "LiDARMesh" (
+            doc = "High-detail manifold surface for RTX LiDAR / Radar and visual rendering (no PhysX collider)"
+            prepend references = @./mesh_lidar.usda@
+        )
+        {
+            uniform token purpose = "default"
+        }
+
+        def Mesh "PhysXCollisionMesh" (
+            doc = "Clean decimated manifold static collider bound with UsdPhysics APIs"
+            prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI"]
+            prepend references = @./mesh_collision.usda@
+        )
+        {
+            uniform token physics:approximation = "none"
+            bool physics:collisionEnabled = 1
+            uniform token purpose = "guide"
+        }
+    }
+}
