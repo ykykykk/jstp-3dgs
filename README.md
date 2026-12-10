@@ -100,7 +100,7 @@ sfm/                 # ccr_global (CCR-SfM 全局旋转平均+手性凸射线共
                      # patchmatch_mvs (纯 GPU 倾斜平面 PatchMatch MVS + 几何一致性融合 + 多尺度各向异性自适应初始化),
                      # local_world, global_stitch, world_graph
 field/               # ExplicitGaussianField (GPU 视锥裁剪) + surface_manifold (多分辨率哈希潜空间隐式 SDF + 单侧贴合 + 1-DoF 面内旋转) +
-                     # 流式/memmap/正向清洗/Sim(3) 变换/SuperSplat 压缩 PLY I/O
+                     # 流式/memmap/正向清洗/Sim(3) 变换原生标准 PLY I/O
 train/               # visibility_carving (MvsDepthBank + 自由空间射线惩罚 + FreeSpaceCarve + 排高光 SDF 表面采样),
                      # direct_surfel (DirectSurfel 回退 + 圆形保边 ResidualReseed),
                      # renderer (gsplat_2dgs_packed + 3DGS + 15-ch 可分离 SSIM), renderer_torch (CPU 兜底),
@@ -159,7 +159,6 @@ python -m jstp_3dgs reconstruct `
 #   --[no-]export-lods                   # 导出训练型原生多级精度 .ply 至 <out>/lods/（生产预设默认 ON，仅标准 .ply）
 #   --lod-levels "auto"                  # 自定义多级点数/比例/SH（如 "800k,250k,80k,25k"、"25%,10%,3%,1%" 或 "low=80k:sh1,tiny=25k:sh0"）
 #   --lod-steps 0                        # 每级微调步数（默认 0 自动按密度与硬件缩放）
-#   --[no-]export-compressed-ply         # 可选额外导出旧版 .compressed.ply（默认 OFF，仅原生 .ply）
 #   --stop-after-stage2                  # 仅执行 Stage 1+2 相机对齐并输出 transforms.json
 
 # 3c. 对已有 scene.ply 独立导出训练型原生多级精度 .ply（省略 --images 时自动启用 Teacher 自蒸馏）
@@ -179,10 +178,9 @@ python -m jstp_3dgs extract-mesh `
 python -m jstp_3dgs generate-aruco-sheet --out aruco_a4.png --ids 0,1,50 --paper a4 --nested
 python -m jstp_3dgs calibrate-aruco --images /path/to/images --transforms run/transforms.json --ply run/scene.ply --out run
 
-# 6. 诊断、离线位姿评测、压缩与巡检视频
+# 6. 诊断、离线位姿评测与巡检视频
 python -m jstp_3dgs diagnose --run-dir results/garden_run --images datasets/mipnerf360_garden_images4 --device cuda
 python -m jstp_3dgs eval-poses --pred results/garden_run/transforms.json --ref-colmap /path/to/ref/sparse/0
-python -m jstp_3dgs compress-ply --in results/garden_run/scene.ply --out results/garden_run/scene.compressed.ply --sh-degree 1
 python -m jstp_3dgs render-orbit --ply results/garden_run/scene.ply --transforms results/garden_run/transforms.json --out results/garden_run/orbit.mp4
 ```
 

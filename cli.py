@@ -1,4 +1,4 @@
-"""Command-line interface for jstp_3dgs (verify, reconstruct, diagnose, view, render-orbit, compress-ply)."""
+"""Command-line interface for jstp_3dgs (verify, reconstruct, export-lods, diagnose, view, render-orbit)."""
 import argparse
 from dataclasses import asdict
 import gc
@@ -17,7 +17,6 @@ from .eval import eval_poses, run_diagnostics
 from .mesh import extract_isaac_meshes
 from .field.ply_io import (
     clean_and_orient_ply_for_export,
-    export_compressed_ply,
     inspect_ply_header_stats,
     load_ply_frustum_subset,
     load_standard_ply,
@@ -142,7 +141,6 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         export_lods=getattr(args, "export_lods", None),
         lod_levels=getattr(args, "lod_levels", None),
         lod_steps=getattr(args, "lod_steps", None),
-        export_compressed_ply=getattr(args, "export_compressed_ply", None),
         resume=True if args.resume else None,
     )
 
@@ -531,26 +529,11 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
                 flush=True,
             )
 
-    # Free Stage 3 field before optional multi-level LOD fine-tuning (native .ply only by default)
-    field_sh_deg = int(field.sh_degree)
+    # Free Stage 3 field before optional multi-level LOD fine-tuning (pure native .ply only)
     del field
     gc.collect()
     if dev.type == "cuda":
         torch.cuda.empty_cache()
-
-    compressed_ply_path: Path | None = None
-    if bool(cfg.export_compressed_ply) and ply_path.is_file():
-        try:
-            comp_dst = out_dir / "scene.compressed.ply"
-            comp_meta = export_compressed_ply(ply_path, comp_dst, chunk_size=256, sh_degree=min(3, field_sh_deg))
-            compressed_ply_path = comp_dst
-            print(
-                f"[CompressPLY] {comp_meta['src_mb']:.1f} MB -> {comp_meta['dst_mb']:.1f} MB "
-                f"({comp_meta['compression_ratio']:.1f}x smaller: {comp_dst.name})",
-                flush=True,
-            )
-        except Exception as exc:
-            print(f"[CompressPLY Warning] companion compressed export skipped ({exc!r})", flush=True)
 
     lods_res: dict | None = None
     if bool(cfg.export_lods) and ply_path.is_file() and tf_path.is_file():
@@ -606,7 +589,6 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         "per_view_psnr": per_view_psnr,
         "outputs": {
             "ply": str(ply_path),
-            "compressed_ply": str(compressed_ply_path) if compressed_ply_path else None,
             "lods": ({lv["name"]: lv["ply"] for lv in lods_res["levels"]} if lods_res else None),
             "lods_report_json": (lods_res.get("report_json") if lods_res else None),
             "lods_comparison_png": (lods_res.get("comparison_png") if lods_res else None),
@@ -875,16 +857,6 @@ def cmd_render_orbit(args: argparse.Namespace) -> None:
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
-def cmd_compress_ply(args: argparse.Namespace) -> None:
-    res = export_compressed_ply(
-        args.in_ply,
-        args.out_ply,
-        chunk_size=int(getattr(args, "chunk_size", 256)),
-        sh_degree=int(getattr(args, "sh_degree", 1)),
-    )
-    print(json.dumps(res, indent=2, ensure_ascii=False))
-
-
 def cmd_export_lods(args: argparse.Namespace) -> None:
     res = export_trained_ply_lods(
         args.ply,
@@ -1102,12 +1074,6 @@ def main(argv=None) -> None:
     pr.add_argument("--lod-levels", default=None, help="Multi-level native PLY target spec (e.g. 'auto', '800k,250k,80k,25k', '25%%,10%%,3%%,1%%', or 'low=80k:sh1,tiny=25k:sh0')")
     pr.add_argument("--lod-steps", type=int, default=None, help="Fine-tuning steps per LOD tier (default: 0 = auto)")
     pr.add_argument(
-        "--export-compressed-ply",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Optionally also export legacy PlayCanvas .compressed.ply companion (default: OFF, native .ply only)",
-    )
-    pr.add_argument(
         "--render-orbit",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -1128,7 +1094,7 @@ def main(argv=None) -> None:
     pe.set_defaults(func=cmd_eval_poses)
 
     pview = sub.add_parser("view", help="Launch live GPU interactive 3DGS viewer (viser + nerfview) in the cloud")
-    pview.add_argument("--ply", required=True, help="Path to scene.ply or scene.compressed.ply")
+    pview.add_argument("--ply", required=True, help="Path to standard 3DGS .ply (scene.ply or lods/scene_lod*.ply)")
     pview.add_argument("--transforms", default=None, help="Optional transforms.json for upright orientation and train views")
     pview.add_argument("--port", type=int, default=8080)
     pview.add_argument("--share", default="auto", choices=("auto", "cloudflared", "colab", "none"))
@@ -1138,7 +1104,7 @@ def main(argv=None) -> None:
     pview.set_defaults(func=cmd_view)
 
     porb = sub.add_parser("render-orbit", help="Render smooth 360-degree inspection orbit.mp4 without downloading PLY")
-    porb.add_argument("--ply", required=True, help="Path to scene.ply or scene.compressed.ply")
+    porb.add_argument("--ply", required=True, help="Path to standard 3DGS .ply (scene.ply or lods/scene_lod*.ply)")
     porb.add_argument("--transforms", default=None, help="Optional transforms.json for camera ring / loop trajectory")
     porb.add_argument("--out", required=True, help="Output MP4 file path")
     porb.add_argument("--width", type=int, default=1200)
@@ -1151,13 +1117,6 @@ def main(argv=None) -> None:
     porb.add_argument("--sh-degree", type=int, default=-1, help="Override SH degree (-1 = scene max)")
     porb.add_argument("--bg", default="black", choices=("black", "white", "gray"))
     porb.set_defaults(func=cmd_render_orbit)
-
-    pcmp = sub.add_parser("compress-ply", help="Compress standard 3DGS .ply into PlayCanvas SuperSplat .compressed.ply")
-    pcmp.add_argument("--in", dest="in_ply", required=True, help="Input binary 3DGS .ply")
-    pcmp.add_argument("--out", dest="out_ply", required=True, help="Output .compressed.ply")
-    pcmp.add_argument("--chunk-size", type=int, default=256)
-    pcmp.add_argument("--sh-degree", type=int, default=1, choices=(0, 1, 2, 3))
-    pcmp.set_defaults(func=cmd_compress_ply)
 
     plod = sub.add_parser("export-lods", help="Export trained multi-level precision native standard 3DGS .ply files (progressive importance pruning + fine-tuning)")
     plod.add_argument("--ply", required=True, help="Input high-density standard binary 3DGS .ply")

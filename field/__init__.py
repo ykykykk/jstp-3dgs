@@ -1,12 +1,10 @@
-"""3DGS scene field representation (ExplicitGaussianField) & PLY I/O."""
+"""3DGS scene field representation (ExplicitGaussianField) & standard native PLY I/O."""
 from .explicit import ExplicitGaussianField, sh_coeff_count
 from .ply_io import (
     PlyMemmapReader,
     _read_ply_header,
     clean_and_orient_ply_for_export,
-    export_compressed_ply,
     inspect_ply_header_stats,
-    load_compressed_ply,
     load_ply_frustum_subset,
     load_standard_ply,
     merge_ply_shards,
@@ -22,9 +20,7 @@ __all__ = [
     "PlyMemmapReader",
     "_read_ply_header",
     "clean_and_orient_ply_for_export",
-    "export_compressed_ply",
     "inspect_ply_header_stats",
-    "load_compressed_ply",
     "load_ply_frustum_subset",
     "load_standard_ply",
     "merge_ply_shards",

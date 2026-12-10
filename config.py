@@ -119,11 +119,10 @@ class JSTP3DGSConfig:
     # Stage 4 mesh backend
     tsdf_backend: Literal["gpu_surfacenets", "open3d"] = "gpu_surfacenets"
 
-    # Native multi-level trained PLY export (standard 3DGS .ply only; .compressed.ply is opt-in)
+    # Native multi-level trained PLY export (standard 3DGS .ply only)
     export_lods: bool = False
     lod_levels: str = "auto"
     lod_steps: int = 0
-    export_compressed_ply: bool = False
 
     # Hardware auto-saturation
     auto_gpu_saturate: bool = True

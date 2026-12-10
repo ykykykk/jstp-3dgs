@@ -1,4 +1,4 @@
-"""Field representation (ExplicitGaussianField), radial undistortion & standard/compressed PLY I/O invariants."""
+"""Field representation (ExplicitGaussianField), radial undistortion & standard native PLY I/O invariants."""
 from pathlib import Path
 import tempfile
 
@@ -10,9 +10,7 @@ from ..field import (
     ExplicitGaussianField,
     PlyMemmapReader,
     clean_and_orient_ply_for_export,
-    export_compressed_ply,
     inspect_ply_header_stats,
-    load_compressed_ply,
     load_ply_frustum_subset,
     load_standard_ply,
     merge_ply_shards,
@@ -60,7 +58,7 @@ def test_explicit_field_and_radial_undistort(dev: torch.device) -> None:
     assert u1.shape == img.shape and torch.isfinite(u1).all() and float((u1 - img).abs().mean().item()) > 1e-3
 
 
-def test_standard_frustum_shard_and_compressed_ply(dev: torch.device) -> None:
+def test_standard_frustum_and_shard_ply(dev: torch.device) -> None:
     torch.manual_seed(21)
     n = 512
     baked = {
@@ -90,15 +88,6 @@ def test_standard_frustum_shard_and_compressed_ply(dev: torch.device) -> None:
             sub_mm = mm_reader.frustum_subset(torch.eye(4), K, 128, 96, device=dev)
         assert sub_mm["means"].shape == sub["means"].shape
         assert float((sub_mm["means"] - sub["means"]).abs().max().item()) < 1e-6
-
-        for deg in (0, 1, 3):
-            cp = Path(td) / f"scene_sh{deg}.compressed.ply"
-            meta = export_compressed_ply(pm, cp, chunk_size=256, sh_degree=deg)
-            assert meta["compression_ratio"] > 3.0 and meta["sh_degree"] == deg
-            dec = load_compressed_ply(cp, device=dev)
-            assert dec["means"].size(0) == n
-            nn_err = float(torch.cdist(dec["means"].cpu(), baked["means"]).min(dim=1).values.max().item())
-            assert nn_err < 0.05, f"compressed PLY quantization error too high: {nn_err}"
 
         tf_p = save_transforms_json(
             Path(td) / "transforms.json", [torch.eye(4)], K, ["0.png"], [True], 128, 96,
@@ -209,6 +198,6 @@ def test_clean_and_orient_ply_export_aerial_upright(dev: torch.device) -> None:
 
 TESTS: list[tuple[str, object, bool]] = [
     ("field_explicit_and_radial_undistort", test_explicit_field_and_radial_undistort, True),
-    ("field_ply_memmap_frustum_compressed", test_standard_frustum_shard_and_compressed_ply, True),
+    ("field_ply_memmap_and_frustum", test_standard_frustum_and_shard_ply, True),
     ("field_clean_and_orient_ply_export", test_clean_and_orient_ply_export_aerial_upright, True),
 ]

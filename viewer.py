@@ -36,7 +36,7 @@ from .core.camera_paths import (
     load_transforms_json,
     make_opencv_lookat_c2w,
 )
-from .field.ply_io import inspect_compressed_ply_header, load_any_ply, _read_ply_header
+from .field.ply_io import _read_ply_header, load_standard_ply
 from .train.renderer import render_gaussians
 
 
@@ -58,9 +58,6 @@ _BG_MAP = {
 
 def _infer_ply_vertex_count(path: Path) -> int | None:
     try:
-        meta = inspect_compressed_ply_header(path)
-        if meta["is_compressed"]:
-            return int(meta["num_vertices"])
         n, _, _ = _read_ply_header(path)
         return int(n)
     except Exception:
@@ -143,7 +140,7 @@ def _prepare_resident_splats(ply_path: str | Path, device: torch.device, max_spl
     tot_n = _infer_ply_vertex_count(p)
     vram_info = check_viewer_vram_guard(p, device, max_splats=max_splats, total_splats=tot_n)
 
-    data = load_any_ply(p, device=None)
+    data = load_standard_ply(p, device=None)
     n_raw = int(data["means"].size(0))
     if max_splats > 0 and n_raw > max_splats:
         op_scores = torch.sigmoid(data["opacity_logits"].reshape(-1))

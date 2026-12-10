@@ -1,4 +1,4 @@
-"""CLI presets, COLMAP offline pose eval, diagnostics, orbit video, compressed viewer & strict image-only benchmark filter."""
+"""CLI presets, COLMAP offline pose eval, diagnostics, orbit video & strict image-only benchmark filter."""
 import json
 from pathlib import Path
 import struct
@@ -12,7 +12,7 @@ import torch
 from ..config import PRESETS, get_preset_config
 from ..core.geometry import rodrigues_to_mat, rotmat_to_quat, se3_from_rt
 from ..eval import eval_poses, run_diagnostics
-from ..field import export_compressed_ply, save_standard_ply, save_transforms_json
+from ..field import save_standard_ply, save_transforms_json
 from ..scripts.fetch_public_benchmark import extract_strict_images_from_zip, unpack_image_tar
 from ..train import get_backend_diagnostics
 from ..viewer import render_orbit_video
@@ -86,7 +86,7 @@ def test_colmap_eval_poses_and_diagnostics(dev: torch.device) -> None:
         pe = eval_poses(tf_p, ref_dir)
         assert pe["rot_err_deg_median"] < 0.05 and pe["abs_focal_rel_err_pct"] < 0.1
 
-        # Built-in diagnostics + orbit video + compressed PLY
+        # Built-in diagnostics + orbit video on native standard PLY
         baked = {
             "means": torch.randn(128, 3) * 0.5 + torch.tensor([0.0, 0.0, 2.5]),
             "quats": torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(128, 4).clone(),
@@ -101,9 +101,7 @@ def test_colmap_eval_poses_and_diagnostics(dev: torch.device) -> None:
         assert d_res["gaussian_distribution_health"]["num_gaussians"] == 128
         assert d_res["heldout_attribution"]["evaluated"] and "diagnosis_hint" in d_res["heldout_attribution"]
 
-        cp = run_dir / "scene.compressed.ply"
-        export_compressed_ply(ply_p, cp, chunk_size=64, sh_degree=1)
-        orb = render_orbit_video(cp, tf_p, run_dir / "orbit.mp4", width=64, height=48, fps=10, frames=6, device=str(dev))
+        orb = render_orbit_video(ply_p, tf_p, run_dir / "orbit.mp4", width=64, height=48, fps=10, frames=6, device=str(dev))
         assert Path(orb["out_mp4"]).is_file() and orb["frames"] == 6
 
 

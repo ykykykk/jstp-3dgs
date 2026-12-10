@@ -11,7 +11,7 @@ import torch
 from torch.nn import functional as F
 
 from ..field.ply_io import (
-    inspect_compressed_ply_header,
+    _read_ply_header,
     inspect_ply_header_stats,
     load_standard_ply,
     save_standard_ply,
@@ -232,9 +232,9 @@ def test_lod_trained_native_ply_export_and_distillation(dev: torch.device) -> No
             assert lv["name"] == exp_nm
             p_lv = Path(lv["ply"])
             assert p_lv.is_file()
-            # Strictly native standard 3DGS PLY (NOT chunk-compressed!)
-            hdr_c = inspect_compressed_ply_header(p_lv)
-            assert not hdr_c["is_compressed"], f"{p_lv.name} must be native standard .ply"
+            # Strictly native standard 3DGS PLY (element vertex + float x/y/z/opacity/scale/rot)
+            n_hdr, props_hdr, _ = _read_ply_header(p_lv)
+            assert n_hdr == exp_n and "x" in props_hdr and "opacity" in props_hdr and "rot_0" in props_hdr
             st = inspect_ply_header_stats(p_lv)
             assert st["all_finite"], f"non-finite values in {p_lv.name}"
             assert st["num_gaussians"] == exp_n, f"expected {exp_n}, got {st['num_gaussians']}"
