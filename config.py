@@ -119,6 +119,12 @@ class JSTP3DGSConfig:
     # Stage 4 mesh backend
     tsdf_backend: Literal["gpu_surfacenets", "open3d"] = "gpu_surfacenets"
 
+    # Native multi-level trained PLY export (standard 3DGS .ply only; .compressed.ply is opt-in)
+    export_lods: bool = False
+    lod_levels: str = "auto"
+    lod_steps: int = 0
+    export_compressed_ply: bool = False
+
     # Hardware auto-saturation
     auto_gpu_saturate: bool = True
     consolidate_batch_views: int = 0
@@ -183,6 +189,7 @@ _STANDARD = JSTP3DGSConfig(
     adc_interval=100,
     adc_until_step=1300,
     ckpt_interval=500,
+    export_lods=True,
 )
 
 _ULTRA = JSTP3DGSConfig(
@@ -215,6 +222,7 @@ _ULTRA = JSTP3DGSConfig(
     scale_reg_weight=0.0005,
     dist_loss_weight=0.005,
     normal_loss_weight=0.025,
+    export_lods=True,
 )
 
 _MEGA = JSTP3DGSConfig(
@@ -261,6 +269,7 @@ _MEGA = JSTP3DGSConfig(
     dist_loss_weight=0.01,
     normal_loss_weight=0.05,
     resume=True,
+    export_lods=True,
 )
 
 _GIGA = replace(

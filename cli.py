@@ -29,6 +29,7 @@ from .train import (
     SpatialBlockEngine,
     _gsplat_available,
     check_gsplat_parity,
+    export_trained_ply_lods,
     get_backend_diagnostics,
     psnr_from_rgb,
     render_gaussians,
@@ -138,6 +139,10 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         transient_robust_loss=getattr(args, "transient_robust_loss", None),
         refine_poses=True if getattr(args, "refine_poses", False) else None,
         optimize_distortion=getattr(args, "optimize_distortion", None),
+        export_lods=getattr(args, "export_lods", None),
+        lod_levels=getattr(args, "lod_levels", None),
+        lod_steps=getattr(args, "lod_steps", None),
+        export_compressed_ply=getattr(args, "export_compressed_ply", None),
         resume=True if args.resume else None,
     )
 
@@ -526,20 +531,49 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
                 flush=True,
             )
 
-    # For large high-density PLYs (>=2.5M Gaussians), also export a ~10x smaller SuperSplat .compressed.ply companion
+    # Free Stage 3 field before optional multi-level LOD fine-tuning (native .ply only by default)
+    field_sh_deg = int(field.sh_degree)
+    del field
+    gc.collect()
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+
     compressed_ply_path: Path | None = None
-    if ply_path.is_file() and cons_rep.final_gaussians >= 2_500_000:
+    if bool(cfg.export_compressed_ply) and ply_path.is_file():
         try:
             comp_dst = out_dir / "scene.compressed.ply"
-            comp_meta = export_compressed_ply(ply_path, comp_dst, chunk_size=256, sh_degree=min(3, field.sh_degree))
+            comp_meta = export_compressed_ply(ply_path, comp_dst, chunk_size=256, sh_degree=min(3, field_sh_deg))
             compressed_ply_path = comp_dst
             print(
                 f"[CompressPLY] {comp_meta['src_mb']:.1f} MB -> {comp_meta['dst_mb']:.1f} MB "
-                f"({comp_meta['compression_ratio']:.1f}x smaller, SuperSplat-ready: {comp_dst.name})",
+                f"({comp_meta['compression_ratio']:.1f}x smaller: {comp_dst.name})",
                 flush=True,
             )
         except Exception as exc:
             print(f"[CompressPLY Warning] companion compressed export skipped ({exc!r})", flush=True)
+
+    lods_res: dict | None = None
+    if bool(cfg.export_lods) and ply_path.is_file() and tf_path.is_file():
+        try:
+            lods_res = export_trained_ply_lods(
+                ply_path,
+                tf_path,
+                out_dir / "lods",
+                images_store=images,
+                levels=cfg.lod_levels,
+                steps=cfg.lod_steps,
+                surface_mode=cfg.surface_mode,
+                device=str(dev),
+                backend=cfg.backend,
+                holdout_every=cfg.holdout_every,
+                holdout_offset=cfg.holdout_offset,
+                use_manifold_lock=bool(cfg.surface_manifold_lock),
+                transient_robust=False,
+                use_exposure=bool(cfg.use_exposure),
+                seed=cfg.seed,
+            )
+        except Exception as exc:
+            print(f"[LOD Export Warning] multi-level native PLY export skipped ({exc!r})", flush=True)
 
     elapsed = round(perf_counter() - t0, 2)
     meta0 = images.get_meta(0)
@@ -573,11 +607,15 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         "outputs": {
             "ply": str(ply_path),
             "compressed_ply": str(compressed_ply_path) if compressed_ply_path else None,
+            "lods": ({lv["name"]: lv["ply"] for lv in lods_res["levels"]} if lods_res else None),
+            "lods_report_json": (lods_res.get("report_json") if lods_res else None),
+            "lods_comparison_png": (lods_res.get("comparison_png") if lods_res else None),
             "dense_mvs_ply": str(out_dir / "dense_mvs.ply") if (out_dir / "dense_mvs.ply").is_file() else None,
             "transforms_json": str(tf_path),
             "preview_png": str(preview_path) if preview_path else None,
             "preview_native_1to1_png": str(preview_1to1_path) if preview_1to1_path else None,
         },
+        "lods_summary": (lods_res.get("levels") if lods_res else None),
     }
     diag_json_path: str | None = None
     (out_dir / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -588,7 +626,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
     store_name = type(images).__name__
     if hasattr(images, "clear_ram_cache"):
         images.clear_ram_cache()
-    del field, images
+    del images
     gc.collect()
     _trim_linux_heap()
     if dev.type == "cuda":
@@ -739,6 +777,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
         "",
         f"Outputs: `{ply_path.name}`, `{tf_path.name}`"
         + (f", `{preview_path.name}`" if preview_path else "")
+        + (f", `lods/` ({len(lods_res['levels'])} native PLY LODs)" if lods_res else "")
         + (f", `{orbit_path.name}`" if orbit_path else ""),
     ]
     (out_dir / "report.md").write_text("\n".join(md_lines), encoding="utf-8")
@@ -842,6 +881,28 @@ def cmd_compress_ply(args: argparse.Namespace) -> None:
         args.out_ply,
         chunk_size=int(getattr(args, "chunk_size", 256)),
         sh_degree=int(getattr(args, "sh_degree", 1)),
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
+def cmd_export_lods(args: argparse.Namespace) -> None:
+    res = export_trained_ply_lods(
+        args.ply,
+        args.transforms,
+        args.out,
+        images_dir=getattr(args, "images", None),
+        levels=str(getattr(args, "levels", "auto")),
+        steps=int(getattr(args, "steps", 0) or 0),
+        sh_degree_override=getattr(args, "sh_degree", None),
+        surface_mode=str(getattr(args, "surface_mode", "3dgs")),
+        device=str(getattr(args, "device", "auto")),
+        backend=str(getattr(args, "backend", "auto")),
+        holdout_every=int(getattr(args, "holdout_every", 0) or 0),
+        holdout_offset=int(getattr(args, "holdout_offset", 0) or 0),
+        use_manifold_lock=not bool(getattr(args, "no_manifold_lock", False)),
+        transient_robust=bool(getattr(args, "transient_robust", False)),
+        use_exposure=bool(getattr(args, "use_exposure", False)),
+        seed=int(getattr(args, "seed", 42)),
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
@@ -1033,6 +1094,20 @@ def main(argv=None) -> None:
     pr.add_argument("--stop-after-stage2", action="store_true", help="Stop after Stage 1+2 camera alignment and save transforms.json")
     pr.add_argument("--stop-after-blocks", type=int, default=0, help="Stop cleanly after training N new spatial blocks (for per-block external backup/resume)")
     pr.add_argument(
+        "--export-lods",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Export trained multi-level precision native .ply files under <out>/lods/ (default: ON on production presets)",
+    )
+    pr.add_argument("--lod-levels", default=None, help="Multi-level native PLY target spec (e.g. 'auto', '800k,250k,80k,25k', '25%%,10%%,3%%,1%%', or 'low=80k:sh1,tiny=25k:sh0')")
+    pr.add_argument("--lod-steps", type=int, default=None, help="Fine-tuning steps per LOD tier (default: 0 = auto)")
+    pr.add_argument(
+        "--export-compressed-ply",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Optionally also export legacy PlayCanvas .compressed.ply companion (default: OFF, native .ply only)",
+    )
+    pr.add_argument(
         "--render-orbit",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -1083,6 +1158,25 @@ def main(argv=None) -> None:
     pcmp.add_argument("--chunk-size", type=int, default=256)
     pcmp.add_argument("--sh-degree", type=int, default=1, choices=(0, 1, 2, 3))
     pcmp.set_defaults(func=cmd_compress_ply)
+
+    plod = sub.add_parser("export-lods", help="Export trained multi-level precision native standard 3DGS .ply files (progressive importance pruning + fine-tuning)")
+    plod.add_argument("--ply", required=True, help="Input high-density standard binary 3DGS .ply")
+    plod.add_argument("--transforms", required=True, help="Path to transforms.json")
+    plod.add_argument("--out", required=True, help="Output directory for scene_lod*.ply, lods_report.json & lods_comparison.png")
+    plod.add_argument("--images", default=None, help="Optional original photo directory for real-image multi-view fine-tuning (if omitted, uses teacher self-distillation)")
+    plod.add_argument("--levels", default="auto", help="LOD targets: 'auto', '800k,250k,80k,25k', '25%%,10%%,3%%,1%%', or 'med=250k:sh2,tiny=25k:sh0'")
+    plod.add_argument("--steps", type=int, default=0, help="Fine-tuning steps per tier (0 = auto-scaled by density & hardware)")
+    plod.add_argument("--sh-degree", type=int, default=None, choices=(0, 1, 2, 3), help="Optional global SH degree override for all exported LOD PLYs")
+    plod.add_argument("--surface-mode", default="3dgs", choices=("3dgs", "2dgs"))
+    plod.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
+    plod.add_argument("--backend", default="auto", choices=("auto", "torch_tile", "gsplat"))
+    plod.add_argument("--holdout-every", type=int, default=0, help="Exclude every Nth view from LOD training for honest held-out PSNR evaluation")
+    plod.add_argument("--holdout-offset", type=int, default=0)
+    plod.add_argument("--use-exposure", action="store_true", help="Enable masked per-view exposure adaptation during outdoor LOD fine-tuning")
+    plod.add_argument("--no-manifold-lock", action="store_true", help="Disable Surface-Manifold one-sided anchor lock during LOD fine-tuning")
+    plod.add_argument("--transient-robust", action="store_true", help="Enable transient occluder robust downweighting during LOD fine-tuning (default: OFF so post-prune holes fix at 100%% weight)")
+    plod.add_argument("--seed", type=int, default=42)
+    plod.set_defaults(func=cmd_export_lods)
 
     pmesh = sub.add_parser("extract-mesh", help="Extract Isaac Sim RTX LiDAR & PhysX Collision meshes from 2DGS/3DGS via TSDF Fusion")
     pmesh.add_argument("--ply", required=True, help="Path to reconstructed scene.ply")

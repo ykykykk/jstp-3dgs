@@ -29,12 +29,20 @@ from .renderer import (
     render_gaussians_batch,
     render_gaussians_tiled,
 )
+from .lod_export import (
+    LodSpec,
+    compute_gaussian_importance,
+    export_trained_ply_lods,
+    parse_lod_specs,
+    select_pruned_indices,
+)
 from .trainer import ConsolidationReport, SceneTrainer
 
 __all__ = [
     "BatchRenderOutput",
     "C0",
     "ConsolidationReport",
+    "LodSpec",
     "RenderOutput",
     "SceneTrainer",
     "SpatialBlockEngine",
@@ -44,11 +52,14 @@ __all__ = [
     "check_gsplat_parity",
     "compute_batch_loss",
     "compute_binomial_relocation_state",
+    "compute_gaussian_importance",
     "compute_view_loss",
     "concat_context_gaussians",
     "eval_sh",
+    "export_trained_ply_lods",
     "get_backend_diagnostics",
     "inject_mcmc_position_noise",
+    "parse_lod_specs",
     "photometric_loss",
     "photometric_loss_batch",
     "preserve_adam_after_adc",
@@ -58,5 +69,6 @@ __all__ = [
     "render_gaussians_tiled",
     "reset_adam_rows",
     "residual_guided_surfel_reseed",
+    "select_pruned_indices",
     "track_reprojection_anchor_loss",
 ]

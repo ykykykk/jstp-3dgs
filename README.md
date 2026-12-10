@@ -16,8 +16,9 @@
 - **Stage 4（`GPU-Direct-TSDF`：纯 PyTorch GPU 稀疏哈希 TSDF + 对偶 Surface Nets，`mesh/gpu_tsdf.py` / `mesh/tsdf_mesh.py`）**：
   - 24 GB 显存直接全量驻留最高 `18M` 高斯加速深度渲染，GPU 紧致 `2³` 稀疏块 64-bit 哈希 TSDF 融合 + Dual Surface Nets + GPU 浮空碎块剔除 + Taubin 保体积平滑，零依赖导出原生 OpenUSD（`scene_isaac.usda` / `mesh_lidar.usda` / `mesh_collision.usda`）；
   - 全自动形态与几何健康诊断（`diagnostics.json` + 垂直剖面图 `preview_cross_section.png` + 自由空气近景低仰角视图 `preview_low_oblique.png`），定量报告悬浮率 `freespace_floater_pct`、平面法向贴合中位角 `planar_normal_align_deg_p50`、多尺度跨度 `scale_p90_over_p10` 与椭圆各向异性分布。
-- **零降采样原生全分辨率架构（硬性默认） & SuperSplat 开箱即用导出**：
-  - `standard / ultra / high_density / mega / giga` 预设全线默认 `image_width=0, image_height=0, coarse_warmup_frac=0.0`；超大原图自动主点平移 `K_crop` 1:1 裁切监督（24 GB GPU 上 `3×3` `5.2MP` 原生块）；自动导出正向清洗 `scene.ply` + `scene.compressed.ply` 与多尺度 ArUco 真米制标定。
+- **零降采样原生全分辨率架构（硬性默认） & 原生多级精度训练型 PLY 导出（`train/lod_export.py`）**：
+  - `standard / ultra / high_density / mega / giga` 预设全线默认 `image_width=0, image_height=0, coarse_warmup_frac=0.0`；超大原图自动主点平移 `K_crop` 1:1 裁切监督（24 GB GPU 上 `3×3` `5.2MP` 原生块）；自动导出正向清洗原生 `scene.ply` 与多尺度 ArUco 真米制标定；
+  - **训练型原生多级精度 `.ply` 金字塔（`export-lods` / `reconstruct --export-lods`，仅输出标准二进制 `.ply`，不依赖外部压缩容器格式）**：面向“极小体积/极低点数但仍要高画质”场景，按「多视角透射率覆盖 $W_{v,i}$ + 精确 Hutchinson 去透明度雅可比敏感度 $S_{v,i}$ 联合评分 → 3D 空间防空洞骨架 + 全局 Top-K 选点 → 尺度感知切面膨胀 → 渐进级联（单跳 `≤3.5×`）→ 表面流形单侧锁定 + 严格 fp32 数值稳定 SSIM 多视角重训练 + 零浪费死点回收」自动导出 `lods/scene_lod1_high.ply` ～ `scene_lod4_tiny.ply`（支持原图多视角精调与无原图 Teacher-Student 自蒸馏双模式），并生成 `lods_report.json` 与 `lods_comparison.png`。
 
 > **项目定位说明**：`jstp_3dgs` 属于作者个人项目系列前缀；本仓库本质是一套**纯多视角几何 SfM + GPU PatchMatch MVS + 表面流形潜空间 SDF 3DGS/2DGS + GPU Surface Nets / OpenUSD** 工程管线（`core/jstp_priors.py` 中保留了 5 个轻量级几何与梯度启发式先验），不依赖任何外部预训练 3D 模型权重。
 
@@ -47,7 +48,17 @@
 | **Mip-NeRF 360 Bicycle** | 194 (`1200×800`) | 3DGS (`ultra`) | 中位旋转误差 `0.045°` · 焦距误差 `-0.02%` | `23.78 dB` | `7.1 GB` (T4) | — |
 | **Mill-19 Rubble 航拍** | 1,678 (`1200×900`) | `CCR-SfM` + 2DGS (`giga`) | `1,678/1,678` · ATE `0.003%` / `0.037°` · `0.386 px` | `20.53 dB`（7.15M 高斯） | `4.7 GB` (3090) | `1,200,000` 面 · `98.92%` / `0.358%` |
 | **实拍手持办公室 (`office.mp4`)** | 192 (`960×540`) | `v3.0` (`ultra`) | `192/192` 全闭环 · CCR `57.4s` · BA `0.379 px` | **`26.25 dB`**（训练 **`28.23`**） | `4.7 GB` (3090) | `599,999` 面 (`33.5s`) · `83.60%` / `0.363%` |
-| **DJI Zenmuse P1 45MP 航拍** | 503 (**原生 `8192×5460`**) | **`v4.0.1` (`high_density`, 4 块原生 1:1 流形+潜空间 SDF)** | **`492/503`** · BA **`0.750 px`** (`0.091 px@1K`) · PatchMatch **`16.70M`** 点 · 全局 MVS 曝光零接缝 | **原始 `21.41 dB`**（训练 **`21.67 dB`**，单视图最高 **`23.65 dB`**，`+0.53 dB` vs `v3.2`，`0.00 dB` 漂移） | `11.7 GB` (3090) | **`14,193,135`** 零浮空 3DGS（**`0.014%` 浮空** · 剖面厚度 `1.43%` 航高 · `830 MB` `scene.compressed.ply`）· `599,999` 流形面 (`46.7 s`, `outward_nrm=0.928`, **`99.74%`** / `0.169%`) |
+| **DJI Zenmuse P1 45MP 航拍** | 503 (**原生 `8192×5460`**) | **`v4.0.1` (`high_density`, 4 块原生 1:1 流形+潜空间 SDF)** | **`492/503`** · BA **`0.750 px`** (`0.091 px@1K`) · PatchMatch **`16.70M`** 点 · 全局 MVS 曝光零接缝 | **原始 `21.41 dB`**（训练 **`21.67 dB`**，单视图最高 **`23.65 dB`**，`+0.53 dB` vs `v3.2`，`0.00 dB` 漂移） | `11.7 GB` (3090) | **`14,193,135`** 零浮空 3DGS（**`0.014%` 浮空** · 剖面厚度 `1.43%` 航高 · 原生多级 PLY `473→5.0 MB`）· `599,999` 流形面 (`46.7 s`, `outward_nrm=0.928`, **`99.74%`** / `0.169%`) |
+
+### 3. 原生多级精度训练型 `.ply` 实测（纯标准 3DGS `.ply`，非压缩容器）
+
+| 场景 | 档位 | 高斯点数（压缩倍） | SH 阶数 | 原生 `.ply` 大小（体积倍） | 留出 PSNR（原始） | 自由空间浮空率 / 死点率 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **Mip-NeRF 360 Garden** (`772.7 MB` / `3.27M`) | `lod1_high` | `980,146` (`3.3×`) | `SH3` | **`231.82 MB`** (`3.3×`) | **`25.16 dB`** (训 `26.36`) | `0.033%` / `0.0%` |
+| **Mip-NeRF 360 Garden** | `lod2_medium` | `326,715` (`10.0×`) | `SH2` | **`51.10 MB`** (`15.1×`) | **`24.49 dB`** (训 `25.45`) | `0.017%` / `0.0%` |
+| **Mip-NeRF 360 Garden** | `lod3_low` | `98,015` (`33.3×`) | `SH1` | **`9.72 MB`** (`79.5×`) | **`23.36 dB`** (训 `24.02`) | `0.014%` / `0.0%` |
+| **Mip-NeRF 360 Garden** | **`lod4_tiny`** | **`32,672` (`100×`)** | `SH1` | **`3.24 MB` (`238.4×`)** | **`22.39 dB`**（对比直接剪枝 `14.24 dB` **`+8.15 dB`**） | `0.021%` / `0.01%` |
+| **DJI P1 45MP 航拍** (`3.36 GB` / `14.19M`) | `lod1_high` → **`lod4_tiny`** | `2.0M` → `600k` → `180k` → **`50k` (`284×`)** | `SH3→1` | `473` → `93.8` → `17.9` → **`4.96 MB` (`676.8×`)** | `20.06` → `19.72` → `19.29` → **`18.98 dB`**（单卡 3090 零 OOM） | 死点率 **`0.0%`** |
 
 ---
 
@@ -94,13 +105,14 @@ train/               # visibility_carving (MvsDepthBank + 自由空间射线惩�
                      # direct_surfel (DirectSurfel 回退 + 圆形保边 ResidualReseed),
                      # renderer (gsplat_2dgs_packed + 3DGS + 15-ch 可分离 SSIM), renderer_torch (CPU 兜底),
                      # losses (巨块尺度屏障 + 独立高光 SH3 轻正则), growth (各向异性分裂 + 门控高光层生成 + 零浪费微尘回收),
-                     # trainer (SurfaceManifold + LatentSDF 交替精炼 + SelectiveAdam), block_engine (全局 MVS 曝光标定 + 蛇形 HaloSync)
+                     # trainer (SurfaceManifold + LatentSDF 交替精炼 + SelectiveAdam), block_engine (全局 MVS 曝光标定 + 蛇形 HaloSync),
+                     # lod_export (原生多级精度训练型 PLY 导出：渲染重要性+Hutchinson 敏感度+空间骨架+流形锁定重训练)
 mesh/                # gpu_tsdf (GPU 稀疏哈希 TSDF + Dual Surface Nets + GPU 碎块/Taubin/预聚类),
                      # tsdf_mesh (18M 全驻留 GPU 多视角滤波 + Embree LiDAR 验收), isaac_usd (零依赖 .usda 导出)
 eval/                # heldout_align (早停位姿对齐), diagnostics (形态各向异性/平面法向贴合/垂直剖面/近景自由空气诊断), pose_eval
 viewer.py            # 本地交互式 viser 查看器 + 360° 环绕视频 (render-orbit)
 cli.py               # 统一 CLI 入口
-tests/               # 8 个测试套件（38 项数学、CCR-SfM、PatchMatch MVS、自由空间雕刻、多尺度各向异性、表面流形潜空间 SDF、独立高光层、GPU Surface Nets、ArUco 不变量）+ runner.py
+tests/               # 9 个测试套件（41 项数学、CCR-SfM、PatchMatch MVS、自由空间雕刻、多尺度各向异性、表面流形潜空间 SDF、独立高光层、多级训练型 PLY、GPU Surface Nets、ArUco 不变量）+ runner.py
 ```
 
 ---
@@ -108,7 +120,7 @@ tests/               # 8 个测试套件（38 项数学、CCR-SfM、PatchMatch M
 ## 常用命令
 
 ```powershell
-# 1. 全量 38 项不变量校验（支持 --device cuda / cpu / --fast / --only）
+# 1. 全量 41 项不变量校验（支持 --device cuda / cpu / --fast / --only）
 python -m jstp_3dgs verify --device cuda
 
 # 2. 环境与光栅化后端诊断
@@ -120,7 +132,7 @@ python -m jstp_3dgs reconstruct `
   --out "results/garden_v40" `
   --preset ultra --surface-mode 3dgs --device cuda --holdout-every 8 --extract-mesh --no-render-orbit
 
-# 3b. 45MP 大规模航拍自动多块千万级高密度重建（原生零降采样 + 抗锯齿 3DGS + 自动导出正向 scene.ply 与 scene.compressed.ply）
+# 3b. 45MP 大规模航拍自动多块千万级高密度重建（原生零降采样 + 抗锯齿 3DGS + 自动导出正向 scene.ply 与多级精度原生 lods/scene_lod*.ply）
 python -m jstp_3dgs reconstruct `
   --images "path/to/dji_p1_45mp_photos" `
   --out "results/dji_high_density" `
@@ -144,7 +156,18 @@ python -m jstp_3dgs reconstruct `
 #   --auto-aruco                         # 自动检测 ArUco 标定板并输出 scene_metric.ply + 对齐网格与视频
 #   --aruco-config markers.json          # 自定义标定板尺寸/原点/平面配置
 #   --refine-poses                       # Stage 3 前 25% 步数带轨迹锚点微调位姿（默认几何锁定）
+#   --[no-]export-lods                   # 导出训练型原生多级精度 .ply 至 <out>/lods/（生产预设默认 ON，仅标准 .ply）
+#   --lod-levels "auto"                  # 自定义多级点数/比例/SH（如 "800k,250k,80k,25k"、"25%,10%,3%,1%" 或 "low=80k:sh1,tiny=25k:sh0"）
+#   --lod-steps 0                        # 每级微调步数（默认 0 自动按密度与硬件缩放）
+#   --[no-]export-compressed-ply         # 可选额外导出旧版 .compressed.ply（默认 OFF，仅原生 .ply）
 #   --stop-after-stage2                  # 仅执行 Stage 1+2 相机对齐并输出 transforms.json
+
+# 3c. 对已有 scene.ply 独立导出训练型原生多级精度 .ply（省略 --images 时自动启用 Teacher 自蒸馏）
+python -m jstp_3dgs export-lods `
+  --ply results/garden_v40/scene.ply `
+  --transforms results/garden_v40/transforms.json `
+  --images datasets/mipnerf360_garden_images4 `
+  --out results/garden_v40/lods --levels auto --surface-mode 3dgs --holdout-every 8 --device cuda
 
 # 4. 独立提取 Isaac Sim RTX LiDAR + PhysX Collision 网格与 scene_isaac.usda
 python -m jstp_3dgs extract-mesh `

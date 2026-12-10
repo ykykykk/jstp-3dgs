@@ -927,26 +927,30 @@ def _ssim_kernels_1d(window_size: int, channels: int, device: torch.device) -> t
 
 
 def ssim_score_batch(pred_bhwc: Tensor, target_bhwc: Tensor, window_size: int = 11) -> Tensor:
-    """Fast batched separable Gaussian SSIM map [B, H, W] (single 15-ch grouped pass, ~4x faster on 45MP tiles)."""
-    x = pred_bhwc.permute(0, 3, 1, 2).float()
-    y = target_bhwc.permute(0, 3, 1, 2).float()
-    c = x.size(1)
+    """Fast numerically exact fp32 separable Gaussian SSIM map [B, H, W] (immune to bf16 ex2-mu^2 cancellation)."""
+    b, h, w, c = pred_bhwc.shape
     pad = window_size // 2
-    # Pack [x, y, x^2, y^2, x*y] into 5*c channels so all 5 blurs execute in just 2 separable 1D convs
-    packed = torch.cat((x, y, x * x, y * y, x * y), dim=1)
-    c5 = packed.size(1)
-    kh, kv = _ssim_kernels_1d(window_size, c5, x.device)
-    blur = F.conv2d(F.conv2d(packed, kh, padding=(0, pad), groups=c5), kv, padding=(pad, 0), groups=c5)
-    mu_x, mu_y, ex2, ey2, exy = blur.split(c, dim=1)
-    mu_x2, mu_y2, mu_xy = mu_x * mu_x, mu_y * mu_y, mu_x * mu_y
-    sig_x2 = ex2 - mu_x2
-    sig_y2 = ey2 - mu_y2
-    sig_xy = exy - mu_xy
+    # Strictly force fp32: bfloat16's 7-bit mantissa causes catastrophic cancellation in ex2 - mu_x^2 on smooth
+    # surfaces (rounding error ~2e-3 > C2=9e-4), which can flip denominator sign and explode gradients!
+    # Reshaping [B, 5*C, H, W] -> [B*5*C, 1, H, W] avoids slow cuDNN grouped-conv paths (~2.6x faster in fp32).
+    with torch.amp.autocast(device_type=pred_bhwc.device.type, enabled=False):
+        x = pred_bhwc.permute(0, 3, 1, 2).float()
+        y = target_bhwc.permute(0, 3, 1, 2).float()
+        packed = torch.cat((x, y, x * x, y * y, x * y), dim=1)
+        c5 = packed.size(1)
+        kh1, kv1 = _ssim_kernels_1d(window_size, 1, x.device)
+        p_1ch = packed.reshape(b * c5, 1, h, w)
+        blur = F.conv2d(F.conv2d(p_1ch, kh1, padding=(0, pad)), kv1, padding=(pad, 0)).view(b, c5, h, w)
+        mu_x, mu_y, ex2, ey2, exy = blur.split(c, dim=1)
+        mu_x2, mu_y2, mu_xy = mu_x * mu_x, mu_y * mu_y, mu_x * mu_y
+        sig_x2 = (ex2 - mu_x2).clamp_min(0.0)
+        sig_y2 = (ey2 - mu_y2).clamp_min(0.0)
+        sig_xy = exy - mu_xy
 
-    c1, c2 = 0.01 ** 2, 0.03 ** 2
-    num = (2.0 * mu_xy + c1) * (2.0 * sig_xy + c2)
-    den = (mu_x2 + mu_y2 + c1) * (sig_x2 + sig_y2 + c2).clamp_min(1e-8)
-    return (num / den).mean(dim=1)  # [B, H, W]
+        c1, c2 = 0.01 ** 2, 0.03 ** 2
+        num = (2.0 * mu_xy + c1) * (2.0 * sig_xy + c2)
+        den = (mu_x2 + mu_y2 + c1) * (sig_x2 + sig_y2 + c2).clamp_min(1e-8)
+        return (num / den).mean(dim=1)  # [B, H, W]
 
 
 def ssim_score(pred_hwc: Tensor, target_hwc: Tensor, window_size: int = 11) -> Tensor:
