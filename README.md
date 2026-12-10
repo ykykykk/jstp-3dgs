@@ -187,6 +187,21 @@ python -m jstp_3dgs eval-poses --pred results/garden_run/transforms.json --ref-c
 python -m jstp_3dgs render-orbit --ply results/garden_run/scene.ply --transforms results/garden_run/transforms.json --out results/garden_run/orbit.mp4
 ```
 
+---
+
+## AI Agent Skills（`.agents/skills/`）
+
+本仓库已在 [`.agents/skills/`](./.agents/skills/) 下将全部核心能力封装为标准 **Agent Skills**，支持 Antigravity、Cursor、Codex、Claude Code 等 AI Agent 自动发现与按需加载，直接用自然语言指挥 AI 操作整个重建与交付管线：
+
+| Skill | 对应命令 / 能力 | 适用任务 |
+| :--- | :--- | :--- |
+| [`reconstruct-3dgs`](./.agents/skills/reconstruct-3dgs/SKILL.md) | `reconstruct` + 基准拉取 / Colab 打包 | 零 COLMAP 端到端重建（手持环拍 / 45MP 航拍 / 外部点云初始化 / 断点续跑 / Stage 1–2 对齐） |
+| [`export-3dgs-lods`](./.agents/skills/export-3dgs-lods/SKILL.md) | `export-lods` | 训练型原生多级精度 `.ply` 金字塔导出（原图 Nyquist 金字塔精调 / 无原图 Teacher 自蒸馏） |
+| [`extract-isaac-mesh`](./.agents/skills/extract-isaac-mesh/SKILL.md) | `extract-mesh` | GPU-Direct-TSDF 提取 Isaac Sim RTX LiDAR 与 PhysX 碰撞网格及 `.usda` 场景 |
+| [`calibrate-aruco-metric`](./.agents/skills/calibrate-aruco-metric/SKILL.md) | `generate-aruco-sheet`, `calibrate-aruco` | 生成 300-DPI 可打印 ArUco 标定纸与真实米制 Sim(3) / 重力正向 / Wigner-D SH 旋转标定 |
+| [`diagnose-and-verify-3dgs`](./.agents/skills/diagnose-and-verify-3dgs/SKILL.md) | `doctor`, `verify`, `diagnose`, `eval-poses`, `inspect-ply` | 环境自检、41 项不变量校验、浮空/贴合/留出诊断、COLMAP 离线位姿评测与 PLY 快速体检 |
+| [`preview-and-render-3dgs`](./.agents/skills/preview-and-render-3dgs/SKILL.md) | `render-orbit`, `view` | 离线 360° 环绕 / 轨迹巡检视频渲染与实时交互式 `viser` GPU 查看器 |
+
 ## License
 
 MIT License — 详见 [LICENSE](LICENSE)。
