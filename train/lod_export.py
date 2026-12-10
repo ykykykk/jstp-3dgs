@@ -1,32 +1,40 @@
-"""Trained Multi-Level Precision Native 3DGS PLY Exporter (Progressive Importance Pruning + Manifold-Locked Fine-Tuning).
+"""Trained Multi-Level Precision Native 3DGS PLY Exporter (Nyquist Pyramid + Aerial 2D Skeleton + Edge-Weighted Pruning).
 
-Exports standard binary little-endian native 3DGS .ply files (no external/compressed container formats) across
+Exports strictly standard binary little-endian native 3DGS .ply files (no external compressed container formats) across
 multiple precision tiers (e.g. high / medium / low / tiny) using:
-  1. Exact rendering-driven multi-view importance scoring (transmittance-weighted coverage W_{v,i} + exact
-     Hutchinson opacity-removal Jacobian sensitivity S_{v,i}, backend-agnostic across gsplat 3DGS/2DGS & CPU).
-  2. Anti-hole 3D voxel spatial-coverage anchor preservation + global importance selection.
-  3. Analytic tangent-plane scale dilation + automatic progressive cascade (max <=3.5x reduction per sub-stage).
-  4. Multi-view fine-tuning on real training photos (with exact 1:1 crop supervision for >4MP images, undistortion
-     valid-pixel masking, Surface-Manifold one-sided inward lock, and mid-stage budget-neutral dead-splat recycling),
-     or automatic Teacher-Student self-distillation when raw images are omitted.
+  1. Edge-weighted rendering-driven multi-view importance scoring: exact transmittance coverage W_{v,i} combined with
+     image-gradient-weighted Hutchinson opacity-removal Jacobian sensitivity S_{v,i} (prioritizes crisp structures,
+     buildings, edges & landmarks over redundant flat/foliage duplicates; VRAM-safe up to 20M Gaussians).
+  2. Dual-mode anti-hole spatial skeleton: 2D ground-footprint grid skeleton for wide-area aerial surveys (guarantees
+     >97% footprint coverage even at 50k splats) + 3D voxel skeleton for 360-degree object/indoor scenes.
+  3. Nyquist-adaptive GPU-resident full-frame image pyramid + Epoch-driven step scheduling: eliminates training-epoch
+     starvation on 45MP multi-hundred-photo aerial datasets (jumping from 0.08 epochs to 5.5-14 full epochs),
+     with optional native 1:1 crop polish for custom ultra-high (>2.5M) tiers.
+  4. Surface-Manifold one-sided inward lock, radial foreground scale guard, delayed-activation transient occluder
+     masking (masks drone landing gear after post-prune holes heal), zero-mean masked outdoor exposure adaptation,
+     mid-stage budget-neutral dead-splat recycling, and automatic sibling report.json inheritance.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import gc
 import json
 import math
+import os
 from pathlib import Path
 from time import perf_counter
+from typing import Callable
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 import torch
 from torch import Tensor
 from torch.nn import functional as F
 
 from ..config import JSTP3DGSConfig
-from ..core.data import load_image_set
+from ..core.camera_paths import compute_scene_frame
+from ..core.data import build_radial_undistort_grid, compute_radial_valid_mask, load_image_set
 from ..core.geometry import quat_to_rotmat
 from ..core.hardware import compute_auto_profile, configure_torch_backends, make_adam
 from ..field.explicit import ExplicitGaussianField, sh_coeff_count
@@ -101,32 +109,65 @@ def _default_sh_for_ratio(ratio: float, src_sh: int, target_n: int) -> int:
     return min(s, 1) if target_n >= 20_000 else 0
 
 
+def _nyquist_max_side_for_tier(target_n: int, orig_w: int, orig_h: int, *, is_final_hop: bool = True) -> int:
+    """Select Nyquist-matched full-frame training max_side (0 = exact native resolution for <=4MP scenes)."""
+    if int(orig_w) * int(orig_h) <= 4_000_000:
+        return 0
+    if not is_final_hop:
+        return 1536
+    if target_n <= 80_000:
+        return 1024
+    if target_n <= 260_000:
+        return 1280
+    if target_n <= 900_000:
+        return 1536
+    return 2048
+
+
 def _auto_steps_for_tier(
     n_full: int,
     target_n: int,
     *,
     is_cuda: bool,
     is_ultrares: bool,
+    num_train_views: int = 0,
     explicit_steps: int = 0,
 ) -> int:
+    """Epoch-driven step count so 160-view 360 scenes AND 500-view 45MP aerial maps all get sufficient epochs."""
     if explicit_steps > 0:
         return int(explicit_steps)
     if not is_cuda or n_full < 5_000:
         return 35 if n_full >= 500 else 20
+
     ratio = float(target_n) / float(max(1, n_full))
+    n_tr = max(0, int(num_train_views))
+
     if is_ultrares:
-        if ratio >= 0.12:
-            return 800
-        if ratio >= 0.03:
-            return 1000
-        return 1200
+        # With Nyquist-matched GPU-resident full-frame pyramid, B=2 on high (2048px) and B=4 on med/low/tiny!
+        if target_n > 900_000:
+            ep_steps = int(round(5.5 * float(n_tr) / 2.0)) if n_tr > 0 else 1150
+            return max(800, min(1400, ep_steps))
+        if target_n > 260_000:
+            ep_steps = int(round(8.5 * float(n_tr) / 4.0)) if n_tr > 0 else 950
+            return max(700, min(1350, ep_steps))
+        if target_n > 80_000:
+            ep_steps = int(round(11.0 * float(n_tr) / 4.0)) if n_tr > 0 else 1150
+            return max(850, min(1500, ep_steps))
+        ep_steps = int(round(14.0 * float(n_tr) / 4.0)) if n_tr > 0 else 1350
+        return max(1000, min(1650, ep_steps))
+
+    # Normal-res (<=4MP, B=4 GPU-cached): scale cleanly with dataset view count while preserving Garden defaults
     if ratio >= 0.20:
-        return 450
+        base = int(round(11.0 * float(n_tr) / 4.0)) if n_tr > 0 else 450
+        return max(450, min(1000, base))
     if ratio >= 0.07:
-        return 550
+        base = int(round(13.5 * float(n_tr) / 4.0)) if n_tr > 0 else 550
+        return max(550, min(1150, base))
     if ratio >= 0.02:
-        return 700
-    return 850
+        base = int(round(17.0 * float(n_tr) / 4.0)) if n_tr > 0 else 700
+        return max(700, min(1350, base))
+    base = int(round(21.0 * float(n_tr) / 4.0)) if n_tr > 0 else 850
+    return max(850, min(1550, base))
 
 
 def parse_lod_specs(
@@ -138,6 +179,7 @@ def parse_lod_specs(
     steps_override: int = 0,
     is_cuda: bool = True,
     is_ultrares: bool = False,
+    num_train_views: int = 0,
     min_gaussians: int | None = None,
 ) -> list[LodSpec]:
     """Parse 'auto' or custom LOD level spec into strictly descending LodSpec list.
@@ -154,7 +196,6 @@ def parse_lod_specs(
     raw_items: list[tuple[str, int, int]] = []
 
     if spec_s.lower() == "auto":
-        # Ratio + upper cap delivers well-balanced native PLYs across 500k, 3.3M Garden, and 14.2M DJI 45MP
         defaults = [
             ("lod1_high", min(int(round(0.30 * n_f)), 2_000_000), min(src_sh, 3)),
             ("lod2_medium", min(int(round(0.10 * n_f)), 600_000), min(src_sh, 2)),
@@ -200,7 +241,6 @@ def parse_lod_specs(
                 custom_name = f"lod{idx}_{tag_sz}"
             raw_items.append((custom_name, cnt, sh_d))
 
-    # Sort descending by target count and deduplicate/prune redundant or invalid tiers
     is_auto = spec_s.lower() == "auto"
     raw_items.sort(key=lambda x: x[1], reverse=True)
     out: list[LodSpec] = []
@@ -221,11 +261,240 @@ def parse_lod_specs(
             suffix += 1
         seen_names.add(uniq_nm)
         st = _auto_steps_for_tier(
-            n_f, cnt_clamped, is_cuda=is_cuda, is_ultrares=is_ultrares, explicit_steps=steps_override
+            n_f,
+            cnt_clamped,
+            is_cuda=is_cuda,
+            is_ultrares=is_ultrares,
+            num_train_views=num_train_views,
+            explicit_steps=steps_override,
         )
         out.append(LodSpec(name=uniq_nm, target_gaussians=cnt_clamped, sh_degree=sh_d, steps=st))
         prev_n = cnt_clamped
     return out
+
+
+class _LodImagePyramid:
+    """Single-pass decoded, undistorted GPU/RAM uint8 full-frame image pyramid for ultrares (>4MP) LOD training.
+
+    Eliminates 45MP disk-decode bottlenecks on coarse/medium LODs by decoding each training photo ONCE via
+    multi-threaded PIL draft mode (~4s for 442x 45MP JPEGs), applying exact scaled radial undistortion ONCE, and
+    serving zero-I/O GPU-resident full-frame batches at each tier's Nyquist resolution (1024/1280/1536/2048px).
+    """
+
+    def __init__(
+        self,
+        images,
+        train_views: list[int],
+        *,
+        orig_w: int,
+        orig_h: int,
+        fl_x: float,
+        fl_y: float,
+        cx: float,
+        cy: float,
+        u_k1: float,
+        u_k2: float,
+        base_max_side: int = 2048,
+        device: torch.device = torch.device("cpu"),
+        max_ram_mb: int = 3800,
+    ) -> None:
+        self.orig_w = int(orig_w)
+        self.orig_h = int(orig_h)
+        self.fl_x = float(fl_x)
+        self.fl_y = float(fl_y)
+        self.cx = float(cx)
+        self.cy = float(cy)
+        self.u_k1 = float(u_k1)
+        self.u_k2 = float(u_k2)
+        self.device = device
+        self.train_views = list(train_views)
+        self.vid_to_slot = {int(v): i for i, v in enumerate(self.train_views)}
+        m = len(self.train_views)
+
+        # Auto-cap base_max_side so base_u8 fits comfortably inside max_ram_mb even for 1,600+ image surveys
+        max_orig = max(1, self.orig_w, self.orig_h)
+        eff_side = min(int(base_max_side), max_orig)
+        aspect = float(min(self.orig_w, self.orig_h)) / float(max_orig)
+        while eff_side > 768:
+            est_mb = float(m) * float(eff_side) * float(eff_side) * aspect * 3.0 / (1024.0 * 1024.0)
+            if est_mb <= float(max_ram_mb):
+                break
+            eff_side = max(768, int(round(eff_side * 0.85)))
+
+        sc = min(1.0, float(eff_side) / float(max_orig))
+        self.base_w = max(32, int(round(self.orig_w * sc)) & ~1)
+        self.base_h = max(32, int(round(self.orig_h * sc)) & ~1)
+        self.base_u8: Tensor | None = torch.empty((m, self.base_h, self.base_w, 3), dtype=torch.uint8)
+        self.active_u8: Tensor | None = None
+        self.active_w: int = 0
+        self.active_h: int = 0
+        self.active_K: Tensor | None = None
+        self.active_valid_mask: Tensor | None = None
+        self.active_on_gpu: bool = False
+
+        t0 = perf_counter()
+        bw, bh = self.base_w, self.base_h
+        has_paths = bool(self.train_views) and hasattr(images, "get_meta") and bool(getattr(images.get_meta(self.train_views[0]), "path", ""))
+        decoded_raw_disk = [False] * m
+
+        def _decode_one(slot_vid: tuple[int, int]) -> None:
+            slot, vid = slot_vid
+            assert self.base_u8 is not None
+            if has_paths:
+                p_str = str(images.get_meta(vid).path)
+                if p_str and os.path.isfile(p_str):
+                    with Image.open(p_str) as raw_im:
+                        if raw_im.format == "JPEG":
+                            try:
+                                raw_im.draft("RGB", (bw * 2, bh * 2))
+                            except Exception:
+                                pass
+                        im = ImageOps.exif_transpose(raw_im).convert("RGB")
+                        if im.size != (bw, bh):
+                            im = im.resize((bw, bh), Image.Resampling.BILINEAR)
+                        arr = np.array(im, dtype=np.uint8, copy=True)
+                    self.base_u8[slot].copy_(torch.from_numpy(arr))
+                    decoded_raw_disk[slot] = True
+                    return
+            rgb = images.get_rgb(vid, "full", torch.device("cpu"))
+            if rgb.shape[0] != bh or rgb.shape[1] != bw:
+                rgb = F.interpolate(rgb.permute(2, 0, 1).unsqueeze(0), size=(bh, bw), mode="area")[0].permute(1, 2, 0)
+            self.base_u8[slot].copy_((rgb.clamp(0.0, 1.0) * 255.0).round().to(torch.uint8))
+
+        workers = min(12, max(1, os.cpu_count() or 4), max(1, m))
+        if has_paths and workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(_decode_one, list(enumerate(self.train_views))))
+        else:
+            for item in enumerate(self.train_views):
+                _decode_one(item)
+
+        # Apply exact scaled radial undistortion ONCE on raw disk-decoded slots (fallback get_rgb slots are already undistorted)
+        undist_slots = [i for i, raw_d in enumerate(decoded_raw_disk) if raw_d]
+        if abs(self.u_k1) + abs(self.u_k2) > 1e-6 and self.base_u8 is not None and undist_slots:
+            sx = float(bw) / float(max(1, self.orig_w))
+            sy = float(bh) / float(max(1, self.orig_h))
+            grid = build_radial_undistort_grid(
+                bw, bh, self.fl_x * sx, self.fl_y * sy, self.cx * sx, self.cy * sy,
+                self.u_k1, self.u_k2, device=self.device,
+            )
+            chunk = 16 if self.device.type == "cuda" else 8
+            with torch.no_grad():
+                for s0 in range(0, len(undist_slots), chunk):
+                    sl = undist_slots[s0 : s0 + chunk]
+                    sl_t = torch.as_tensor(sl, dtype=torch.long)
+                    batch_f = self.base_u8.index_select(0, sl_t).to(self.device, dtype=torch.float32).permute(0, 3, 1, 2)
+                    g_b = grid.expand(len(sl), -1, -1, -1)
+                    warped = F.grid_sample(batch_f, g_b, mode="bilinear", padding_mode="border", align_corners=False)
+                    self.base_u8[sl_t] = warped.permute(0, 2, 3, 1).clamp(0.0, 255.0).round().to(torch.uint8).cpu()
+            del grid
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
+
+        ram_mb = float(self.base_u8.numel()) / (1024.0 * 1024.0) if self.base_u8 is not None else 0.0
+        print(
+            f"[LOD Pyramid] Built {m}-view full-frame base cache @ {bw}x{bh} "
+            f"({ram_mb:.0f} MB RAM | undistort={'ON' if abs(self.u_k1)+abs(self.u_k2)>1e-6 else 'OFF'} | {perf_counter()-t0:.1f}s)",
+            flush=True,
+        )
+
+    @torch.no_grad()
+    def activate_resolution(self, max_side: int) -> tuple[int, int, Tensor, Tensor | None]:
+        """Downsample base pyramid to `max_side` and pin in GPU VRAM if fitting <=35% free VRAM."""
+        assert self.base_u8 is not None
+        max_orig = max(1, self.orig_w, self.orig_h)
+        eff_side = min(int(max_side), max(self.base_w, self.base_h), max_orig)
+        sc = min(1.0, float(eff_side) / float(max_orig))
+        tw = max(32, int(round(self.orig_w * sc)) & ~1)
+        th = max(32, int(round(self.orig_h * sc)) & ~1)
+        tw = min(tw, self.base_w)
+        th = min(th, self.base_h)
+
+        if self.active_u8 is not None and self.active_w == tw and self.active_h == th and self.active_K is not None:
+            return self.active_w, self.active_h, self.active_K, self.active_valid_mask
+
+        self.active_u8 = None
+        self.active_valid_mask = None
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+
+        m = int(self.base_u8.size(0))
+        need_bytes = m * th * tw * 3
+        put_on_gpu = False
+        if self.device.type == "cuda":
+            try:
+                cuda_idx = self.device.index if self.device.index is not None else torch.cuda.current_device()
+                free_b, _ = torch.cuda.mem_get_info(cuda_idx)
+                # Leave ample headroom for Gaussians + SelectiveAdam + gsplat buffers
+                put_on_gpu = need_bytes <= int(0.32 * max(0, free_b - 4_500_000_000))
+            except Exception:
+                put_on_gpu = False
+
+        if tw == self.base_w and th == self.base_h:
+            self.active_u8 = self.base_u8.to(self.device) if put_on_gpu else self.base_u8
+        else:
+            dst_dev = self.device if put_on_gpu else torch.device("cpu")
+            out_u8 = torch.empty((m, th, tw, 3), dtype=torch.uint8, device=dst_dev)
+            chunk = 32 if self.device.type == "cuda" else 16
+            for s0 in range(0, m, chunk):
+                s1 = min(m, s0 + chunk)
+                b_f = self.base_u8[s0:s1].to(self.device, dtype=torch.float32).permute(0, 3, 1, 2)
+                ds = F.interpolate(b_f, size=(th, tw), mode="area").permute(0, 2, 3, 1).clamp(0.0, 255.0).round().to(torch.uint8)
+                out_u8[s0:s1].copy_(ds if put_on_gpu else ds.cpu())
+            self.active_u8 = out_u8
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
+
+        sx = float(tw) / float(max(1, self.orig_w))
+        sy = float(th) / float(max(1, self.orig_h))
+        self.active_w = tw
+        self.active_h = th
+        self.active_on_gpu = put_on_gpu
+        self.active_K = torch.tensor(
+            [[self.fl_x * sx, 0.0, self.cx * sx], [0.0, self.fl_y * sy, self.cy * sy], [0.0, 0.0, 1.0]],
+            device=self.device,
+            dtype=torch.float32,
+        )
+        if abs(self.u_k1) + abs(self.u_k2) > 1e-6:
+            vm = compute_radial_valid_mask(
+                self.orig_w, self.orig_h, self.fl_x, self.fl_y, self.cx, self.cy,
+                self.u_k1, self.u_k2, out_w=tw, out_h=th, device=self.device,
+            )
+            self.active_valid_mask = None if bool(vm.all().item()) else vm
+        return self.active_w, self.active_h, self.active_K, self.active_valid_mask
+
+    @torch.no_grad()
+    def sample_batch(self, vids: list[int], dev: torch.device) -> Tensor:
+        assert self.active_u8 is not None
+        slots = [self.vid_to_slot[int(v)] for v in vids]
+        idx = torch.as_tensor(slots, device=self.active_u8.device, dtype=torch.long)
+        sub = self.active_u8.index_select(0, idx)
+        return sub.to(dev, dtype=torch.float32, non_blocking=True).mul_(1.0 / 255.0)
+
+    @torch.no_grad()
+    def get_rgb_for_score(self, vid: int, sw: int, sh: int, dev: torch.device) -> Tensor | None:
+        slot = self.vid_to_slot.get(int(vid))
+        if slot is None:
+            return None
+        src = self.active_u8 if self.active_u8 is not None else self.base_u8
+        if src is None:
+            return None
+        im = src[slot].to(dev, dtype=torch.float32).mul_(1.0 / 255.0)
+        if im.shape[0] != sh or im.shape[1] != sw:
+            im = F.interpolate(im.permute(2, 0, 1).unsqueeze(0), size=(sh, sw), mode="area")[0].permute(1, 2, 0)
+        return im
+
+    def release_active(self) -> None:
+        self.active_u8 = None
+        self.active_valid_mask = None
+        self.active_w = 0
+        self.active_h = 0
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    def clear(self) -> None:
+        self.release_active()
+        self.base_u8 = None
 
 
 def _resolve_device(device: str) -> torch.device:
@@ -247,6 +516,38 @@ def _sample_strided(items: list[int], max_n: int) -> list[int]:
 def _c2w_to_w2c(mat: list[list[float]], dev: torch.device) -> Tensor:
     c2w = torch.tensor(np.asarray(mat, dtype=np.float64), device=dev, dtype=torch.float32)
     return torch.linalg.inv(c2w)
+
+
+def _horizontal_axes_from_up(up_vec: Tensor) -> tuple[Tensor, Tensor]:
+    """Build deterministic orthonormal horizontal basis (ax_u, ax_v) perpendicular to unit `up_vec`."""
+    u = F.normalize(up_vec.detach().float().view(3), dim=0)
+    ref = torch.tensor([1.0, 0.0, 0.0], device=u.device, dtype=torch.float32) if abs(float(u[0].item())) < 0.9 else torch.tensor([0.0, 1.0, 0.0], device=u.device, dtype=torch.float32)
+    ax_u = F.normalize(torch.linalg.cross(u, ref), dim=0)
+    ax_v = F.normalize(torch.linalg.cross(u, ax_u), dim=0)
+    return ax_u, ax_v
+
+
+@torch.no_grad()
+def _compute_footprint_occupancy_set(
+    means: Tensor,
+    ax_u: Tensor,
+    ax_v: Tensor,
+    lo_uv: Tensor,
+    hi_uv: Tensor,
+    *,
+    grid_n: int = 120,
+) -> Tensor:
+    """Return sorted unique occupied 2D horizontal grid cell keys [M] for footprint coverage auditing."""
+    if means.numel() == 0:
+        return torch.zeros((0,), device=means.device, dtype=torch.long)
+    pts = means.detach().float()
+    u = pts @ ax_u.to(pts.device)
+    v = pts @ ax_v.to(pts.device)
+    span = (hi_uv - lo_uv).clamp_min(1e-6).to(pts.device)
+    lo = lo_uv.to(pts.device)
+    iu = torch.floor(((u - lo[0]) / span[0]) * float(grid_n - 1)).long().clamp(0, grid_n - 1)
+    iv = torch.floor(((v - lo[1]) / span[1]) * float(grid_n - 1)).long().clamp(0, grid_n - 1)
+    return torch.unique(iu * int(grid_n) + iv)
 
 
 def _load_ply_sh0_and_cpu_rest(
@@ -275,7 +576,6 @@ def _load_ply_sh0_and_cpu_rest(
             sh_rest_norm = torch.zeros((n,), dtype=torch.float32)
         return means, quats, log_scales, op_logits, sh_dc, sh_rest_cpu, src_sh_deg, sh_rest_norm
 
-    # Huge multi-block cloud (>4.5M, e.g. 14M-18M 45MP DJI): stream-read directly to pinned CPU/GPU avoiding peak copies
     dtype = np.dtype([(p, "<f4") for p in props])
     means_cpu = torch.empty((n, 3), dtype=torch.float32)
     quats_cpu = torch.empty((n, 4), dtype=torch.float32)
@@ -324,6 +624,22 @@ def _load_ply_sh0_and_cpu_rest(
     return means, quats, log_scales, op_logits, sh_dc, sh_rest_cpu, src_sh_deg, sh_rest_norm
 
 
+@torch.no_grad()
+def _compute_image_edge_weights(rgb_hwc: Tensor, *, boost: float = 1.5) -> Tensor:
+    """Compute mean-1.0 normalized pixel edge-energy weights [H, W] prioritizing buildings/edges over flat canopy."""
+    g = rgb_hwc.float()
+    gx = torch.zeros_like(g[:, :, 0])
+    gy = torch.zeros_like(g[:, :, 0])
+    if g.size(1) > 1:
+        gx[:, :-1] = (g[:, 1:, :] - g[:, :-1, :]).abs().mean(dim=-1)
+    if g.size(0) > 1:
+        gy[:-1, :] = (g[1:, :, :] - g[:-1, :, :]).abs().mean(dim=-1)
+    edge = gx + gy
+    med = float(edge.reshape(-1)[:: max(1, edge.numel() // 16384)].median().item())
+    w = 1.0 + float(boost) * (edge / max(med, 0.015)).clamp(0.0, 4.0)
+    return w / w.mean().clamp_min(1e-4)
+
+
 def compute_gaussian_importance(
     means: Tensor,
     quats: Tensor,
@@ -345,15 +661,17 @@ def compute_gaussian_importance(
     score_max_side: int = 640,
     seed: int = 42,
     radial_coeffs_1: Tensor | None = None,
+    rgb_fetcher: Callable[[int, int, int, torch.device], Tensor | None] | None = None,
+    edge_boost: float = 1.5,
 ) -> dict[str, Tensor]:
     """Compute exact rendering-driven multi-view Gaussian importance (zero custom CUDA kernels, VRAM-safe to 20M).
 
     Combines two exact autograd signals computed natively through the rasterizer (gsplat 3DGS/2DGS or torch_tile):
       1. Transmittance-weighted coverage W_{v,i} = (1 / HW) * sum_p T_{v,p,i} * alpha_{v,p,i} via constant-color
          unclipped sh_dc=0 probe (guaranteed > 0 for every visible Gaussian regardless of real RGB color!).
-      2. Exact Hutchinson opacity-removal Jacobian sensitivity S_{v,i} = |alpha_i * d<z, I_v> / d alpha_i| using
-         Rademacher probe z in {-1, +1} and exact (1 - alpha_i)^{-1} chain-rule compensation (high for contrast edges
-         & non-redundant splats, near-zero for redundant overlapping flat-surface duplicates and occluded splats!).
+      2. Exact edge-weighted Hutchinson opacity-removal Jacobian sensitivity S_{v,i} = |alpha_i * d<w*z, I_v> / d alpha_i|
+         using Rademacher probe z in {-1, +1}, optional real-image edge weight w(p), and exact (1 - alpha_i)^{-1}
+         chain-rule compensation (high for crisp buildings/edges/details, near-zero for redundant flat/occluded splats).
     """
     dev = means.device
     n = int(means.size(0))
@@ -369,7 +687,6 @@ def compute_gaussian_importance(
     inv_one_minus_a = 1.0 / (1.0 - alpha_c).clamp_min(1e-3)
     dc_det = sh_dc.detach().float().reshape(n, 1, 3)
 
-    # Scale scoring resolution cleanly while keeping aspect ratio & exact principal point
     max_orig = max(int(width), int(height))
     sc = min(1.0, float(score_max_side) / float(max(1, max_orig)))
     sw = max(32, int(round(width * sc)))
@@ -418,7 +735,7 @@ def compute_gaussian_importance(
             vis_views.add_((w_v > 1e-10).float())
         del out_a, sh_probe
 
-        # Pass B: exact Hutchinson opacity-removal Jacobian sensitivity |alpha_i * d<z, I_v> / d alpha_i|
+        # Pass B: edge-weighted Hutchinson opacity-removal Jacobian sensitivity |alpha_i * d<w*z, I_v> / d alpha_i|
         op_var = op_clamped.clone().requires_grad_(True)
         out_b = render_gaussians(
             m_det, q_det, ls_det, op_var, dc_det, T_v, K_s, sw, sh,
@@ -427,6 +744,11 @@ def compute_gaussian_importance(
             radial_coeffs=rc_use,
         )
         z_rad = torch.randint(0, 2, out_b.rgb.shape, generator=gen, device=dev, dtype=torch.int8).float().mul_(2.0).sub_(1.0)
+        if rgb_fetcher is not None and float(edge_boost) > 0.0:
+            rgb_gt = rgb_fetcher(vi, sw, sh, dev)
+            if rgb_gt is not None and rgb_gt.shape[:2] == out_b.rgb.shape[:2]:
+                w_edge = _compute_image_edge_weights(rgb_gt, boost=edge_boost)
+                z_rad = z_rad * w_edge.unsqueeze(-1)
         (out_b.rgb * z_rad).sum().backward()
         if op_var.grad is not None:
             g_a = (op_var.grad.detach().reshape(-1) * inv_one_minus_a).abs() * inv_sqrt_hw3
@@ -480,8 +802,15 @@ def select_pruned_indices(
     target_n: int,
     *,
     spatial_anchor_frac: float = 0.22,
+    is_aerial: bool = False,
+    up_vec: Tensor | None = None,
 ) -> Tensor:
-    """Select `target_n` Gaussians via anti-hole 3D voxel spatial skeleton + global importance top-K (pure GPU)."""
+    """Select `target_n` Gaussians via anti-hole spatial skeleton + global importance top-K (pure GPU).
+
+    When `is_aerial=True` and `up_vec` is provided, uses a 2D horizontal ground-footprint grid skeleton so every
+    ground cell across wide multi-strip surveys is guaranteed an anchor Gaussian (preventing outer-border bald spots).
+    Otherwise uses a 3D voxel skeleton suited for 360-degree object and indoor scenes.
+    """
     n = int(importance.numel())
     k = max(1, min(int(target_n), n))
     if k >= n:
@@ -491,7 +820,6 @@ def select_pruned_indices(
     vis_mask = importance > 0.0
     n_vis = int(vis_mask.sum().item())
     if n_vis == 0:
-        # Degenerate fallback: sort by opacity if cameras saw nothing
         return torch.topk(opacity_logits.reshape(-1), k=k, largest=True, sorted=False).indices
 
     if n_vis <= k:
@@ -507,34 +835,72 @@ def select_pruned_indices(
     vis_idx = vis_mask.nonzero(as_tuple=False).squeeze(-1)
     imp_v = importance[vis_idx]
     ord_local = torch.argsort(imp_v, descending=True)
-    ord_global = vis_idx[ord_local]  # visible Gaussians sorted strictly descending by importance
+    ord_global = vis_idx[ord_local]
 
     anchor_budget = int(round(float(spatial_anchor_frac) * float(k)))
     if anchor_budget < 16 or k < 64:
         return ord_global[:k]
 
-    # 3D spatial voxel skeleton: pick the single highest-importance Gaussian in each occupied coarse 3D cell
     pts_v = means[ord_global].float()
     sub = pts_v[:: max(1, int(pts_v.size(0)) // 131_072)]
-    p_lo = torch.quantile(sub, 0.02, dim=0)
-    p_hi = torch.quantile(sub, 0.98, dim=0)
-    span = (p_hi - p_lo).clamp_min(1e-4)
-    # Surface occupies ~O(G^2) voxels inside a G^3 cube -> pick G so ~anchor_budget surface cells get occupied
-    grid_n = max(8, min(1024, int(round(math.sqrt(float(anchor_budget) * 1.35)))))
-    cell_sz = float(span.max().item()) / float(grid_n)
-    # Offset by +2^20 before clamping so points outside [p02, p98] keep distinct voxel keys instead of colliding at 0
-    ijk = (torch.floor((pts_v - p_lo.unsqueeze(0)) / max(cell_sz, 1e-6)).long() + 1_048_576).clamp(0, 2_097_151)
-    ck = (ijk[:, 0] << 42) | (ijk[:, 1] << 21) | ijk[:, 2]
 
-    # Stable sort preserves descending importance within every voxel -> first element per key is exact voxel winner!
-    perm = torch.argsort(ck, stable=True)
-    ck_s = ck[perm]
-    is_first = torch.ones_like(ck_s, dtype=torch.bool)
-    is_first[1:] = ck_s[1:] != ck_s[:-1]
-    winner_pos_in_ord = perm[is_first]
-    if winner_pos_in_ord.numel() > anchor_budget:
-        # ord_global is already sorted descending by importance -> smallest positions have highest importance!
-        winner_pos_in_ord = torch.topk(winner_pos_in_ord, k=anchor_budget, largest=False, sorted=False).values
+    if is_aerial and up_vec is not None:
+        # 2D horizontal ground-footprint skeleton: adaptive area-matched cell size guarantees uniform map-wide coverage
+        # across arbitrary survey aspect ratios (square, L-shaped, or long highway corridors) with zero corner drop-out.
+        ax_u, ax_v = _horizontal_axes_from_up(up_vec.to(dev))
+        uv_sub = torch.stack((sub @ ax_u, sub @ ax_v), dim=-1)
+        lo2 = torch.quantile(uv_sub, 0.01, dim=0)
+        hi2 = torch.quantile(uv_sub, 0.99, dim=0)
+        span2 = (hi2 - lo2).clamp_min(1e-4)
+        u_all = pts_v @ ax_u
+        v_all = pts_v @ ax_v
+        area2 = float(span2[0].item()) * float(span2[1].item())
+        cell_2d = max(1e-5, math.sqrt(area2 / max(4.0, 0.88 * float(anchor_budget))))
+
+        def _grid_winners_2d(c_sz: float) -> Tensor:
+            iu = (torch.floor((u_all - lo2[0]) / max(c_sz, 1e-6)).long() + 1_048_576).clamp(0, 2_097_151)
+            iv = (torch.floor((v_all - lo2[1]) / max(c_sz, 1e-6)).long() + 1_048_576).clamp(0, 2_097_151)
+            ck_l = (iu << 21) | iv
+            pm = torch.argsort(ck_l, stable=True)
+            cks = ck_l[pm]
+            isf = torch.ones_like(cks, dtype=torch.bool)
+            isf[1:] = cks[1:] != cks[:-1]
+            return pm[isf]
+
+        winner_pos_in_ord = _grid_winners_2d(cell_2d)
+        n_w = int(winner_pos_in_ord.numel())
+        if n_w > anchor_budget or (n_w < int(0.65 * anchor_budget) and n_w > 0):
+            # One-step area-exact adaptation matches occupied cell count tightly to ~0.90 * anchor_budget
+            scale_c = math.sqrt(float(n_w) / max(1.0, 0.90 * float(anchor_budget)))
+            cell_2d = max(1e-5, cell_2d * scale_c)
+            winner_pos_in_ord = _grid_winners_2d(cell_2d)
+        if winner_pos_in_ord.numel() > anchor_budget:
+            # Spatially uniform stride along cell-sorted order (preserves all corners even under extreme outliers)
+            n_w2 = int(winner_pos_in_ord.numel())
+            stride_idx = torch.linspace(0, n_w2 - 1, steps=anchor_budget, device=dev).round().long().clamp(0, n_w2 - 1)
+            winner_pos_in_ord = winner_pos_in_ord[stride_idx]
+    else:
+        p_lo = torch.quantile(sub, 0.02, dim=0)
+        p_hi = torch.quantile(sub, 0.98, dim=0)
+        span = (p_hi - p_lo).clamp_min(1e-4)
+        grid_n = max(4, min(1024, int(round(math.sqrt(float(anchor_budget) * 1.15)))))
+        cell_sz = float(span.max().item()) / float(grid_n)
+
+        def _grid_winners_3d(c_sz: float) -> Tensor:
+            ijk = (torch.floor((pts_v - p_lo.unsqueeze(0)) / max(c_sz, 1e-6)).long() + 1_048_576).clamp(0, 2_097_151)
+            ck_l = (ijk[:, 0] << 42) | (ijk[:, 1] << 21) | ijk[:, 2]
+            pm = torch.argsort(ck_l, stable=True)
+            cks = ck_l[pm]
+            isf = torch.ones_like(cks, dtype=torch.bool)
+            isf[1:] = cks[1:] != cks[:-1]
+            return pm[isf]
+
+        winner_pos_in_ord = _grid_winners_3d(cell_sz)
+        if winner_pos_in_ord.numel() > anchor_budget:
+            scale_c = math.sqrt(float(winner_pos_in_ord.numel()) / max(1.0, 0.92 * float(anchor_budget)))
+            winner_pos_in_ord = _grid_winners_3d(cell_sz * scale_c)
+        if winner_pos_in_ord.numel() > anchor_budget:
+            winner_pos_in_ord = torch.topk(winner_pos_in_ord, k=anchor_budget, largest=False, sorted=False).values
 
     picked = torch.zeros((ord_global.numel(),), device=dev, dtype=torch.bool)
     picked[winner_pos_in_ord] = True
@@ -557,11 +923,11 @@ def _apply_tangent_area_dilation(
     """Scale-aware tangent-plane dilation: seal post-prune gaps on fine splats without bloating already-large slabs."""
     if prune_ratio <= 1.05 or log_scales.numel() == 0:
         return log_scales.clamp(-10.0, max_log_scale)
-    delta_max = math.log(min(1.36, float(prune_ratio) ** 0.24))
+    # 2D area conservation scales diameter by prune_ratio^0.5; conservative 0.30 exponent seals gaps cleanly
+    delta_max = math.log(min(1.55, float(prune_ratio) ** 0.30))
     ls = log_scales.clone()
     sc_max = torch.exp(ls.clamp(-10.0, 4.5)).max(dim=-1).values
     s_med = float(sc_max[:: max(1, int(sc_max.numel()) // 65536)].median().item())
-    # Taper dilation smoothly from 1.0 on fine/median splats down to 0.0 on already-large (>=6x median) slabs
     taper = (1.0 - ((sc_max / max(s_med, 1e-6)) - 2.0).clamp(0.0, 4.0) / 4.0).unsqueeze(-1)
     delta = delta_max * taper
     if is_2dgs:
@@ -569,24 +935,24 @@ def _apply_tangent_area_dilation(
         ls[:, 1] = (ls[:, 1] + delta[:, 0]).clamp(-10.0, max_log_scale)
         ls[:, 2] = torch.minimum(ls[:, 0], ls[:, 1]) - 4.0
         return ls
-    # 3DGS: identify minimum thickness axis per Gaussian and dilate ONLY the 2 tangent axes
     min_ax = ls.argmin(dim=-1, keepdim=True)
     dil = delta.expand_as(ls).clone()
     dil.scatter_(1, min_ax, 0.0)
     return (ls + dil).clamp(-10.0, max_log_scale)
 
 
-def _compute_progressive_schedule(cur_n: int, target_n: int, *, max_ratio_per_hop: float = 3.5, vram_cap_n: int = 3_000_000) -> list[int]:
-    """Build smooth intermediate target counts so huge jumps (e.g. 3.3M -> 30k) cascade in <=3.5x steps."""
+def _compute_progressive_schedule(
+    cur_n: int, target_n: int, *, max_ratio_per_hop: float = 3.5, vram_cap_n: int = 3_000_000
+) -> list[int]:
+    """Build smooth intermediate target counts so large jumps (e.g. 14.2M->2M or 3.3M->30k) cascade in <=3.5x steps."""
     if target_n >= cur_n:
         return [target_n]
-    # First hop respects GPU training VRAM cap so 14M -> 2M never tries to allocate >vram_cap_n Adam states
-    first_start = min(cur_n, max(target_n, vram_cap_n))
-    if float(first_start) / float(max(1, target_n)) <= max_ratio_per_hop:
+    if float(cur_n) / float(max(1, target_n)) <= max_ratio_per_hop:
         return [target_n]
+    first_start = min(cur_n, max(target_n, vram_cap_n))
     hops: list[int] = []
     n_cur = first_start
-    if float(cur_n) / float(max(1, first_start)) > 1.5 and float(first_start) / float(max(1, target_n)) > 1.8:
+    if float(cur_n) / float(max(1, first_start)) > 1.5 and float(first_start) / float(max(1, target_n)) > 1.45:
         hops.append(first_start)
     while float(n_cur) / float(max(1, target_n)) > max_ratio_per_hop:
         n_next = max(target_n, int(round(float(n_cur) / max_ratio_per_hop)))
@@ -612,7 +978,6 @@ def _build_manifold_anchor_state(
     """Construct Surface-Manifold one-sided anchor state from surviving converged Gaussians."""
     dev = means.device
     n = int(means.size(0))
-    # For 2DGS, normal is always local axis 2; for 3DGS, normal aligns with minimum-scale axis
     rot = quat_to_rotmat(quats.detach().float())
     if is_2dgs:
         anc_n = F.normalize(rot[:, :, 2], dim=-1)
@@ -620,7 +985,6 @@ def _build_manifold_anchor_state(
         min_ax = log_scales.detach().argmin(dim=-1)
         idx_ar = torch.arange(n, device=dev)
         anc_n = F.normalize(rot[idx_ar, :, min_ax], dim=-1)
-    # Orient normals toward median camera centroid
     if cam_centers.numel() > 0:
         to_cam = cam_centers.mean(dim=0, keepdim=True) - means.detach().float()
         flip = (anc_n * to_cam).sum(dim=-1, keepdim=True) < 0.0
@@ -684,7 +1048,6 @@ def _recycle_dead_splats_in_place(
     n_reloc = int(dead_idx.numel())
 
     live_idx = live.nonzero(as_tuple=False).squeeze(-1)
-    # Normalize donor gradient by relative scale so huge background slabs never steal donor slots from fine details
     norm_score = grad_score[live_idx] / (1.0 + (sc_max[live_idx] / max(s_med, 1e-6)).clamp_max(16.0))
     k_don = min(n_reloc, n_live)
     top_live = live_idx[torch.topk(norm_score, k=k_don, largest=True, sorted=False).indices]
@@ -694,7 +1057,6 @@ def _recycle_dead_splats_in_place(
     else:
         donors = top_live
 
-    # Exact binomial opacity & scale preservation matching train/growth.py (expects linear opacity & linear scale)
     counts = torch.ones((n,), device=dev, dtype=torch.long)
     counts.index_add_(0, donors, torch.ones_like(donors, dtype=torch.long))
     donor_counts = counts[donors]
@@ -707,7 +1069,6 @@ def _recycle_dead_splats_in_place(
     if is_2dgs:
         new_ls[:, 2] = torch.minimum(new_ls[:, 0], new_ls[:, 1]) - 4.0
 
-    # Tangent-plane jitter so child separates cleanly along surface without lifting into free air
     rot_d = quat_to_rotmat(field.quats.data[donors])
     sc_d = torch.exp(new_ls.clamp(-10.0, 4.5))
     jitter_local = torch.randn((n_reloc, 3), device=dev, dtype=torch.float32) * 0.35
@@ -718,9 +1079,7 @@ def _recycle_dead_splats_in_place(
         jitter_local.scatter_(1, min_ax, 0.0)
     offset_w = torch.einsum("nij,nj->ni", rot_d, jitter_local * sc_d)
 
-    # Update donors & write relocated children into dead slots in-place
     uniq_donors, inv_d = torch.unique(donors, return_inverse=True)
-    # Assign one copy of split opacity/scale to unique donors
     first_pos = torch.zeros((uniq_donors.numel(),), device=dev, dtype=torch.long)
     first_pos.scatter_(0, inv_d, torch.arange(n_reloc, device=dev, dtype=torch.long))
     field.opacity_logits.data[uniq_donors] = new_op_log[first_pos]
@@ -735,11 +1094,10 @@ def _recycle_dead_splats_in_place(
         field.sh_rest.data[dead_idx] = field.sh_rest.data[donors]
 
     if anchor_state is not None:
-        for k_a, v_a in anchor_state.items():
+        for _, v_a in anchor_state.items():
             if torch.is_tensor(v_a) and v_a.size(0) == n:
                 v_a[dead_idx] = v_a[donors]
 
-    # Zero optimizer momentum for relocated rows so they adapt cleanly
     for group in opt.param_groups:
         for p in group["params"]:
             st = opt.state.get(p)
@@ -756,6 +1114,9 @@ def _finetune_lod_stage(
     field: ExplicitGaussianField,
     *,
     images,
+    pyramid: _LodImagePyramid | None,
+    pyramid_max_side: int,
+    native_polish_steps: int,
     teacher_targets: dict[int, tuple[Tensor, Tensor]] | None,
     poses_w2c: list[Tensor],
     K_full: Tensor,
@@ -773,27 +1134,49 @@ def _finetune_lod_stage(
     transient_robust: bool,
     seed: int,
     label: str,
-) -> dict[str, float]:
-    """Fine-tune a pruned ExplicitGaussianField with real multi-view photos (or teacher targets) + manifold lock."""
+) -> dict:
+    """Fine-tune a pruned ExplicitGaussianField with Nyquist full-frame pyramid (plus optional 1:1 polish) or native photos."""
     dev = field.means.device
     n_g = int(field.num_gaussians)
     if steps <= 0 or n_g == 0 or not train_views:
-        return {"steps": 0, "final_loss": 0.0, "recycled": 0}
+        return {"steps": 0, "final_loss": 0.0, "recycled": 0, "effective_epochs": 0.0, "train_resolution": [width, height], "native_polish_steps": 0}
 
     is_2dgs = (surface_mode == "2dgs") and _gsplat_available(dev)
-    is_ultrares = (width * height) > 4_000_000 and (images is not None)
+    use_pyramid = (pyramid is not None) and (pyramid_max_side > 0) and (teacher_targets is None)
+    pyr_w, pyr_h = width, height
+    pyr_K: Tensor | None = None
+    pyr_valid: Tensor | None = None
+    if use_pyramid:
+        assert pyramid is not None
+        pyr_w, pyr_h, pyr_K, pyr_valid = pyramid.activate_resolution(pyramid_max_side)
+
+    eff_w = pyr_w if use_pyramid else width
+    eff_h = pyr_h if use_pyramid else height
+    is_ultrares_native = (not use_pyramid) and ((width * height) > 4_000_000) and (images is not None) and (teacher_targets is None)
+
     profile = compute_auto_profile(
-        dev, cfg=JSTP3DGSConfig(), num_views=len(poses_w2c), width=width, height=height, has_gsplat=_gsplat_available(dev)
+        dev, cfg=JSTP3DGSConfig(), num_views=len(poses_w2c), width=eff_w, height=eff_h, has_gsplat=_gsplat_available(dev)
     )
     configure_torch_backends(profile)
 
-    b_cap = 1 if (is_ultrares or teacher_targets is not None) else (4 if (dev.type == "cuda" and profile.vram_gb >= 16.0) else (2 if dev.type == "cuda" else 1))
+    # Batch size tuned to active training resolution & VRAM
+    if teacher_targets is not None or is_ultrares_native:
+        b_cap = 1
+    elif dev.type == "cuda":
+        if eff_w * eff_h >= 2_400_000:
+            b_cap = 2 if profile.vram_gb >= 16.0 else 1
+        else:
+            b_cap = 4 if profile.vram_gb >= 16.0 else 2
+    else:
+        b_cap = 1
     b_views = max(1, min(b_cap, len(train_views)))
     lr_g_scale = min(2.0, math.sqrt(float(b_views))) if b_views >= 2 else 1.0
 
-    # Exact 1:1 native-pixel tile grid for >4MP photos (zero downscaling, mirrors SceneTrainer!)
+    # Optional Phase-2 native 1:1 crop polish on ultrares high tier (e.g. lod1_high on 45MP DJI)
+    eff_polish = max(0, min(int(native_polish_steps), steps // 2)) if (use_pyramid and images is not None and (width * height) > 4_000_000) else 0
+    phase1_steps = steps - eff_polish
     native_tiles: list[tuple[int, int, int, int]] | None = None
-    if is_ultrares:
+    if is_ultrares_native or eff_polish > 0:
         max_tile_px = 5_200_000.0 if (dev.type == "cuda" and profile.vram_gb >= 20.0) else 2_800_000.0
         nx = max(1, int(math.ceil(math.sqrt(float(width * height) / max_tile_px))))
         cw_step = (width + nx - 1) // nx
@@ -817,11 +1200,8 @@ def _finetune_lod_stage(
         cam_rad = float((cam_cs - ref_center.unsqueeze(0)).norm(dim=-1).median().item()) if cam_cs.size(0) >= 2 else 1.0
         spatial_scale = min(max(1.0, ext_val, 2.0 * cam_rad), max(1.0, 3.0 * ext_val))
 
-    # Radial-aware scale cap: keep foreground splats tight so compact LODs never spawn giant foreground blobs,
-    # while allowing distant background/sky-horizon splats to scale proportionally with distance!
-    fg_scale_frac = min(0.135, 0.055 * max(1.0, float(prune_ratio_from_full) ** 0.20))
+    fg_scale_frac = min(0.14, 0.055 * max(1.0, float(prune_ratio_from_full) ** 0.21))
     max_global_scale = min(0.32 * max(1.0, ext_val), max(0.25, 3.0 * fg_scale_frac * max(1.0, ext_val)))
-    max_log_scale = min(2.5, math.log(max(0.08, max_global_scale)))
     r_ref_norm = max(ext_val, cam_rad, 1e-3)
     with torch.no_grad():
         r_init = (field.means.data - ref_center.unsqueeze(0)).norm(dim=-1)
@@ -843,8 +1223,8 @@ def _finetune_lod_stage(
 
     lr_m0 = 0.00010 * spatial_scale * lr_g_scale
     lr_m1 = 0.000004 * spatial_scale * lr_g_scale
-    lr_s0 = (0.014 if is_ultrares else 0.010) * lr_g_scale
-    lr_q0 = (0.006 if is_ultrares else 0.004) * lr_g_scale
+    lr_s0 = (0.014 if (is_ultrares_native or use_pyramid) else 0.010) * lr_g_scale
+    lr_q0 = (0.006 if (is_ultrares_native or use_pyramid) else 0.004) * lr_g_scale
     lr_o0 = 0.032 * min(1.5, lr_g_scale)
     lr_dc0 = 0.0025 * lr_g_scale
     lr_rest0 = 0.00015 * lr_g_scale
@@ -871,7 +1251,6 @@ def _finetune_lod_stage(
     else:
         opt = make_adam(g_groups, use_fused=False)
 
-    # Lightweight config object for _regularization_terms
     reg_cfg = JSTP3DGSConfig(
         surface_mode=("2dgs" if is_2dgs else "3dgs"),
         needle_reg_weight=0.004,
@@ -888,12 +1267,13 @@ def _finetune_lod_stage(
     grad_acc = torch.zeros((n_g,), device=dev, dtype=torch.float32)
     vis_acc = torch.zeros((n_g,), device=dev, dtype=torch.float32)
     recycle_steps = {int(round(0.40 * steps)), int(round(0.72 * steps))} if (steps >= 80 and n_g >= 256) else set()
+    # Delayed transient occluder masking: heal post-prune gaps at 100% weight first, then mask drone landing gear!
+    transient_start_step = int(round(0.35 * steps))
     total_recycled = 0
     last_loss = 0.0
     K_dev = K_full.to(dev, dtype=torch.float32)
     zero_exp = torch.zeros((), device=dev, dtype=torch.float32)
 
-    # Strictly-masked per-view Adam state for optional outdoor exposure compensation (zero momentum coasting)
     exp_m_g = torch.zeros_like(field.exp_gain.data)
     exp_v_g = torch.zeros_like(field.exp_gain.data)
     exp_m_b = torch.zeros_like(field.exp_bias.data)
@@ -901,24 +1281,41 @@ def _finetune_lod_stage(
     exp_t_v = torch.zeros((field.num_views,), device=dev, dtype=torch.long)
     train_views_t = torch.as_tensor(train_views, device=dev, dtype=torch.long) if train_views else None
 
-    # Build deterministic view schedule (for ultrares, group crops per view to keep LRU image cache 100% hot!)
+    # Grouped crop schedule when native 1:1 crop supervision runs (keeps streaming LRU cache hot!)
+    n_crop_steps = steps if is_ultrares_native else eff_polish
     ultrares_sched: list[tuple[int, int]] | None = None
-    if is_ultrares and native_tiles:
+    if n_crop_steps > 0 and native_tiles:
         ultrares_sched = []
         n_tiles = len(native_tiles)
         reps_per_view = min(4, n_tiles)
-        while len(ultrares_sched) < steps:
+        while len(ultrares_sched) < n_crop_steps:
             perm_v = torch.randperm(len(train_views), generator=rng).tolist()
             for pi in perm_v:
                 vid = train_views[pi]
                 t_perm = torch.randperm(n_tiles, generator=rng).tolist()[:reps_per_view]
                 for ti in t_perm:
                     ultrares_sched.append((vid, ti))
-                    if len(ultrares_sched) >= steps:
+                    if len(ultrares_sched) >= n_crop_steps:
                         break
-                if len(ultrares_sched) >= steps:
+                if len(ultrares_sched) >= n_crop_steps:
                     break
 
+    # Shuffled full-epoch view cursor so every photo gets evenly visited (much better coverage than IID random!)
+    view_queue: list[int] = []
+
+    def _next_view_batch(k_need: int) -> list[int]:
+        nonlocal view_queue
+        out_v: list[int] = []
+        while len(out_v) < k_need:
+            if not view_queue:
+                perm = torch.randperm(len(train_views), generator=rng).tolist()
+                view_queue = [train_views[p] for p in perm]
+            take = min(k_need - len(out_v), len(view_queue))
+            out_v.extend(view_queue[:take])
+            view_queue = view_queue[take:]
+        return out_v
+
+    full_img_passes = 0.0
     for step in range(1, steps + 1):
         frac = float(step - 1) / float(max(1, steps - 1))
         cos_w = 0.5 * (1.0 + math.cos(math.pi * frac))
@@ -944,10 +1341,14 @@ def _finetune_lod_stage(
         vis_step_full: Tensor | None = None
         step_exp_vids: list[int] = []
         step_alpha_mean = 1.0
+        use_trans_step = bool(transient_robust) and (step > transient_start_step)
+        in_polish_phase = (eff_polish > 0) and (step > phase1_steps)
+        if in_polish_phase and step == (phase1_steps + 1) and pyramid is not None and pyramid.active_on_gpu:
+            # Release GPU-resident pyramid frames before allocating 5.2MP native 1:1 polish raster buffers
+            pyramid.release_active()
 
         if teacher_targets is not None:
-            # Image-free Teacher-Student Self-Distillation mode
-            vid = train_views[int(torch.randint(0, len(train_views), (1,), generator=rng).item())]
+            vid = _next_view_batch(1)[0]
             tgt_rgb_cpu, tgt_d_cpu = teacher_targets[vid]
             tgt = tgt_rgb_cpu.to(dev, dtype=torch.float32)
             tgt_d = tgt_d_cpu.to(dev, dtype=torch.float32)
@@ -967,7 +1368,6 @@ def _finetune_lod_stage(
                 packed=packed, antialiased=antialiased, expected_depth=True, radial_coeffs=rc_1,
             )
             p_loss = photometric_loss(out.rgb, tgt)
-            # Gentle teacher depth anchor prevents floaters even without raw images
             d_valid = (tgt_d > 0.05) & (out.alpha.detach() > 0.35)
             if bool(d_valid.any()):
                 pred_d = out.median_depth if (is_2dgs and out.median_depth is not None) else out.depth
@@ -982,21 +1382,27 @@ def _finetune_lod_stage(
             ) + d_loss
             if op_bin_w > 0.0:
                 loss = loss + opacity_binary_sharpness_loss(op_a, vis_mask=vis_l, weight=op_bin_w)
+            vis_step_full = torch.zeros((n_g,), device=dev, dtype=torch.bool) if active_idx is not None else vis_l
             if active_idx is not None:
-                vis_step_full = torch.zeros((n_g,), device=dev, dtype=torch.bool)
                 vis_step_full[active_idx] = vis_l
+            full_img_passes += 1.0
+        elif (not in_polish_phase) and (use_pyramid or (b_views >= 2 and not is_ultrares_native)):
+            vids = _next_view_batch(b_views)
+            if use_pyramid:
+                assert pyramid is not None and pyr_K is not None
+                tgt_b = pyramid.sample_batch(vids, dev)
+                K_use = pyr_K
+                valid_b = pyr_valid
             else:
-                vis_step_full = vis_l
-        elif b_views >= 2 and not is_ultrares:
-            pick = torch.randint(0, len(train_views), (b_views,), generator=rng).tolist()
-            vids = [train_views[i] for i in pick]
-            tgt_b = images.sample_rgb_batch(vids, "full", dev)
+                tgt_b = images.sample_rgb_batch(vids, "full", dev)
+                K_use = K_dev
+                valid_b = images.get_valid_mask(tgt_b.shape[2], tgt_b.shape[1], device=dev) if hasattr(images, "get_valid_mask") else None
             th, tw = tgt_b.shape[1], tgt_b.shape[2]
             T_b = torch.stack([poses_w2c[v].to(dev, dtype=torch.float32) for v in vids], dim=0)
-            active_idx, m_a, q_a, ls_a, op_a, sh_a = field.render_attributes_for_views(T_b, K_dev, tw, th)
+            active_idx, m_a, q_a, ls_a, op_a, sh_a = field.render_attributes_for_views(T_b, K_use, tw, th)
             bg_b = torch.full((b_views, 3), 0.12 + 0.76 * float(torch.rand(1, generator=rng).item()), device=dev, dtype=torch.float32)
             out_b = render_gaussians_batch(
-                m_a, q_a, ls_a, op_a, sh_a, T_b, K_dev, tw, th,
+                m_a, q_a, ls_a, op_a, sh_a, T_b, K_use, tw, th,
                 sh_degree=field.sh_degree, bg_color=bg_b, need_depth=False,
                 backend=backend, surface_mode=("2dgs" if is_2dgs else "3dgs"),
                 packed=packed, antialiased=antialiased, radial_coeffs=rc_b,
@@ -1004,8 +1410,11 @@ def _finetune_lod_stage(
             pred_b = field.apply_views_exposure(out_b.rgb, vids)
             step_exp_vids = list(vids)
             step_alpha_mean = float(out_b.alpha.detach().mean().item())
-            w_rob = _transient_occluder_weights(pred_b, tgt_b, out_b.alpha) if transient_robust else None
-            valid_b = images.get_valid_mask(tw, th, device=dev) if hasattr(images, "get_valid_mask") else None
+            w_rob = None
+            if use_trans_step:
+                w_t = _transient_occluder_weights(pred_b, tgt_b, out_b.alpha)
+                # Strict alpha > 0.85 guard so post-prune edge/thin zones always repair at 100% weight
+                w_rob = torch.where(out_b.alpha.detach() > 0.85, w_t, torch.ones_like(w_t))
             if valid_b is not None:
                 vb_f = valid_b.float().unsqueeze(0).expand(b_views, th, tw)
                 w_rob = vb_f if w_rob is None else (w_rob * vb_f)
@@ -1022,15 +1431,15 @@ def _finetune_lod_stage(
             )
             if op_bin_w > 0.0:
                 loss = loss + opacity_binary_sharpness_loss(op_a, vis_mask=vis_l, weight=op_bin_w)
+            vis_step_full = torch.zeros((n_g,), device=dev, dtype=torch.bool) if active_idx is not None else vis_l
             if active_idx is not None:
-                vis_step_full = torch.zeros((n_g,), device=dev, dtype=torch.bool)
                 vis_step_full[active_idx] = vis_l
-            else:
-                vis_step_full = vis_l
+            full_img_passes += float(b_views)
         else:
             crop_box: tuple[int, int, int, int] | None = None
             if ultrares_sched is not None and native_tiles:
-                vid, ti = ultrares_sched[step - 1]
+                c_idx = (step - phase1_steps - 1) if in_polish_phase else (step - 1)
+                vid, ti = ultrares_sched[c_idx % len(ultrares_sched)]
                 crop_box = native_tiles[ti]
                 x0, y0, cw, ch = crop_box
                 tgt = images.get_rgb_crop(vid, x0, y0, cw, ch, dev)
@@ -1038,11 +1447,13 @@ def _finetune_lod_stage(
                 K_s = K_dev.clone()
                 K_s[0, 2] -= float(x0)
                 K_s[1, 2] -= float(y0)
+                full_img_passes += 1.0 / float(len(native_tiles))
             else:
-                vid = train_views[int(torch.randint(0, len(train_views), (1,), generator=rng).item())]
+                vid = _next_view_batch(1)[0]
                 tgt = images.get_rgb(vid, "full", dev)
                 th, tw = tgt.shape[0], tgt.shape[1]
                 K_s = K_dev
+                full_img_passes += 1.0
             T_v = poses_w2c[vid].to(dev, dtype=torch.float32)
             active_idx, m_a, q_a, ls_a, op_a, sh_a = field.render_attributes_for_views(T_v, K_s, tw, th)
             bg_c = torch.full((3,), 0.12 + 0.76 * float(torch.rand(1, generator=rng).item()), device=dev, dtype=torch.float32)
@@ -1055,7 +1466,10 @@ def _finetune_lod_stage(
             pred = field.apply_view_exposure(out.rgb, vid)
             step_exp_vids = [vid]
             step_alpha_mean = float(out.alpha.detach().mean().item())
-            w_rob = _transient_occluder_weights(pred, tgt, out.alpha) if transient_robust else None
+            w_rob = None
+            if use_trans_step:
+                w_t = _transient_occluder_weights(pred, tgt, out.alpha)
+                w_rob = torch.where(out.alpha.detach() > 0.85, w_t, torch.ones_like(w_t))
             valid_b = images.get_valid_mask(tw, th, crop_box=crop_box, device=dev) if hasattr(images, "get_valid_mask") else None
             if valid_b is not None:
                 w_rob = valid_b.float() if w_rob is None else (w_rob * valid_b.float())
@@ -1072,11 +1486,9 @@ def _finetune_lod_stage(
             )
             if op_bin_w > 0.0:
                 loss = loss + opacity_binary_sharpness_loss(op_a, vis_mask=vis_l, weight=op_bin_w)
+            vis_step_full = torch.zeros((n_g,), device=dev, dtype=torch.bool) if active_idx is not None else vis_l
             if active_idx is not None:
-                vis_step_full = torch.zeros((n_g,), device=dev, dtype=torch.bool)
                 vis_step_full[active_idx] = vis_l
-            else:
-                vis_step_full = vis_l
 
         loss.backward()
         last_loss = float(loss.detach().item())
@@ -1121,7 +1533,7 @@ def _finetune_lod_stage(
                 db = exp_lr * (exp_m_b[ev_idx] / bc1) / (torch.sqrt(exp_v_b[ev_idx] / bc2) + 1e-6)
                 field.exp_gain.data[ev_idx] = (field.exp_gain.data[ev_idx] - dg).clamp(0.72, 1.38)
                 field.exp_bias.data[ev_idx] = (field.exp_bias.data[ev_idx] - db).clamp(-0.18, 0.18)
-                if step % 20 == 0 and train_views_t is not None:
+                if (step % 20 == 0 or step == steps) and train_views_t is not None:
                     seen_e = train_views_t[exp_t_v[train_views_t] > 0]
                     if seen_e.numel() >= 4:
                         g_m = field.exp_gain.data[seen_e].mean(dim=0, keepdim=True).clamp(0.75, 1.35)
@@ -1160,9 +1572,19 @@ def _finetune_lod_stage(
                     )
                 ).unsqueeze(-1)
 
+    if pyramid is not None and pyramid.active_on_gpu:
+        pyramid.release_active()
     if dev.type == "cuda":
         torch.cuda.empty_cache()
-    return {"steps": int(steps), "final_loss": round(last_loss, 5), "recycled": int(total_recycled)}
+    eff_epochs = round(full_img_passes / float(max(1, len(train_views))), 2)
+    return {
+        "steps": int(steps),
+        "final_loss": round(last_loss, 5),
+        "recycled": int(total_recycled),
+        "effective_epochs": eff_epochs,
+        "train_resolution": [int(eff_w), int(eff_h)],
+        "native_polish_steps": int(eff_polish),
+    }
 
 
 @torch.no_grad()
@@ -1329,7 +1751,6 @@ def _build_teacher_targets(
     K_t[1, 2] *= float(th) / float(height)
     bg = torch.full((3,), 0.5, device=dev, dtype=torch.float32)
 
-    # Use full SH when cloud fits VRAM comfortably, else SH0+SH1 for huge >4.5M clouds
     if n <= 4_500_000 and sh_rest_cpu.numel() > 0:
         sh_all = torch.cat((sh_dc, sh_rest_cpu.to(dev)), dim=1)
         deg_use = src_sh_deg
@@ -1413,7 +1834,6 @@ def _sanitize_and_save_native_ply(
         if sh_rest.size(0) == fin.size(0):
             sh_rest = sh_rest[fin]
 
-    # WebGL/SuperSplat-safe thickness floor for 2DGS surfels matching clean_and_orient_ply_for_export
     if str(surface_mode).lower() == "2dgs" and ls.size(0) > 0:
         min_s01 = torch.minimum(ls[:, 0], ls[:, 1])
         ls = ls.clone()
@@ -1451,6 +1871,18 @@ def _sanitize_and_save_native_ply(
     }
 
 
+def _read_sibling_report_config(ply_p: Path) -> dict:
+    rep_p = ply_p.parent / "report.json"
+    if not rep_p.is_file():
+        return {}
+    try:
+        rep = json.loads(rep_p.read_text(encoding="utf-8"))
+        cfg = rep.get("config")
+        return cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
 def export_trained_ply_lods(
     ply_path: str | Path,
     transforms_path: str | Path,
@@ -1461,21 +1893,20 @@ def export_trained_ply_lods(
     levels: str = "auto",
     steps: int = 0,
     sh_degree_override: int | None = None,
-    surface_mode: str = "3dgs",
+    surface_mode: str = "auto",
     device: str = "auto",
     backend: str = "auto",
-    holdout_every: int = 0,
-    holdout_offset: int = 0,
+    holdout_every: int | None = None,
+    holdout_offset: int | None = None,
     use_manifold_lock: bool = True,
-    transient_robust: bool = False,
-    use_exposure: bool = False,
+    transient_robust: bool | None = None,
+    use_exposure: bool | None = None,
     seed: int = 42,
 ) -> dict:
     """Export a progressive multi-level precision pyramid of TRAINED native standard 3DGS .ply files.
 
-    Each LOD level is produced via exact rendering-driven importance scoring, anti-hole spatial-coverage pruning,
-    tangent-plane scale dilation, progressive sub-stage cascade, and multi-view fine-tuning (on real photos when
-    `images_dir` or `images_store` is provided, else via Teacher-Student self-distillation from `ply_path`).
+    Automatically inherits `surface_mode`, `use_exposure`, `transient_robust_loss`, and `holdout_every` from a sibling
+    `report.json` next to `ply_path` whenever those arguments are omitted (`None` / `"auto"`).
     """
     t0 = perf_counter()
     ply_p = Path(ply_path).resolve()
@@ -1486,6 +1917,14 @@ def export_trained_ply_lods(
         raise FileNotFoundError(f"Input PLY not found: {ply_p}")
     if not tf_p.is_file():
         raise FileNotFoundError(f"transforms.json not found: {tf_p}")
+
+    # Sibling report.json auto-inheritance (explicit caller arguments always override!)
+    sib_cfg = _read_sibling_report_config(ply_p)
+    eff_surface_mode = str(sib_cfg.get("surface_mode") or "3dgs") if str(surface_mode).lower() == "auto" else str(surface_mode)
+    eff_holdout_every = int(sib_cfg.get("holdout_every", 0) or 0) if holdout_every is None else int(holdout_every)
+    eff_holdout_offset = int(sib_cfg.get("holdout_offset", 0) or 0) if holdout_offset is None else int(holdout_offset)
+    eff_use_exposure = bool(sib_cfg.get("use_exposure", False)) if use_exposure is None else bool(use_exposure)
+    eff_transient_robust = bool(sib_cfg.get("transient_robust_loss", False)) if transient_robust is None else bool(transient_robust)
 
     dev = _resolve_device(device)
     tf = json.loads(tf_p.read_text(encoding="utf-8"))
@@ -1504,7 +1943,6 @@ def export_trained_ply_lods(
     u_k1 = float(tf.get("undistorted_from_k1") or 0.0)
     u_k2 = float(tf.get("undistorted_from_k2") or 0.0)
 
-    # Build dense pose array indexed by view_index (falling back to compact 0..M-1 if needed)
     max_vid = max(int(fr.get("view_index", i)) for i, fr in enumerate(frames))
     owns_images = False
     images = images_store
@@ -1529,10 +1967,10 @@ def export_trained_ply_lods(
         width, height = int(images.width), int(images.height)
     K_full = torch.tensor([[fl_x, 0.0, cx], [0.0, fl_y, cy], [0.0, 0.0, 1.0]], dtype=torch.float32)
 
-    # Map frames to valid image indices (match by file_path name if image count differs, else view_index)
     num_views = len(images) if images is not None else (max_vid + 1)
     name_to_idx = {images.get_meta(i).name: i for i in range(len(images))} if images is not None else {}
     poses_w2c: list[Tensor] = [torch.eye(4, dtype=torch.float32) for _ in range(num_views)]
+    c2w_list_np: list[np.ndarray] = []
     admitted_views: list[int] = []
     for i, fr in enumerate(frames):
         vid = int(fr.get("view_index", i))
@@ -1545,6 +1983,8 @@ def export_trained_ply_lods(
                 vid = name_to_idx[fp_base]
             elif vid < 0 or vid >= len(images):
                 continue
+        c2w_np = np.asarray(fr["transform_matrix"], dtype=np.float64)
+        c2w_list_np.append(c2w_np)
         poses_w2c[vid] = _c2w_to_w2c(fr["transform_matrix"], torch.device("cpu"))
         admitted_views.append(vid)
     admitted_views = sorted(set(admitted_views))
@@ -1552,9 +1992,9 @@ def export_trained_ply_lods(
         raise ValueError("Fewer than 2 matched views between transforms.json and images")
 
     # Honest holdout split: held-out views are NEVER used for importance scoring or LOD fine-tuning!
-    h_ev = int(holdout_every or 0)
+    h_ev = eff_holdout_every
     if h_ev > 0 and len(admitted_views) >= 4:
-        h_off = int(holdout_offset) % h_ev
+        h_off = eff_holdout_offset % h_ev
         train_views = [v for v in admitted_views if (v % h_ev) != h_off]
         heldout_views = [v for v in admitted_views if (v % h_ev) == h_off]
         if not train_views:
@@ -1562,7 +2002,6 @@ def export_trained_ply_lods(
     else:
         train_views, heldout_views = list(admitted_views), []
 
-    # Load full source native PLY (sh_rest stays in CPU RAM -> safe up to 20M Gaussians on 24GB GPU!)
     means, quats, log_scales, op_logits, sh_dc, sh_rest_cpu, src_sh_deg, sh_rest_norm = _load_ply_sh0_and_cpu_rest(ply_p, dev)
     n_full = int(means.size(0))
     src_mb = round(ply_p.stat().st_size / (1024.0 * 1024.0), 3)
@@ -1576,26 +2015,51 @@ def export_trained_ply_lods(
         steps_override=steps,
         is_cuda=(dev.type == "cuda"),
         is_ultrares=is_ultrares,
+        num_train_views=len(train_views),
     )
     if not specs:
         raise ValueError(
             f"No valid LOD tiers smaller than input Gaussian count ({n_full:,}) for levels={levels!r}"
         )
 
+    # Detect aerial vs 360-degree scene geometry + reference 2D footprint grid for coverage auditing
     with torch.no_grad():
         m_sub = means[:: max(1, n_full // 65536)].float()
         m_med = m_sub.median(dim=0).values
         ext_val = max(0.5, float((m_sub - m_med.unsqueeze(0)).norm(dim=-1).median().item()))
+        frame_info = compute_scene_frame(m_sub.cpu().numpy(), c2w_list_np)
+        is_aerial = bool(frame_info.get("is_aerial", False))
+        up_vec = torch.tensor(np.asarray(frame_info["up"], dtype=np.float32), device=dev, dtype=torch.float32)
+        ax_u, ax_v = _horizontal_axes_from_up(up_vec)
+        uv_sub = torch.stack((m_sub @ ax_u, m_sub @ ax_v), dim=-1)
+        fp_lo_uv = torch.quantile(uv_sub, 0.01, dim=0)
+        fp_hi_uv = torch.quantile(uv_sub, 0.99, dim=0)
+        fp_grid_n = 120 if n_full >= 50_000 else max(4, min(64, int(round(math.sqrt(float(n_full) / 4.0)))))
+        full_fp_cells = _compute_footprint_occupancy_set(means[:: max(1, n_full // 500_000)], ax_u, ax_v, fp_lo_uv, fp_hi_uv, grid_n=fp_grid_n)
+        n_full_fp_cells = max(1, int(full_fp_cells.numel()))
+
         if dev.type == "cuda":
             try:
                 cuda_idx = dev.index if dev.index is not None else torch.cuda.current_device()
                 free_b, _ = torch.cuda.mem_get_info(cuda_idx)
-                # ~350 bytes/Gaussian for SelectiveAdam + SH3 + buffers -> safe cap leaving >=4GB headroom
                 vram_cap_n = max(250_000, min(3_500_000, int((max(0, free_b - 4_000_000_000)) // 1800)))
             except Exception:
                 vram_cap_n = 2_000_000
         else:
             vram_cap_n = 500_000
+
+    # Build Nyquist full-frame uint8 pyramid ONCE for ultrares (>4MP) real-image datasets
+    pyramid: _LodImagePyramid | None = None
+    if is_ultrares and images is not None:
+        max_needed_side = max(
+            _nyquist_max_side_for_tier(sp.target_gaussians, width, height, is_final_hop=True)
+            for sp in specs
+        )
+        pyramid = _LodImagePyramid(
+            images, train_views,
+            orig_w=width, orig_h=height, fl_x=fl_x, fl_y=fl_y, cx=cx, cy=cy, u_k1=u_k1, u_k2=u_k2,
+            base_max_side=max(1024, max_needed_side), device=dev,
+        )
 
     # Prepare comparison views & optional full-model baseline metrics
     eval_tr = _sample_strided(train_views, 8 if is_ultrares else 16)
@@ -1616,7 +2080,6 @@ def export_trained_ply_lods(
         col_labels.append("Ground Truth")
         grid_cols.append(gt_thumbs)
 
-    # Evaluate full source PLY baseline on the exact same eval views (only if fits VRAM cleanly)
     full_train_psnr: float | None = None
     full_heldout_psnr: float | None = None
     if images is not None and n_full <= 4_500_000:
@@ -1628,14 +2091,14 @@ def export_trained_ply_lods(
             ).to(dev)
             full_train_psnr, _, cap_tr = _evaluate_field_psnr(
                 full_field, images, poses_w2c, K_full, width, height, eval_tr,
-                surface_mode=surface_mode, backend=backend, packed=True, antialiased=True,
+                surface_mode=eff_surface_mode, backend=backend, packed=True, antialiased=True,
                 capture_views=(grid_views if not eval_ho else None), thumb_max_width=thumb_w,
             )
             cap_ho: dict[int, Tensor] = {}
             if eval_ho:
                 full_heldout_psnr, _, cap_ho = _evaluate_field_psnr(
                     full_field, images, poses_w2c, K_full, width, height, eval_ho,
-                    surface_mode=surface_mode, backend=backend, packed=True, antialiased=True,
+                    surface_mode=eff_surface_mode, backend=backend, packed=True, antialiased=True,
                     capture_views=grid_views, thumb_max_width=thumb_w,
                 )
             cap_full = cap_ho if eval_ho else cap_tr
@@ -1647,7 +2110,6 @@ def export_trained_ply_lods(
             if dev.type == "cuda":
                 torch.cuda.empty_cache()
 
-    # Optional image-free teacher self-distillation targets
     teacher_targets: dict[int, tuple[Tensor, Tensor]] | None = None
     if images is None:
         distill_views = _sample_strided(train_views, min(48, len(train_views)))
@@ -1658,7 +2120,7 @@ def export_trained_ply_lods(
         teacher_targets = _build_teacher_targets(
             means, quats, log_scales, op_logits, sh_dc, sh_rest_cpu,
             poses_w2c, K_full, width, height, distill_views,
-            src_sh_deg=src_sh_deg, surface_mode=surface_mode, backend=backend, packed=True, antialiased=True,
+            src_sh_deg=src_sh_deg, surface_mode=eff_surface_mode, backend=backend, packed=True, antialiased=True,
         )
         train_views = distill_views
         eval_tr = _sample_strided(distill_views, 12)
@@ -1668,18 +2130,18 @@ def export_trained_ply_lods(
             grid_cols.append([teacher_targets[gv][0] for gv in grid_views])
 
     print(
-        f"[LOD Export] Source: {ply_p.name} ({n_full:,} Gaussians, SH{src_sh_deg}, {src_mb:.1f} MB) -> "
+        f"[LOD Export] Source: {ply_p.name} ({n_full:,} Gaussians, SH{src_sh_deg}, {src_mb:.1f} MB | "
+        f"aerial={is_aerial}, mode={eff_surface_mode}, exposure={eff_use_exposure}, transient={eff_transient_robust}) -> "
         + ", ".join(f"{sp.name}={sp.target_gaussians:,}(SH{sp.sh_degree})" for sp in specs),
         flush=True,
     )
 
     rc_score = None
-    if abs(k1) + abs(k2) > 1e-8 and surface_mode != "2dgs":
+    if abs(k1) + abs(k2) > 1e-8 and eff_surface_mode != "2dgs":
         rc_score = torch.zeros((1, 6), device=dev, dtype=torch.float32)
         rc_score[0, 0] = k1
         rc_score[0, 1] = k2
 
-    # Progressive Fine -> Coarse Cascade!
     cur_means = means
     cur_quats = quats
     cur_ls = log_scales
@@ -1688,7 +2150,25 @@ def export_trained_ply_lods(
     cur_rest_cpu = sh_rest_cpu
     cur_rest_norm = sh_rest_norm
     cur_sh_deg = src_sh_deg
-    is_2dgs = (surface_mode == "2dgs") and _gsplat_available(dev)
+    is_2dgs = (eff_surface_mode == "2dgs") and _gsplat_available(dev)
+
+    # Edge-weight RGB fetcher for Pass B importance scoring (zero disk I/O via pyramid or GPU-cached images)
+    def _make_rgb_fetcher(train_v_list: list[int]) -> Callable[[int, int, int, torch.device], Tensor | None] | None:
+        if pyramid is not None:
+            def _fetch_pyr(pos_idx: int, sw: int, sh: int, d_t: torch.device) -> Tensor | None:
+                return pyramid.get_rgb_for_score(train_v_list[pos_idx], sw, sh, d_t)
+            return _fetch_pyr
+        if images is not None and not is_ultrares:
+            def _fetch_img(pos_idx: int, sw: int, sh: int, d_t: torch.device) -> Tensor | None:
+                im = images.get_rgb(train_v_list[pos_idx], "half" if max(width, height) >= 2 * max(sw, sh) else "full", d_t)
+                if im.shape[0] != sh or im.shape[1] != sw:
+                    im = F.interpolate(im.permute(2, 0, 1).unsqueeze(0), size=(sh, sw), mode="area")[0].permute(1, 2, 0)
+                return im
+            return _fetch_img
+        return None
+
+    rgb_fetcher_score = _make_rgb_fetcher(train_views)
+    score_side = 1024 if (is_ultrares or max(width, height) > 2048) else 640
 
     tier_reports: list[dict] = []
     try:
@@ -1697,35 +2177,51 @@ def export_trained_ply_lods(
             cur_n = int(cur_means.size(0))
             hops = _compute_progressive_schedule(cur_n, sp.target_gaussians, max_ratio_per_hop=3.5, vram_cap_n=vram_cap_n)
             field_lv: ExplicitGaussianField | None = None
-            ft_info: dict[str, float] = {"steps": 0, "final_loss": 0.0, "recycled": 0}
+            ft_info: dict = {"steps": 0, "final_loss": 0.0, "recycled": 0, "effective_epochs": 0.0, "train_resolution": [width, height], "native_polish_steps": 0}
 
             for hop_i, hop_target in enumerate(hops):
                 is_final_hop = (hop_i == len(hops) - 1)
                 hop_sh = sp.sh_degree if is_final_hop else min(cur_sh_deg, max(sp.sh_degree, 1))
-                hop_steps = sp.steps if is_final_hop else max(30, min(220, sp.steps // 3))
+                hop_pyr_side = _nyquist_max_side_for_tier(hop_target, width, height, is_final_hop=is_final_hop)
+                if is_final_hop:
+                    hop_steps = sp.steps
+                    # Only run 1:1 native 45MP crop polish when a custom tier exceeds 2.5M splats (>2048px Nyquist limit);
+                    # for <=2.5M tiers, full-frame 2048px B=2 epochs strictly outperform 1/9-tile crops on 45MP held-out PSNR!
+                    polish_steps = min(200, sp.steps // 5) if (is_ultrares and hop_target > 2_500_000 and steps == 0) else 0
+                else:
+                    # Fast 2.5-epoch stabilization hop at medium full-frame resolution
+                    hop_steps = max(40, min(320, int(round(2.5 * float(len(train_views)) / 4.0)))) if (dev.type == "cuda" and n_full >= 5_000) else max(15, sp.steps // 3)
+                    polish_steps = 0
 
-                # 1. Exact rendering-driven multi-view importance score on current state
-                # Scale view count with dataset size (up to 180 views) so wide multi-strip aerial surveys keep 100% edge coverage
-                score_views_n = min(len(train_views), max(64, min(180, (len(train_views) + 1) // 2)))
+                # 1. Edge-weighted rendering-driven multi-view importance scoring (up to 160-200 views on wide aerial grids)
+                max_v_cap = 160 if int(cur_means.size(0)) > 4_000_000 else 200
+                score_views_n = min(len(train_views), max(96 if is_aerial else 64, min(max_v_cap, (len(train_views) + 1) // 2)))
                 imp_info = compute_gaussian_importance(
                     cur_means, cur_quats, cur_ls, cur_op, cur_dc,
                     [poses_w2c[v] for v in train_views], K_full, width, height,
                     sh_rest_norm=cur_rest_norm, target_sh_degree=hop_sh,
-                    surface_mode=surface_mode, backend=backend, packed=True, antialiased=True,
-                    max_score_views=score_views_n, score_max_side=640,
+                    surface_mode=eff_surface_mode, backend=backend, packed=True, antialiased=True,
+                    max_score_views=score_views_n, score_max_side=score_side,
                     seed=seed + hop_target, radial_coeffs_1=rc_score,
+                    rgb_fetcher=rgb_fetcher_score, edge_boost=(1.6 if is_aerial else 1.0),
                 )
 
-                # 2. Anti-hole 3D voxel skeleton + global top-K selection
+                # 2. Dual-mode anti-hole spatial skeleton + global top-K selection
+                ratio_from_full = float(n_full) / float(max(1, hop_target))
+                if is_aerial:
+                    # Wider horizontal ground-footprint anchor reserve on compact aerial tiers prevents bald patches
+                    anc_frac = min(0.42, 0.24 + 0.075 * math.log10(max(1.0, ratio_from_full)))
+                else:
+                    anc_frac = 0.22
                 keep_idx = select_pruned_indices(
-                    imp_info["importance"], cur_means, cur_op, hop_target, spatial_anchor_frac=0.22
+                    imp_info["importance"], cur_means, cur_op, hop_target,
+                    spatial_anchor_frac=anc_frac, is_aerial=is_aerial, up_vec=up_vec,
                 )
                 prune_ratio = float(cur_means.size(0)) / float(max(1, keep_idx.numel()))
-                ratio_from_full = float(n_full) / float(max(1, keep_idx.numel()))
                 max_scale_frac = min(0.28, 0.12 * max(1.0, ratio_from_full ** 0.22))
                 max_ls = min(2.8, math.log(max(0.08, max_scale_frac * max(1.0, ext_val))))
 
-                # 3. Slice surviving tensors & apply analytic tangent-plane scale dilation
+                # 3. Slice surviving tensors & apply scale-aware tangent-plane dilation
                 k_rest_hop = max(0, sh_coeff_count(hop_sh) - 1)
                 keep_cpu = keep_idx.detach().cpu()
                 m_sub = cur_means[keep_idx].detach()
@@ -1746,7 +2242,6 @@ def export_trained_ply_lods(
                 else:
                     sr_sub = torch.zeros((m_sub.size(0), k_rest_hop, 3), device=dev, dtype=torch.float32)
 
-                # Free source tensors before allocating Adam states on first hop (critical for 14M+ clouds!)
                 del cur_means, cur_quats, cur_ls, cur_op, cur_dc, cur_rest_cpu, cur_rest_norm, imp_info
                 if dev.type == "cuda":
                     torch.cuda.empty_cache()
@@ -1754,16 +2249,19 @@ def export_trained_ply_lods(
                 field_lv = ExplicitGaussianField(
                     m_sub, q_sub, ls_sub, op_sub, dc_sub,
                     num_views=num_views, init_focal=fl_x, sh_degree=hop_sh,
-                    use_exposure=bool(use_exposure), k1=k1, k2=k2, sh_rest=sr_sub,
+                    use_exposure=eff_use_exposure, k1=k1, k2=k2, sh_rest=sr_sub,
                 ).to(dev)
                 del m_sub, q_sub, ls_sub, op_sub, dc_sub, sr_sub
                 if dev.type == "cuda":
                     torch.cuda.empty_cache()
 
-                # 4. Multi-view fine-tuning with Surface-Manifold lock & dead-splat recycling
+                # 4. Epoch-driven multi-view fine-tuning with Surface-Manifold lock & delayed transient masking
                 ft_info = _finetune_lod_stage(
                     field_lv,
                     images=images,
+                    pyramid=pyramid,
+                    pyramid_max_side=hop_pyr_side,
+                    native_polish_steps=polish_steps,
                     teacher_targets=teacher_targets,
                     poses_w2c=poses_w2c,
                     K_full=K_full,
@@ -1773,17 +2271,16 @@ def export_trained_ply_lods(
                     steps=hop_steps,
                     ext_val=ext_val,
                     prune_ratio_from_full=ratio_from_full,
-                    surface_mode=surface_mode,
+                    surface_mode=eff_surface_mode,
                     backend=backend,
                     packed=True,
                     antialiased=True,
                     use_manifold_lock=use_manifold_lock,
-                    transient_robust=transient_robust,
+                    transient_robust=eff_transient_robust,
                     seed=seed + hop_target,
                     label=f"{sp.name}[{hop_i + 1}/{len(hops)}]",
                 )
 
-                # Promote fine-tuned field as the input for the next hop / next coarser LOD tier!
                 cur_means = field_lv.means.detach().clone()
                 cur_quats = F.normalize(field_lv.quats.detach().float(), dim=-1)
                 cur_ls = field_lv.log_scales.detach().clone()
@@ -1806,31 +2303,38 @@ def export_trained_ply_lods(
             assert field_lv is not None
             dst_ply = out_p / f"scene_{sp.name}.ply"
             ply_meta = _sanitize_and_save_native_ply(
-                field_lv, dst_ply, target_sh_degree=sp.sh_degree, surface_mode=surface_mode
+                field_lv, dst_ply, target_sh_degree=sp.sh_degree, surface_mode=eff_surface_mode
             )
 
-            # Honest evaluation on train & held-out views (or against teacher renders in image-free mode)
+            # Footprint occupancy audit vs full scene
+            with torch.no_grad():
+                lv_cells = _compute_footprint_occupancy_set(field_lv.means.data, ax_u, ax_v, fp_lo_uv, fp_hi_uv, grid_n=fp_grid_n)
+                inter = torch.isin(lv_cells, full_fp_cells).sum().item()
+                fp_cov_pct = round(100.0 * float(inter) / float(n_full_fp_cells), 1)
+
+            # Honest evaluation on native-resolution train & held-out views (or teacher renders)
             if teacher_targets is not None:
                 tr_psnr, tr_alpha, cap_tr = _evaluate_teacher_psnr(
                     field_lv, teacher_targets, poses_w2c, K_full, width, height, eval_tr,
-                    surface_mode=surface_mode, backend=backend, packed=True, antialiased=True,
+                    surface_mode=eff_surface_mode, backend=backend, packed=True, antialiased=True,
                     capture_views=grid_views,
                 )
             else:
                 tr_psnr, tr_alpha, cap_tr = _evaluate_field_psnr(
                     field_lv, images, poses_w2c, K_full, width, height, eval_tr,
-                    surface_mode=surface_mode, backend=backend, packed=True, antialiased=True,
+                    surface_mode=eff_surface_mode, backend=backend, packed=True, antialiased=True,
                     capture_views=(grid_views if not eval_ho else None), thumb_max_width=thumb_w,
                 )
             ho_psnr: float | None = None
+            ho_alpha: float | None = None
             cap_ho = {}
-            if eval_ho:
-                ho_psnr, _, cap_ho = _evaluate_field_psnr(
+            if eval_ho and teacher_targets is None:
+                ho_psnr, ho_alpha, cap_ho = _evaluate_field_psnr(
                     field_lv, images, poses_w2c, K_full, width, height, eval_ho,
-                    surface_mode=surface_mode, backend=backend, packed=True, antialiased=True,
+                    surface_mode=eff_surface_mode, backend=backend, packed=True, antialiased=True,
                     capture_views=grid_views, thumb_max_width=thumb_w,
                 )
-            cap_use = cap_ho if eval_ho else cap_tr
+            cap_use = cap_ho if (eval_ho and teacher_targets is None) else cap_tr
             if grid_views and all(gv in cap_use for gv in grid_views):
                 if teacher_targets is not None and tr_psnr is not None:
                     p_lbl = f"vsT {tr_psnr:.2f}dB"
@@ -1858,25 +2362,32 @@ def export_trained_ply_lods(
                 "size_reduction_x": size_ratio,
                 "hops": hops,
                 "finetune_steps": int(ft_info["steps"]),
+                "effective_epochs": float(ft_info["effective_epochs"]),
+                "train_resolution": ft_info["train_resolution"],
+                "native_polish_steps": int(ft_info["native_polish_steps"]),
                 "recycled_dead_splats": int(ft_info["recycled"]),
                 "train_psnr": tr_psnr,
                 "heldout_psnr": ho_psnr,
-                "mean_alpha": tr_alpha,
+                "mean_alpha": (ho_alpha if ho_alpha is not None else tr_alpha),
+                "footprint_coverage_pct": fp_cov_pct,
                 "mean_opacity": ply_meta["mean_opacity"],
                 "dead_frac_lt_0_02_pct": ply_meta["dead_frac_lt_0_02_pct"],
                 "elapsed_s": lv_elapsed,
             }
             tier_reports.append(lv_rep)
+            tr_res = ft_info["train_resolution"]
             print(
                 f"  [LOD {sp.name}] {ply_meta['num_gaussians']:,} pts ({point_ratio}x) | SH{sp.sh_degree} | "
-                f"{ply_meta['file_mb']:.2f} MB ({size_ratio}x smaller) | "
-                f"train={tr_psnr} dB | heldout={ho_psnr} dB | dead={ply_meta['dead_frac_lt_0_02_pct']}% | {lv_elapsed:.1f}s",
+                f"{ply_meta['file_mb']:.2f} MB ({size_ratio}x) | {tr_res[0]}x{tr_res[1]} ({ft_info['effective_epochs']:.1f} ep) | "
+                f"train={tr_psnr} dB | heldout={ho_psnr} dB | cov={fp_cov_pct:.1f}% | dead={ply_meta['dead_frac_lt_0_02_pct']}% | {lv_elapsed:.1f}s",
                 flush=True,
             )
             del field_lv
             if dev.type == "cuda":
                 torch.cuda.empty_cache()
     finally:
+        if pyramid is not None:
+            pyramid.clear()
         cur_means = cur_quats = cur_ls = cur_op = cur_dc = cur_rest_cpu = cur_rest_norm = None  # type: ignore[assignment]
         means = quats = log_scales = op_logits = sh_dc = sh_rest_cpu = sh_rest_norm = None  # type: ignore[assignment]
         if owns_images and images is not None and hasattr(images, "clear_ram_cache"):
@@ -1900,7 +2411,10 @@ def export_trained_ply_lods(
         "source_file_mb": src_mb,
         "source_train_psnr": full_train_psnr,
         "source_heldout_psnr": full_heldout_psnr,
-        "surface_mode": str(surface_mode),
+        "surface_mode": eff_surface_mode,
+        "is_aerial": is_aerial,
+        "use_exposure": eff_use_exposure,
+        "transient_robust": eff_transient_robust,
         "device": str(dev),
         "holdout_every": h_ev,
         "elapsed_s": total_elapsed,

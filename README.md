@@ -18,7 +18,7 @@
   - 全自动形态与几何健康诊断（`diagnostics.json` + 垂直剖面图 `preview_cross_section.png` + 自由空气近景低仰角视图 `preview_low_oblique.png`），定量报告悬浮率 `freespace_floater_pct`、平面法向贴合中位角 `planar_normal_align_deg_p50`、多尺度跨度 `scale_p90_over_p10` 与椭圆各向异性分布。
 - **零降采样原生全分辨率架构（硬性默认） & 原生多级精度训练型 PLY 导出（`train/lod_export.py`）**：
   - `standard / ultra / high_density / mega / giga` 预设全线默认 `image_width=0, image_height=0, coarse_warmup_frac=0.0`；超大原图自动主点平移 `K_crop` 1:1 裁切监督（24 GB GPU 上 `3×3` `5.2MP` 原生块）；自动导出正向清洗原生 `scene.ply` 与多尺度 ArUco 真米制标定；
-  - **训练型原生多级精度 `.ply` 金字塔（`export-lods` / `reconstruct --export-lods`，仅输出标准二进制 `.ply`，不依赖外部压缩容器格式）**：面向“极小体积/极低点数但仍要高画质”场景，按「多视角透射率覆盖 $W_{v,i}$ + 精确 Hutchinson 去透明度雅可比敏感度 $S_{v,i}$ 联合评分 → 3D 空间防空洞骨架 + 全局 Top-K 选点 → 尺度感知切面膨胀 → 渐进级联（单跳 `≤3.5×`）→ 表面流形单侧锁定 + 严格 fp32 数值稳定 SSIM 多视角重训练 + 零浪费死点回收」自动导出 `lods/scene_lod1_high.ply` ～ `scene_lod4_tiny.ply`（支持原图多视角精调与无原图 Teacher-Student 自蒸馏双模式），并生成 `lods_report.json` 与 `lods_comparison.png`。
+  - **训练型原生多级精度 `.ply` 金字塔（`v4.2`，`export-lods` / `reconstruct --export-lods`，仅输出标准二进制 `.ply`，不依赖外部压缩容器格式）**：面向“极小体积/极低点数但仍要高画质”场景，按「边缘加权多视角透射率覆盖 $W_{v,i}$ + 精确 Hutchinson 去透明度雅可比敏感度 $S_{v,i}$ 联合评分 → 双模式防空洞骨架（大范围航拍自适应 2D 地面足迹网格 + 360° 环拍 3D 体素骨架）+ 全局 Top-K 选点 → 尺度感知切面膨胀 → 渐进级联（单跳 `≤3.5×`）→ **Nyquist 自适应全图金字塔 + Epoch 驱动调度**（45MP 航拍从 `0.08` 轮跃升至 `5.5–14` 满轮）+ 表面流形单侧锁定 + 延迟触发瞬态遮挡掩码（`>35%` 步且 `alpha>0.85`，先补洞再滤除无人机起落架）+ 严格 fp32 数值稳定 SSIM + 零浪费死点回收 + 同级 `report.json` 自动继承」导出 `lods/scene_lod1_high.ply` ～ `scene_lod4_tiny.ply`（支持原图多视角精调与无原图 Teacher-Student 自蒸馏双模式），并生成 `lods_report.json` 与 `lods_comparison.png`。
 
 > **项目定位说明**：`jstp_3dgs` 属于作者个人项目系列前缀；本仓库本质是一套**纯多视角几何 SfM + GPU PatchMatch MVS + 表面流形潜空间 SDF 3DGS/2DGS + GPU Surface Nets / OpenUSD** 工程管线（`core/jstp_priors.py` 中保留了 5 个轻量级几何与梯度启发式先验），不依赖任何外部预训练 3D 模型权重。
 
@@ -50,15 +50,18 @@
 | **实拍手持办公室 (`office.mp4`)** | 192 (`960×540`) | `v3.0` (`ultra`) | `192/192` 全闭环 · CCR `57.4s` · BA `0.379 px` | **`26.25 dB`**（训练 **`28.23`**） | `4.7 GB` (3090) | `599,999` 面 (`33.5s`) · `83.60%` / `0.363%` |
 | **DJI Zenmuse P1 45MP 航拍** | 503 (**原生 `8192×5460`**) | **`v4.0.1` (`high_density`, 4 块原生 1:1 流形+潜空间 SDF)** | **`492/503`** · BA **`0.750 px`** (`0.091 px@1K`) · PatchMatch **`16.70M`** 点 · 全局 MVS 曝光零接缝 | **原始 `21.41 dB`**（训练 **`21.67 dB`**，单视图最高 **`23.65 dB`**，`+0.53 dB` vs `v3.2`，`0.00 dB` 漂移） | `11.7 GB` (3090) | **`14,193,135`** 零浮空 3DGS（**`0.014%` 浮空** · 剖面厚度 `1.43%` 航高 · 原生多级 PLY `473→5.0 MB`）· `599,999` 流形面 (`46.7 s`, `outward_nrm=0.928`, **`99.74%`** / `0.169%`) |
 
-### 3. 原生多级精度训练型 `.ply` 实测（纯标准 3DGS `.ply`，非压缩容器）
+### 3. 原生多级精度训练型 `.ply` 实测（`v4.2`，纯标准 3DGS `.ply`，非压缩容器）
 
-| 场景 | 档位 | 高斯点数（压缩倍） | SH 阶数 | 原生 `.ply` 大小（体积倍） | 留出 PSNR（原始） | 自由空间浮空率 / 死点率 |
+| 场景 | 档位 | 高斯点数（压缩倍） | SH 阶数 | 原生 `.ply` 大小（体积倍） | 留出 PSNR（原始） | 覆盖率 / 远距飞点 / 死点率 |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Mip-NeRF 360 Garden** (`772.7 MB` / `3.27M`) | `lod1_high` | `980,146` (`3.3×`) | `SH3` | **`231.82 MB`** (`3.3×`) | **`25.16 dB`** (训 `26.36`) | `0.033%` / `0.0%` |
-| **Mip-NeRF 360 Garden** | `lod2_medium` | `326,715` (`10.0×`) | `SH2` | **`51.10 MB`** (`15.1×`) | **`24.49 dB`** (训 `25.45`) | `0.017%` / `0.0%` |
-| **Mip-NeRF 360 Garden** | `lod3_low` | `98,015` (`33.3×`) | `SH1` | **`9.72 MB`** (`79.5×`) | **`23.36 dB`** (训 `24.02`) | `0.014%` / `0.0%` |
-| **Mip-NeRF 360 Garden** | **`lod4_tiny`** | **`32,672` (`100×`)** | `SH1` | **`3.24 MB` (`238.4×`)** | **`22.39 dB`**（对比直接剪枝 `14.24 dB` **`+8.15 dB`**） | `0.021%` / `0.01%` |
-| **DJI P1 45MP 航拍** (`3.36 GB` / `14.19M`) | `lod1_high` → **`lod4_tiny`** | `2.0M` → `600k` → `180k` → **`50k` (`284×`)** | `SH3→1` | `473` → `93.8` → `17.9` → **`4.96 MB` (`676.8×`)** | `20.06` → `19.72` → `19.29` → **`18.98 dB`**（单卡 3090 零 OOM） | 死点率 **`0.0%`** |
+| **Mip-NeRF 360 Garden** (`772.7 MB` / `3.27M`) | `lod1_high` | `980,146` (`3.3×`) | `SH3` | **`231.82 MB`** (`3.3×`) | **`25.13 dB`** (训 `26.44`) | `99.5%` / `0.000%` / `0.0%` |
+| **Mip-NeRF 360 Garden** | `lod2_medium` | `326,715` (`10.0×`) | `SH2` | **`51.10 MB`** (`15.1×`) | **`24.57 dB`** (训 `25.60`) | `98.5%` / `0.000%` / `0.0%` |
+| **Mip-NeRF 360 Garden** | `lod3_low` | `98,015` (`33.3×`) | `SH1` | **`9.72 MB`** (`79.5×`) | **`23.44 dB`** (训 `24.13`) | `91.4%` / `0.000%` / `0.0%` |
+| **Mip-NeRF 360 Garden** | **`lod4_tiny`** | **`32,672` (`100×`)** | `SH1` | **`3.24 MB` (`238.4×`)** | **`22.45 dB`**（对比直接剪枝 `14.24 dB` **`+8.21 dB`**） | `73.8%` / `0.000%` / `0.0%` |
+| **DJI P1 45MP 航拍** (`3.36 GB` / `14.19M`) | `lod1_high` | `2,000,000` (`7.1×`) | `SH3` | **`473.02 MB`** (`7.1×`) | **`21.44 dB`** (`+1.38 dB` vs v4.1) | **`100.0%`** / `0.000%` / `0.0%` |
+| **DJI P1 45MP 航拍** | `lod2_medium` | `600,000` (`23.7×`) | `SH2` | **`93.84 MB`** (`35.8×`) | **`21.18 dB`** (`+1.46 dB` vs v4.1) | **`100.0%`** / `0.000%` / `0.0%` |
+| **DJI P1 45MP 航拍** | `lod3_low` | `180,000` (`78.9×`) | `SH1` | **`17.85 MB`** (`188.0×`) | **`20.91 dB`** (`+1.62 dB` vs v4.1) | **`99.9%`** / `0.000%` / `0.0%` |
+| **DJI P1 45MP 航拍** | **`lod4_tiny`** | **`50,000` (`283.9×`)** | `SH1` | **`4.96 MB` (`676.8×`)** | **`20.48 dB`** (`+1.50 dB` vs v4.1，**4.96 MB 反超旧版 473 MB**) | **`94.1%`** / `0.000%` / `0.0%` |
 
 ---
 
@@ -161,12 +164,12 @@ python -m jstp_3dgs reconstruct `
 #   --lod-steps 0                        # 每级微调步数（默认 0 自动按密度与硬件缩放）
 #   --stop-after-stage2                  # 仅执行 Stage 1+2 相机对齐并输出 transforms.json
 
-# 3c. 对已有 scene.ply 独立导出训练型原生多级精度 .ply（省略 --images 时自动启用 Teacher 自蒸馏）
+# 3c. 对已有 scene.ply 独立导出训练型原生多级精度 .ply（自动继承同级 report.json 的 surface_mode/曝光/遮挡/留出配置；省略 --images 时启用 Teacher 自蒸馏）
 python -m jstp_3dgs export-lods `
   --ply results/garden_v40/scene.ply `
   --transforms results/garden_v40/transforms.json `
   --images datasets/mipnerf360_garden_images4 `
-  --out results/garden_v40/lods --levels auto --surface-mode 3dgs --holdout-every 8 --device cuda
+  --out results/garden_v40/lods --levels auto --device cuda
 
 # 4. 独立提取 Isaac Sim RTX LiDAR + PhysX Collision 网格与 scene_isaac.usda
 python -m jstp_3dgs extract-mesh `

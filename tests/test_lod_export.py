@@ -1,6 +1,7 @@
 """Invariants for trained multi-level precision native 3DGS PLY export (importance, spatial skeleton, training > naive prune)."""
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 import tempfile
@@ -10,6 +11,7 @@ from PIL import Image
 import torch
 from torch.nn import functional as F
 
+from ..core.data import load_image_set
 from ..field.ply_io import (
     _read_ply_header,
     inspect_ply_header_stats,
@@ -18,7 +20,10 @@ from ..field.ply_io import (
     save_transforms_json,
 )
 from ..train.lod_export import (
+    _LodImagePyramid,
+    _compute_image_edge_weights,
     _compute_progressive_schedule,
+    _nyquist_max_side_for_tier,
     _recycle_dead_splats_in_place,
     compute_gaussian_importance,
     export_trained_ply_lods,
@@ -57,6 +62,18 @@ def test_lod_spec_parser(dev: torch.device) -> None:
     assert hops_g[-1] == 30_000 and hops_g[0] < 1_500_000 and len(hops_g) >= 3, hops_g
     hops_d = _compute_progressive_schedule(14_193_135, 50_000, max_ratio_per_hop=3.5, vram_cap_n=3_500_000)
     assert hops_d[0] == 3_500_000 and hops_d[-1] == 50_000 and all(hops_d[i] > hops_d[i + 1] for i in range(len(hops_d) - 1)), hops_d
+    # 14.2M -> 2.0M (7.1x) must insert an intermediate 3.5M stabilization hop
+    hops_d1 = _compute_progressive_schedule(14_193_135, 2_000_000, max_ratio_per_hop=3.5, vram_cap_n=3_500_000)
+    assert hops_d1 == [3_500_000, 2_000_000], hops_d1
+
+    # Epoch-driven steps & Nyquist full-frame resolution tiers on ultrares 45MP vs normal-res <=4MP
+    sp_dji_ep = parse_lod_specs("auto", 14_193_135, src_sh_degree=3, is_cuda=True, is_ultrares=True, num_train_views=442)
+    assert all(s.steps >= 900 for s in sp_dji_ep), sp_dji_ep
+    assert _nyquist_max_side_for_tier(2_000_000, 8192, 5460) == 2048
+    assert _nyquist_max_side_for_tier(600_000, 8192, 5460) == 1536
+    assert _nyquist_max_side_for_tier(180_000, 8192, 5460) == 1280
+    assert _nyquist_max_side_for_tier(50_000, 8192, 5460) == 1024
+    assert _nyquist_max_side_for_tier(50_000, 1297, 840) == 0
 
 
 def _look_at_w2c(eye: torch.Tensor, target: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
@@ -157,6 +174,38 @@ def test_lod_importance_and_spatial_pruning(dev: torch.device) -> None:
     q3 = bool(((kept_xy[:, 0] < 0) & (kept_xy[:, 1] < 0)).any().item())
     q4 = bool(((kept_xy[:, 0] >= 0) & (kept_xy[:, 1] < 0)).any().item())
     assert q1 and q2 and q3 and q4, "spatial coverage guard missed a quadrant"
+
+    # Edge-weighted importance scoring: edge map has mean ~1.0 and prioritizes high-contrast edges over flat zones
+    syn_img = torch.full((48, 64, 3), 0.35, device=dev, dtype=torch.float32)
+    syn_img[:, 32:, :] = 0.85
+    ew = _compute_image_edge_weights(syn_img, boost=1.6)
+    assert abs(float(ew.mean().item()) - 1.0) < 1e-3
+    assert float(ew[:, 31].mean().item()) > 2.0 * float(ew[:, 8].mean().item())
+
+    info_e = compute_gaussian_importance(
+        m_all, q_all, ls_all, op_all, dc_all, poses, K, w, h,
+        surface_mode="3dgs", backend="auto", score_max_side=96,
+        rgb_fetcher=(lambda _vi, sw, sh, d: F.interpolate(syn_img.permute(2, 0, 1).unsqueeze(0), size=(sh, sw), mode="area")[0].permute(1, 2, 0).to(d)),
+        edge_boost=1.6,
+    )
+    assert torch.isfinite(info_e["importance"]).all()
+    assert float(info_e["importance"][n_vis_gt:].max().item()) == 0.0
+
+    # Aerial 2D horizontal ground-footprint skeleton keeps full horizontal spread even when one corner dominates importance
+    gx, gz = torch.meshgrid(torch.linspace(-10.0, 10.0, 20, device=dev), torch.linspace(-10.0, 10.0, 20, device=dev), indexing="ij")
+    pts_aer = torch.stack((gx.reshape(-1), torch.zeros_like(gx.reshape(-1)), gz.reshape(-1)), dim=-1)
+    # Give high importance strictly to quadrant (+X, +Z) and small positive importance elsewhere
+    imp_aer = torch.where((pts_aer[:, 0] > 0) & (pts_aer[:, 2] > 0), torch.full((400,), 10.0, device=dev), torch.full((400,), 0.1, device=dev))
+    op_aer = torch.full((400, 1), 2.0, device=dev)
+    keep_aer = select_pruned_indices(
+        imp_aer, pts_aer, op_aer, target_n=120, spatial_anchor_frac=0.40,
+        is_aerial=True, up_vec=torch.tensor([0.0, -1.0, 0.0], device=dev),
+    )
+    assert int(keep_aer.numel()) == 120
+    ka_xz = pts_aer[keep_aer][:, [0, 2]]
+    assert bool(((ka_xz[:, 0] < -4.0) & (ka_xz[:, 1] < -4.0)).any().item()), "aerial 2D skeleton lost (-X,-Z) corner"
+    assert bool(((ka_xz[:, 0] > 4.0) & (ka_xz[:, 1] < -4.0)).any().item()), "aerial 2D skeleton lost (+X,-Z) corner"
+    assert bool(((ka_xz[:, 0] < -4.0) & (ka_xz[:, 1] > 4.0)).any().item()), "aerial 2D skeleton lost (-X,+Z) corner"
 
 
 def test_lod_trained_native_ply_export_and_distillation(dev: torch.device) -> None:
@@ -316,6 +365,69 @@ def test_lod_trained_native_ply_export_and_distillation(dev: torch.device) -> No
             assert float(sm.min().item()) > 0.90 and float(sm.max().item()) <= 1.001, (float(sm.min()), float(sm.max()))
             (1.0 - sm).mean().backward()
             assert xs.grad is not None and torch.isfinite(xs.grad).all() and float(xs.grad.abs().max().item()) < 0.01
+
+        # 6. _LodImagePyramid decode + radial undistortion + activate_resolution + sample_batch + sibling report.json inheritance
+        store = load_image_set(img_dir, width=w, height=h, device=dev, streaming=True, cache_ram_mb=128)
+        pyr = _LodImagePyramid(
+            store, [0, 1, 2, 3],
+            orig_w=w, orig_h=h, fl_x=float(K[0, 0].item()), fl_y=float(K[1, 1].item()),
+            cx=float(K[0, 2].item()), cy=float(K[1, 2].item()),
+            u_k1=-0.04, u_k2=0.01, base_max_side=80, device=dev,
+        )
+        aw, ah, aK, a_vm = pyr.activate_resolution(64)
+        assert aw <= 64 and ah <= 64 and aK.shape == (3, 3) and a_vm is not None and a_vm.shape == (ah, aw)
+        b_rgb = pyr.sample_batch([0, 2], dev)
+        assert b_rgb.shape == (2, ah, aw, 3) and float(b_rgb.min().item()) >= 0.0 and float(b_rgb.max().item()) <= 1.0
+        sc_rgb = pyr.get_rgb_for_score(1, 32, 24, dev)
+        assert sc_rgb is not None and sc_rgb.shape == (24, 32, 3)
+        pyr.clear()
+
+        # Sibling report.json auto-inheritance (omitted args inherit, explicit args override)
+        (root / "report.json").write_text(
+            json.dumps({
+                "config": {
+                    "surface_mode": "2dgs",
+                    "use_exposure": True,
+                    "transient_robust_loss": True,
+                    "holdout_every": 4,
+                    "holdout_offset": 0,
+                }
+            }),
+            encoding="utf-8",
+        )
+        lod_inh = root / "lods_inherit"
+        rep_inh = export_trained_ply_lods(
+            ply_src, tf_src, lod_inh,
+            images_dir=img_dir,
+            levels="compact=80:sh1",
+            steps=18,
+            device=dev.type,
+            seed=42,
+        )
+        assert rep_inh["surface_mode"] == "2dgs"
+        assert rep_inh["use_exposure"] is True
+        assert rep_inh["transient_robust"] is True
+        assert rep_inh["holdout_every"] == 4
+        lv0 = rep_inh["levels"][0]
+        assert lv0["effective_epochs"] > 0.0 and lv0["footprint_coverage_pct"] > 50.0 and len(lv0["train_resolution"]) == 2
+        # Explicit caller override must take precedence over sibling report.json
+        lod_ovr = root / "lods_override"
+        rep_ovr = export_trained_ply_lods(
+            ply_src, tf_src, lod_ovr,
+            images_dir=img_dir,
+            levels="compact=80:sh1",
+            steps=10,
+            surface_mode="3dgs",
+            use_exposure=False,
+            transient_robust=False,
+            holdout_every=0,
+            device=dev.type,
+            seed=42,
+        )
+        assert rep_ovr["surface_mode"] == "3dgs"
+        assert rep_ovr["use_exposure"] is False
+        assert rep_ovr["transient_robust"] is False
+        assert rep_ovr["holdout_every"] == 0
 
 
 TESTS = [

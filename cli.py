@@ -551,7 +551,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> None:
                 holdout_every=cfg.holdout_every,
                 holdout_offset=cfg.holdout_offset,
                 use_manifold_lock=bool(cfg.surface_manifold_lock),
-                transient_robust=False,
+                transient_robust=bool(cfg.transient_robust_loss),
                 use_exposure=bool(cfg.use_exposure),
                 seed=cfg.seed,
             )
@@ -866,14 +866,14 @@ def cmd_export_lods(args: argparse.Namespace) -> None:
         levels=str(getattr(args, "levels", "auto")),
         steps=int(getattr(args, "steps", 0) or 0),
         sh_degree_override=getattr(args, "sh_degree", None),
-        surface_mode=str(getattr(args, "surface_mode", "3dgs")),
+        surface_mode=str(getattr(args, "surface_mode", "auto") or "auto"),
         device=str(getattr(args, "device", "auto")),
         backend=str(getattr(args, "backend", "auto")),
-        holdout_every=int(getattr(args, "holdout_every", 0) or 0),
-        holdout_offset=int(getattr(args, "holdout_offset", 0) or 0),
+        holdout_every=getattr(args, "holdout_every", None),
+        holdout_offset=getattr(args, "holdout_offset", None),
         use_manifold_lock=not bool(getattr(args, "no_manifold_lock", False)),
-        transient_robust=bool(getattr(args, "transient_robust", False)),
-        use_exposure=bool(getattr(args, "use_exposure", False)),
+        transient_robust=getattr(args, "transient_robust", None),
+        use_exposure=getattr(args, "use_exposure", None),
         seed=int(getattr(args, "seed", 42)),
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
@@ -1126,14 +1126,24 @@ def main(argv=None) -> None:
     plod.add_argument("--levels", default="auto", help="LOD targets: 'auto', '800k,250k,80k,25k', '25%%,10%%,3%%,1%%', or 'med=250k:sh2,tiny=25k:sh0'")
     plod.add_argument("--steps", type=int, default=0, help="Fine-tuning steps per tier (0 = auto-scaled by density & hardware)")
     plod.add_argument("--sh-degree", type=int, default=None, choices=(0, 1, 2, 3), help="Optional global SH degree override for all exported LOD PLYs")
-    plod.add_argument("--surface-mode", default="3dgs", choices=("3dgs", "2dgs"))
+    plod.add_argument("--surface-mode", default="auto", choices=("auto", "3dgs", "2dgs"), help="Gaussian surface mode (default: auto = inherit from sibling report.json or 3dgs)")
     plod.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     plod.add_argument("--backend", default="auto", choices=("auto", "torch_tile", "gsplat"))
-    plod.add_argument("--holdout-every", type=int, default=0, help="Exclude every Nth view from LOD training for honest held-out PSNR evaluation")
-    plod.add_argument("--holdout-offset", type=int, default=0)
-    plod.add_argument("--use-exposure", action="store_true", help="Enable masked per-view exposure adaptation during outdoor LOD fine-tuning")
+    plod.add_argument("--holdout-every", type=int, default=None, help="Exclude every Nth view from LOD training (default: inherit from sibling report.json or 0)")
+    plod.add_argument("--holdout-offset", type=int, default=None, help="Holdout modulo offset (default: inherit from sibling report.json or 0)")
+    plod.add_argument(
+        "--use-exposure",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable masked per-view exposure adaptation (default: inherit from sibling report.json)",
+    )
     plod.add_argument("--no-manifold-lock", action="store_true", help="Disable Surface-Manifold one-sided anchor lock during LOD fine-tuning")
-    plod.add_argument("--transient-robust", action="store_true", help="Enable transient occluder robust downweighting during LOD fine-tuning (default: OFF so post-prune holes fix at 100%% weight)")
+    plod.add_argument(
+        "--transient-robust",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable delayed-activation transient occluder masking (default: inherit from sibling report.json)",
+    )
     plod.add_argument("--seed", type=int, default=42)
     plod.set_defaults(func=cmd_export_lods)
 
