@@ -1,0 +1,134 @@
+{
+  "status": "ok",
+  "format": "native_3dgs_ply",
+  "supervision_mode": "real_images",
+  "source_ply": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\scene.ply",
+  "source_num_gaussians": 3267154,
+  "source_sh_degree": 3,
+  "source_file_mb": 772.72,
+  "source_train_psnr": 25.25,
+  "source_heldout_psnr": 24.06,
+  "surface_mode": "3dgs",
+  "is_aerial": false,
+  "use_exposure": false,
+  "transient_robust": true,
+  "device": "cuda",
+  "holdout_every": 8,
+  "elapsed_s": 261.04,
+  "levels": [
+    {
+      "name": "lod1_high",
+      "ply": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\lods\\scene_lod1_high.ply",
+      "filename": "scene_lod1_high.ply",
+      "num_gaussians": 980146,
+      "point_reduction_x": 3.3,
+      "sh_degree": 3,
+      "file_mb": 231.817,
+      "size_reduction_x": 3.3,
+      "hops": [
+        980146
+      ],
+      "finetune_steps": 450,
+      "effective_epochs": 11.18,
+      "train_resolution": [
+        1297,
+        840
+      ],
+      "native_polish_steps": 0,
+      "recycled_dead_splats": 791,
+      "train_psnr": 26.44,
+      "heldout_psnr": 25.13,
+      "mean_alpha": 0.996,
+      "footprint_coverage_pct": 99.5,
+      "mean_opacity": 0.8149,
+      "dead_frac_lt_0_02_pct": 0.0,
+      "elapsed_s": 60.36
+    },
+    {
+      "name": "lod2_medium",
+      "ply": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\lods\\scene_lod2_medium.ply",
+      "filename": "scene_lod2_medium.ply",
+      "num_gaussians": 326715,
+      "point_reduction_x": 10.0,
+      "sh_degree": 2,
+      "file_mb": 51.1,
+      "size_reduction_x": 15.1,
+      "hops": [
+        326715
+      ],
+      "finetune_steps": 550,
+      "effective_epochs": 13.66,
+      "train_resolution": [
+        1297,
+        840
+      ],
+      "native_polish_steps": 0,
+      "recycled_dead_splats": 520,
+      "train_psnr": 25.6,
+      "heldout_psnr": 24.57,
+      "mean_alpha": 0.997,
+      "footprint_coverage_pct": 98.5,
+      "mean_opacity": 0.8355,
+      "dead_frac_lt_0_02_pct": 0.0,
+      "elapsed_s": 55.56
+    },
+    {
+      "name": "lod3_low",
+      "ply": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\lods\\scene_lod3_low.ply",
+      "filename": "scene_lod3_low.ply",
+      "num_gaussians": 98015,
+      "point_reduction_x": 33.3,
+      "sh_degree": 1,
+      "file_mb": 9.722,
+      "size_reduction_x": 79.5,
+      "hops": [
+        98015
+      ],
+      "finetune_steps": 700,
+      "effective_epochs": 17.39,
+      "train_resolution": [
+        1297,
+        840
+      ],
+      "native_polish_steps": 0,
+      "recycled_dead_splats": 442,
+      "train_psnr": 24.13,
+      "heldout_psnr": 23.44,
+      "mean_alpha": 0.9972,
+      "footprint_coverage_pct": 91.4,
+      "mean_opacity": 0.8812,
+      "dead_frac_lt_0_02_pct": 0.0,
+      "elapsed_s": 64.11
+    },
+    {
+      "name": "lod4_tiny",
+      "ply": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\lods\\scene_lod4_tiny.ply",
+      "filename": "scene_lod4_tiny.ply",
+      "num_gaussians": 32672,
+      "point_reduction_x": 100.0,
+      "sh_degree": 1,
+      "file_mb": 3.241,
+      "size_reduction_x": 238.4,
+      "hops": [
+        32672
+      ],
+      "finetune_steps": 850,
+      "effective_epochs": 21.12,
+      "train_resolution": [
+        1297,
+        840
+      ],
+      "native_polish_steps": 0,
+      "recycled_dead_splats": 210,
+      "train_psnr": 22.97,
+      "heldout_psnr": 22.45,
+      "mean_alpha": 0.9966,
+      "footprint_coverage_pct": 73.8,
+      "mean_opacity": 0.911,
+      "dead_frac_lt_0_02_pct": 0.0,
+      "elapsed_s": 74.71
+    }
+  ],
+  "comparison_png": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\lods\\lods_comparison.png",
+  "report_json": "F:\\Documents\\ChatGPT\\Joint State Transition Prediction\\results\\garden_v40_manifold_v3\\lods\\lods_report.json"
+}

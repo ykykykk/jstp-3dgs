@@ -37,7 +37,7 @@
 | **独立高光反射层** | 无 | **`4.16%`**（自动锁定桌面金属反光环与镜面球，豁免埋地裁剪且不污染主平面） | **反光与几何解耦** |
 | **Stage 4 网格 LiDAR 命中率 / 深度误差** | `96.19%` / `0.199%` | **`98.92%`** / **`0.122%`**（`599,998` 流形面，`35.7 s`，`outward_nrm=0.854`） | **`+2.73%` 命中 / 误差减半** |
 
-> **Garden `v4.0` 完整实测输出下载**：全部 24 个生成文件（`scene.ply`、`scene.compressed.ply`、`dense_mvs.ply`、全套 Isaac Sim / LiDAR / PhysX 网格、报告预览图与阶段缓存）已归档至 [`examples/garden_v40/`](./examples/garden_v40/README.md) 与 GitHub Release [`v4.0.1`](https://github.com/ykykykk/jstp-3dgs/releases/tag/v4.0.1)。
+> **Garden 完整实测输出下载**：全部基础重建文件（`scene.ply`、`dense_mvs.ply`、全套 Isaac Sim / LiDAR / PhysX 网格、报告预览图与阶段缓存）及最新 **`v4.2` 原生多级精度 `.ply` 金字塔**（`scene_lod1_high.ply` ～ `scene_lod4_tiny.ply`）已归档至 [`examples/garden_v40/`](./examples/garden_v40/README.md) 与 GitHub Release [`v4.0.1`](https://github.com/ykykykk/jstp-3dgs/releases/tag/v4.0.1) / [`v4.2.0`](https://github.com/ykykykk/jstp-3dgs/releases/tag/v4.2.0)。
 
 ### 2. 全场景实测基准汇总
 

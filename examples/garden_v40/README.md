@@ -1,6 +1,6 @@
 # Mip-NeRF 360 Garden (`v4.0` Ultra) 完整重建输出资产
 
-本目录收录了 `jstp_3dgs` `v4.0` 在 **Mip-NeRF 360 Garden**（185 视角原生 `1297×840` 零降采样，纯图像零 COLMAP / 零外部 3D 预训练权重）上生成的完整报告、评估指标、相机位姿、Isaac Sim 场景入口与可视化预览图；全部 24 个原始输出文件（含 `scene.ply`、`scene.compressed.ply`、`dense_mvs.ply`、全套 LiDAR/碰撞网格及阶段可续跑缓存）均已无损托管于 GitHub Release **[`v4.0.1`](https://github.com/ykykykk/jstp-3dgs/releases/tag/v4.0.1)**。
+本目录收录了 `jstp_3dgs` `v4.0` / `v4.2` 在 **Mip-NeRF 360 Garden**（185 视角原生 `1297×840` 零降采样，纯图像零 COLMAP / 零外部 3D 预训练权重）上生成的完整报告、评估指标、相机位姿、Isaac Sim 场景入口与可视化预览图；全部原始重建输出文件（含 `scene.ply`、`dense_mvs.ply`、全套 LiDAR/碰撞网格及阶段可续跑缓存）托管于 GitHub Release **[`v4.0.1`](https://github.com/ykykykk/jstp-3dgs/releases/tag/v4.0.1)**，最新 **`v4.2` 训练型原生多级精度 `.ply` 金字塔**（`scene_lod1_high.ply` ～ `scene_lod4_tiny.ply`）托管于 GitHub Release **[`v4.2.0`](https://github.com/ykykykk/jstp-3dgs/releases/tag/v4.2.0)**。
 
 > **为什么大文件放在 GitHub Release？**
 > GitHub 普通 Git 推送对单文件有 `100 MB` 硬限制（`scene.ply` `772.72 MB`、`scene.compressed.ply` `190.94 MB`、`stage25_mvs/mvs_depths.pt` `305.26 MB`、`stage1_sensory/state.pt` `206.71 MB`）。通过 GitHub Release 托管全部二进制资产（单文件上限 `2 GB`），既保证 24/24 文件完整可下，又保持 `git clone` 轻快无膨胀。
@@ -17,6 +17,7 @@
 | **Stage 3 (`3DGS` 表面流形 + 潜空间 SDF)** | **`3,267,154`** 高斯 · 训练 PSNR **`26.40 dB`** · 原始留出 PSNR **`24.97 dB`**（对齐漂移仅 `+0.01 dB`） |
 | **几何与贴合健康** | 自由空间空中悬浮率 **`0.041%`** · 平面法向贴合中位角 **`4.31°`** · 独立高光层 **`4.16%`** · `p90/p10 = 11.16×` |
 | **Stage 4 (`GPU-Direct-TSDF` + Isaac Sim)** | `599,998` 边流形 LiDAR 三角面（命中率 **`98.92%`**，深度误差 **`0.122%`**）· `119,963` 碰撞面 |
+| **`v4.2` 训练型原生多级精度 `.ply` (`lods/`)** | `lod1_high` (`231.8 MB`, **`25.13 dB`**) → `lod2_medium` (`51.1 MB`, **`24.57 dB`**) → `lod3_low` (`9.72 MB`, **`23.44 dB`**) → `lod4_tiny` (**`3.24 MB` / `238.4×`**, **`22.45 dB`**) · 死点 `0.0%` · 远距飞点 `0.000%` |
 
 ---
 
@@ -31,11 +32,14 @@
 ### 3. Isaac Sim / LiDAR 流形网格预览（`mesh/mesh_preview.png`）
 ![Mesh Preview](./mesh/mesh_preview.png)
 
+### 4. `v4.2` 训练型原生多级精度 `.ply` 画质对比（`lods/lods_comparison.png`）
+![Multi-Level Native PLY LOD Comparison](./lods/lods_comparison.png)
+
 > 全分辨率多视角原图/渲染/误差对比图 [`preview_comparison.png`](https://github.com/ykykykk/jstp-3dgs/releases/download/v4.0.1/preview_comparison.png) (`22.08 MB`) 请直接从 Release 下载查看。
 
 ---
 
-## 全部 24 个生成文件清单与下载链接
+## 全部生成文件清单与下载链接（30 个资产：`v4.0.1` 基础重建 24 个 + `v4.2.0` 原生多级精度 LOD 6 个）
 
 完整 SHA-256 校验文件见 [`SHA256SUMS.txt`](./SHA256SUMS.txt)。
 
@@ -85,18 +89,32 @@
 | `stage2_alignment/state.pt` | 14.46 MB | `7b4ab4b805d1` | Stage 2 全局对齐位姿与稀疏点云缓存 | [Release](https://github.com/ykykykk/jstp-3dgs/releases/download/v4.0.1/garden_v40_stage_caches.zip) |
 | `stage25_mvs/mvs_depths.pt` | 305.26 MB | `1eda4410232b` | Stage 2.5 PatchMatch MVS 多视角深度与置信度缓存 | [Release](https://github.com/ykykykk/jstp-3dgs/releases/download/v4.0.1/garden_v40_stage_caches.zip) |
 
+### E. `v4.2` 训练型原生多级精度 `.ply` 金字塔（`lods/` 全部 6 个，纯标准 3DGS `.ply`）
+
+全部 6 个最新 `v4.2` 原生多级精度资产托管于 GitHub Release **[`v4.2.0`](https://github.com/ykykykk/jstp-3dgs/releases/tag/v4.2.0)**：
+
+| 原始相对路径 | 大小 | SHA-256 前缀 | 说明 | 获取方式 |
+| :--- | ---: | :---: | :--- | :--- |
+| `lods/scene_lod1_high.ply` | 231.82 MB | `44a8bc52e2e4` | `980,146` 高斯 (`3.3×`) · `SH3` · 留出 **`25.13 dB`**（训 `26.44 dB`） | [Release v4.2.0](https://github.com/ykykykk/jstp-3dgs/releases/download/v4.2.0/scene_lod1_high.ply) |
+| `lods/scene_lod2_medium.ply` | 51.10 MB | `394c872cabf4` | `326,715` 高斯 (`10.0×`) · `SH2` · 留出 **`24.57 dB`**（训 `25.60 dB`） | [Release v4.2.0](https://github.com/ykykykk/jstp-3dgs/releases/download/v4.2.0/scene_lod2_medium.ply) |
+| `lods/scene_lod3_low.ply` | 9.72 MB | `fe1dd398e12d` | `98,015` 高斯 (`33.3×`) · `SH1` · 留出 **`23.44 dB`**（训 `24.13 dB`） | [Release v4.2.0](https://github.com/ykykykk/jstp-3dgs/releases/download/v4.2.0/scene_lod3_low.ply) |
+| `lods/scene_lod4_tiny.ply` | 3.24 MB | `cf0fcabb548a` | `32,672` 高斯 (`100×` / 体积 **`238.4×`**) · `SH1` · 留出 **`22.45 dB`** | [Release v4.2.0](https://github.com/ykykykk/jstp-3dgs/releases/download/v4.2.0/scene_lod4_tiny.ply) |
+| `lods/lods_comparison.png` | 6.42 MB | `6d6f32537953` | 留出视角 GT / Full / LOD1–LOD4 横向画质对比图 | [Repo](./lods/lods_comparison.png) · [Release v4.2.0](https://github.com/ykykykk/jstp-3dgs/releases/download/v4.2.0/lods_comparison.png) |
+| `lods/lods_report.json` | 4.1 KB | `08d56d5201e9` | 多级精度训练轮次、PSNR、覆盖率与死点率完整报告 | [Repo](./lods/lods_report.json) · [Release v4.2.0](https://github.com/ykykykk/jstp-3dgs/releases/download/v4.2.0/lods_report.json) |
+
 ---
 
 ## 一键下载并还原完整原始目录结构
 
 ```powershell
 # 需已安装 GitHub CLI (gh)
-New-Item -ItemType Directory -Force garden_v40_manifold_v3/mesh | Out-Null
+New-Item -ItemType Directory -Force garden_v40_manifold_v3/mesh, garden_v40_manifold_v3/lods | Out-Null
+
+# 1. 下载 v4.0.1 基础重建输出（scene.ply、dense_mvs.ply、mesh/、stage 缓存）
 gh release download v4.0.1 --repo ykykykk/jstp-3dgs --dir garden_v40_manifold_v3
-
-# 将 mesh 相关文件归位至 mesh/（确保 scene_isaac.usda 的相对引用即开即用）
 Move-Item garden_v40_manifold_v3/mesh_*, garden_v40_manifold_v3/scene_isaac.usda, garden_v40_manifold_v3/sfm_to_isaac.json garden_v40_manifold_v3/mesh/
-
-# 解压中间阶段缓存（还原 stage1_sensory/、stage2_alignment/、stage25_mvs/）
 Expand-Archive garden_v40_manifold_v3/garden_v40_stage_caches.zip -DestinationPath garden_v40_manifold_v3 -Force
+
+# 2. 下载 v4.2.0 最新训练型原生多级精度 .ply（还原至 lods/）
+gh release download v4.2.0 --repo ykykykk/jstp-3dgs --dir garden_v40_manifold_v3/lods -p "scene_lod*.ply" -p "lods_*"
 ```
